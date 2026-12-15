@@ -42,6 +42,10 @@ import urllib.error
 import urllib.request
 
 APP_DIR = Path(__file__).resolve().parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from world_builder import WORLD_BUILDER_MANAGER  # noqa: E402
 
 
 def _load_or_create_csrf_token() -> str:
@@ -2622,6 +2626,52 @@ def _register_launched_proc(
             _CACHE.clear()
 
     threading.Thread(target=_reap, daemon=True).start()
+
+
+def _is_release_pipeline_active(orch_dir: Path | None) -> bool:
+    """Return True if any Release Pipeline process is currently alive for `orch_dir`."""
+    if orch_dir is None:
+        return False
+    try:
+        orch_key = str(orch_dir.resolve())
+    except OSError:
+        orch_key = str(orch_dir)
+    with _LAUNCH_LOCK:
+        for (k_orch, _, _), entry in list(_ACTIVE_LAUNCHES.items()):
+            if k_orch != orch_key:
+                continue
+            proc = entry.get("proc")
+            pid = entry.get("pid")
+            if proc is not None and proc.poll() is not None:
+                continue
+            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                return True
+    active_dir = orch_dir / "active"
+    if active_dir.is_dir():
+        for p in active_dir.glob("*.json"):
+            if p.name.endswith(".exit.json"):
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            pid = data.get("pid")
+            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                return True
+    return False
+
+
+def _cached_open_prs_for_project(project_dir: Path | None, github_slug: str | None) -> list[dict[str, Any]]:
+    """Return cached open GitHub PRs if available (non-blocking)."""
+    key = github_slug or (str(project_dir.resolve()) if project_dir else "")
+    if not key:
+        return []
+    entry = _PR_CACHE.get(key)
+    if isinstance(entry, dict):
+        data = entry.get("data")
+        if isinstance(data, dict) and isinstance(data.get("prs"), list):
+            return data["prs"]
+    return []
 
 
 def _get_live_launched_pid(orch_dir: Path, version: str, stage_ids: list[str] | set[str]) -> int | None:
@@ -11039,6 +11089,66 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(get_overseer_snapshot(proj["id"], p_dir, o_dir, version))
             return
 
+        if path == "/api/world-builder/state":
+            proj, _ = self.config.resolve_project(project_id)
+            if not proj.get("local_cloned", True) or not proj.get("path"):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "error": f"Project {proj.get('display_name') or proj['name']} is not cloned locally yet.",
+                        "is_running": False,
+                        "runs": [],
+                    },
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            p_dir = Path(proj["path"])
+            o_dir = Path(proj["orch_dir"])
+            run_id = qs.get("run", [None])[0]
+            wb_state = WORLD_BUILDER_MANAGER.collect_ui_state(
+                p_dir,
+                o_dir,
+                selected_run_id=run_id,
+                release_pipeline_active=_is_release_pipeline_active(o_dir),
+                open_dev_prs=_cached_open_prs_for_project(p_dir, proj.get("github_slug")),
+            )
+            wb_state["project"] = {
+                "id": proj["id"],
+                "name": proj.get("display_name") or proj["name"],
+                "path": str(p_dir),
+            }
+            self.send_json(wb_state)
+            return
+
+        if path == "/api/world-builder/log":
+            proj, _ = self.config.resolve_project(project_id)
+            if not proj.get("orch_dir"):
+                self.send_json({"ok": False, "error": "Project has no orchestrator directory"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            run_id = qs.get("run", [""])[0]
+            target = qs.get("target", ["lead"])[0] or "lead"
+            try:
+                tail_bytes = max(1024, min(500_000, int(qs.get("tail", ["120000"])[0])))
+            except ValueError:
+                tail_bytes = 120_000
+            status_code, resp = WORLD_BUILDER_MANAGER.read_log(Path(proj["orch_dir"]), run_id, target=target, tail_bytes=tail_bytes)
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/world-builder/preview":
+            proj, _ = self.config.resolve_project(project_id)
+            if not proj.get("orch_dir"):
+                self.send_error(HTTPStatus.NOT_FOUND, "Project not found")
+                return
+            run_id = qs.get("run", [""])[0]
+            rel = qs.get("path", [""])[0]
+            preview_target = WORLD_BUILDER_MANAGER.resolve_preview_file(Path(proj["orch_dir"]), run_id, rel)
+            if preview_target is None:
+                self.send_error(HTTPStatus.NOT_FOUND, "Preview not found")
+                return
+            self.send_file(preview_target)
+            return
+
         if path in ("/api/state", "/api/activity"):
             version = qs.get("version", [None])[0]
             proj, projects = self.config.resolve_project(project_id)
@@ -11380,7 +11490,63 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json({"error": f"Unsupported overseer action: {action}"}, status=HTTPStatus.BAD_REQUEST)
             return
 
+        if path == "/api/world-builder/start":
+            try:
+                duration_sec = int(body.get("duration_sec", 3600))
+            except (TypeError, ValueError):
+                duration_sec = 3600
+            try:
+                max_workers = int(body.get("max_workers", 8))
+            except (TypeError, ValueError):
+                max_workers = 8
+            status_code, resp = WORLD_BUILDER_MANAGER.start_run(
+                project_dir,
+                orch_dir,
+                duration_sec=duration_sec,
+                max_workers=max_workers,
+                focus_brief=str(body.get("focus_brief") or ""),
+                include_perf_audit=bool(body.get("include_perf_audit")),
+                override_guard=bool(body.get("override_guard")),
+                release_pipeline_active=_is_release_pipeline_active(orch_dir),
+                open_dev_prs=_cached_open_prs_for_project(project_dir, proj.get("github_slug")),
+            )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/world-builder/wrap-up":
+            status_code, resp = WORLD_BUILDER_MANAGER.trigger_wrap_up(project_dir)
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/world-builder/stop":
+            status_code, resp = WORLD_BUILDER_MANAGER.trigger_hard_stop(
+                project_dir,
+                skip_audits=bool(body.get("skip_audits")),
+            )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/world-builder/draft-pr":
+            run_id = str(body.get("run_id") or "").strip()
+            status_code, resp = WORLD_BUILDER_MANAGER.create_draft_pr(project_dir, orch_dir, run_id)
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/world-builder/cleanup":
+            run_id = str(body.get("run_id") or "").strip()
+            status_code, resp = WORLD_BUILDER_MANAGER.cleanup_worktree(project_dir, orch_dir, run_id)
+            self.send_json(resp, status=status_code)
+            return
+
         if path == "/api/pipeline/start":
+            if WORLD_BUILDER_MANAGER.is_running(project_dir):
+                self.send_json(
+                    {
+                        "error": "World Builder pipeline is currently active on this repository. Stop or wait for it to finish before starting the Release Pipeline.",
+                    },
+                    status=HTTPStatus.CONFLICT,
+                )
+                return
             version = str(body.get("version") or "").strip()
             branch = str(body.get("branch") or f"{version}-spec").strip()
             pr_num = body.get("pr_number")
@@ -11443,6 +11609,14 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             version = str(body.get("version") or "").strip()
             stage_id = str(body.get("stage_id") or "").strip()
             action = str(body.get("action") or "").strip().lower()
+            if action in ("start", "resume") and WORLD_BUILDER_MANAGER.is_running(project_dir):
+                self.send_json(
+                    {
+                        "error": "World Builder pipeline is currently active on this repository. Stop or wait for it to finish before starting a Release Pipeline stage.",
+                    },
+                    status=HTTPStatus.CONFLICT,
+                )
+                return
             branch = str(body.get("branch") or "").strip()
             pr_num = body.get("pr_number")
             pr_int: int | None = None

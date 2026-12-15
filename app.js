@@ -67,6 +67,16 @@
     activityError: "",
     activityFetchSeq: 0,
     pipelineViewMode: "delegation",
+    activePipeline: initialParams.get("pipeline") === "world-builder" ? "world-builder" : "release",
+    wbData: null,
+    wbSelectedRunId: null,
+    wbActiveTab: "events",
+    wbLogTarget: "lead",
+    wbBusy: false,
+    wbFetchSeq: 0,
+    wbLogFetchSeq: 0,
+    wbStatusMsg: "",
+    wbStatusErr: false,
     delegRailTab: "activity",
     glassHudTab: "active",
     glassHudCollapsed: false,
@@ -190,6 +200,44 @@
     tabTimeline: document.getElementById("tab-timeline"),
     tabWatchdog: document.getElementById("tab-watchdog"),
     tabProcesses: document.getElementById("tab-processes"),
+    pipelineModeSwitch: document.getElementById("pipeline-mode-switch"),
+    btnPipelineRelease: document.getElementById("btn-pipeline-release"),
+    btnPipelineWb: document.getElementById("btn-pipeline-wb"),
+    wbLiveDot: document.getElementById("wb-live-dot"),
+    worldBuilderView: document.getElementById("world-builder-view"),
+    wbNextTag: document.getElementById("wb-next-tag"),
+    wbGuardBox: document.getElementById("wb-guard-box"),
+    wbOverrideWrap: document.getElementById("wb-override-wrap"),
+    wbOverrideGuard: document.getElementById("wb-override-guard"),
+    wbDurationSelect: document.getElementById("wb-duration-select"),
+    wbMaxWorkers: document.getElementById("wb-max-workers"),
+    wbFocusBrief: document.getElementById("wb-focus-brief"),
+    wbIncludePerf: document.getElementById("wb-include-perf"),
+    wbModelNote: document.getElementById("wb-model-note"),
+    btnWbStart: document.getElementById("btn-wb-start"),
+    wbActiveControls: document.getElementById("wb-active-controls"),
+    btnWbWrapUp: document.getElementById("btn-wb-wrap-up"),
+    btnWbStop: document.getElementById("btn-wb-stop"),
+    wbActionStatus: document.getElementById("wb-action-status"),
+    wbConfigSource: document.getElementById("wb-config-source"),
+    wbScopeLists: document.getElementById("wb-scope-lists"),
+    wbHistoryCount: document.getElementById("wb-history-count"),
+    wbHistoryList: document.getElementById("wb-history-list"),
+    wbStatusHeader: document.getElementById("wb-status-header"),
+    wbWorkersSubtitle: document.getElementById("wb-workers-subtitle"),
+    wbScopeAlertBadge: document.getElementById("wb-scope-alert-badge"),
+    wbWorkersGrid: document.getElementById("wb-workers-grid"),
+    wbOutputTabs: document.getElementById("wb-output-tabs"),
+    wbPostrunActions: document.getElementById("wb-postrun-actions"),
+    btnWbDraftPr: document.getElementById("btn-wb-draft-pr"),
+    btnWbCleanup: document.getElementById("btn-wb-cleanup"),
+    wbPaneEvents: document.getElementById("wb-pane-events"),
+    wbPaneAudits: document.getElementById("wb-pane-audits"),
+    wbPanePreviews: document.getElementById("wb-pane-previews"),
+    wbPaneLogs: document.getElementById("wb-pane-logs"),
+    wbLogTarget: document.getElementById("wb-log-target"),
+    btnWbRefreshLog: document.getElementById("btn-wb-refresh-log"),
+    wbLogPre: document.getElementById("wb-log-pre"),
   };
 
   function esc(str) {
@@ -4537,11 +4585,14 @@
     state.pmChatData = null;
     state.pmChatModel = null;
     state.prFeedback = "";
+    state.wbSelectedRunId = null;
+    state.wbData = null;
     fetchState();
     fetchModels();
     fetchGithubPrs(true);
     fetchUsage(false);
     if (state.pmChatOpen) fetchPmChat();
+    if (state.activePipeline === "world-builder") fetchWorldBuilderState();
   });
 
   if (els.btnCloneProject) {
@@ -4595,6 +4646,7 @@
     fetchState();
     fetchGithubPrs(false);
     fetchUsage(true);
+    if (state.activePipeline === "world-builder") fetchWorldBuilderState();
   });
 
   els.autoRefresh.addEventListener("change", () => {
@@ -4870,13 +4922,498 @@
     els.inspector.classList.add("collapsed");
   }
 
+  // =========================================================================
+  // Dedicated World Builder Persistence Pipeline Controller
+  // =========================================================================
+
+  function setActivePipeline(mode) {
+    const next = mode === "world-builder" ? "world-builder" : "release";
+    state.activePipeline = next;
+    if (els.appShell) els.appShell.dataset.pipeline = next;
+    if (els.pipelineModeSwitch) {
+      els.pipelineModeSwitch.querySelectorAll(".pipeline-mode-btn").forEach((btn) => {
+        const active = btn.dataset.pipelineMode === next;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    if (next === "world-builder") {
+      fetchWorldBuilderState();
+    } else if (state.data) {
+      renderAll();
+    }
+  }
+
+  function setWbOutputTab(tab) {
+    state.wbActiveTab = tab || "events";
+    if (els.wbOutputTabs) {
+      els.wbOutputTabs.querySelectorAll(".wb-tab-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.wbTab === state.wbActiveTab);
+      });
+    }
+    const panes = {
+      events: els.wbPaneEvents,
+      audits: els.wbPaneAudits,
+      previews: els.wbPanePreviews,
+      logs: els.wbPaneLogs,
+    };
+    Object.keys(panes).forEach((k) => {
+      if (panes[k]) panes[k].classList.toggle("active", k === state.wbActiveTab);
+    });
+    if (state.wbActiveTab === "logs") fetchWorldBuilderLog();
+  }
+
+  function fmtWbCountdown(isoStr) {
+    if (!isoStr) return "--:--";
+    const target = Date.parse(isoStr);
+    if (!Number.isFinite(target)) return "--:--";
+    const diff = Math.max(0, Math.floor((target - Date.now()) / 1000));
+    const m = Math.floor(diff / 60);
+    const s = diff % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function setWbStatus(msg, isErr) {
+    state.wbStatusMsg = msg || "";
+    state.wbStatusErr = Boolean(isErr);
+    if (els.wbActionStatus) {
+      els.wbActionStatus.textContent = state.wbStatusMsg;
+      els.wbActionStatus.classList.toggle("error", state.wbStatusErr);
+    }
+  }
+
+  async function fetchWorldBuilderState() {
+    const seq = ++state.wbFetchSeq;
+    const qs = new URLSearchParams();
+    if (state.projectId) qs.set("project", state.projectId);
+    if (state.wbSelectedRunId) qs.set("run", state.wbSelectedRunId);
+    try {
+      const res = await fetch(`/api/world-builder/state?${qs.toString()}`);
+      if (!res || !res.ok) return;
+      const data = await res.json();
+      if (seq !== state.wbFetchSeq || !data) return;
+      state.wbData = data;
+      if (data.current_run && data.current_run.run_id && !state.wbSelectedRunId) {
+        state.wbSelectedRunId = data.current_run.run_id;
+      }
+      renderWorldBuilder();
+      if (state.wbActiveTab === "logs" && state.activePipeline === "world-builder") {
+        fetchWorldBuilderLog();
+      }
+    } catch (_) {
+      // ignore transient poll errors
+    }
+  }
+
+  async function fetchWorldBuilderLog() {
+    const cur = state.wbData && state.wbData.current_run;
+    if (!cur || !cur.run_id || !els.wbLogPre) return;
+    const seq = ++state.wbLogFetchSeq;
+    const target = (els.wbLogTarget && els.wbLogTarget.value) || state.wbLogTarget || "lead";
+    state.wbLogTarget = target;
+    const qs = new URLSearchParams();
+    if (state.projectId) qs.set("project", state.projectId);
+    qs.set("run", cur.run_id);
+    qs.set("target", target);
+    try {
+      const res = await fetch(`/api/world-builder/log?${qs.toString()}`);
+      if (!res || !res.ok) return;
+      const data = await res.json();
+      if (seq !== state.wbLogFetchSeq) return;
+      els.wbLogPre.textContent = data.exists ? (data.content || "(empty log)") : `No log file yet for ${target}.`;
+    } catch (err) {
+      if (seq === state.wbLogFetchSeq) els.wbLogPre.textContent = `Log error: ${err.message}`;
+    }
+  }
+
+  async function startWorldBuilderRun() {
+    if (state.wbBusy) return;
+    state.wbBusy = true;
+    setWbStatus("Launching World Builder persistence run...", false);
+    if (els.btnWbStart) els.btnWbStart.disabled = true;
+    try {
+      const payload = {
+        project: state.projectId,
+        duration_sec: Number((els.wbDurationSelect && els.wbDurationSelect.value) || 3600),
+        max_workers: Number((els.wbMaxWorkers && els.wbMaxWorkers.value) || 8),
+        focus_brief: (els.wbFocusBrief && els.wbFocusBrief.value) || "",
+        include_perf_audit: Boolean(els.wbIncludePerf && els.wbIncludePerf.checked),
+        override_guard: Boolean(els.wbOverrideGuard && els.wbOverrideGuard.checked),
+      };
+      const res = await fetch("/api/world-builder/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWbStatus(data.error || `Start failed (HTTP ${res.status})`, true);
+      } else {
+        state.wbSelectedRunId = data.run && data.run.run_id ? data.run.run_id : null;
+        setWbStatus(`Started ${data.run ? data.run.tag : "World Builder"}`, false);
+        await fetchWorldBuilderState();
+      }
+    } catch (err) {
+      setWbStatus(`Start error: ${err.message}`, true);
+    } finally {
+      state.wbBusy = false;
+      renderWorldBuilder();
+    }
+  }
+
+  async function postWorldBuilderAction(endpoint, payload, pendingLabel) {
+    if (state.wbBusy) return;
+    state.wbBusy = true;
+    setWbStatus(pendingLabel, false);
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({ project: state.projectId, ...(payload || {}) }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWbStatus(data.error || `Action failed (HTTP ${res.status})`, true);
+      } else {
+        setWbStatus(data.url ? `Draft PR created: ${data.url}` : "Done.", false);
+        await fetchWorldBuilderState();
+      }
+    } catch (err) {
+      setWbStatus(`Error: ${err.message}`, true);
+    } finally {
+      state.wbBusy = false;
+      renderWorldBuilder();
+    }
+  }
+
+  function renderWorldBuilder() {
+    const data = state.wbData;
+    if (!data) return;
+    const guard = data.guard || {};
+    const cfg = data.config || {};
+    const cur = data.current_run || null;
+    const isRunning = Boolean(data.is_running);
+
+    if (els.wbLiveDot) {
+      els.wbLiveDot.classList.toggle("running", isRunning);
+    }
+    if (els.wbNextTag) {
+      els.wbNextTag.textContent = guard.next_tag || "v0.0.1-persistence";
+    }
+    if (els.wbConfigSource) {
+      els.wbConfigSource.textContent = cfg.config_source || "auto-detected";
+    }
+    if (els.wbModelNote) {
+      els.wbModelNote.innerHTML = `Lead: <strong>${esc(cfg.provider || "openai-codex")}/${esc(cfg.model || "gpt-6.3-astra")}</strong> (persistent) · Workers: auto-managed non-persistent (cap 1–${esc(cfg.max_workers_cap || 8)} · max ${esc(cfg.blender_max_concurrent || 4)} CPU Blender · serialized UE5 import)`;
+    }
+
+    // Guard banner
+    if (els.wbGuardBox) {
+      els.wbGuardBox.classList.remove("ok", "warn", "blocked");
+      if (guard.allowed) {
+        els.wbGuardBox.classList.add("ok");
+        els.wbGuardBox.innerHTML = `<strong>Ready on clean ${esc(guard.base_branch || "main")}</strong> (${esc(guard.base_version || "v0.0.0")}) → next persistence build: <code>${esc(guard.next_tag || "")}</code>`;
+      } else if (guard.can_override) {
+        els.wbGuardBox.classList.add("warn");
+        els.wbGuardBox.innerHTML = `<strong>In-Development Guard Active:</strong><br/>${(guard.reasons || []).map((r) => `• ${esc(r)}`).join("<br/>")}`;
+      } else {
+        els.wbGuardBox.classList.add("blocked");
+        els.wbGuardBox.innerHTML = `<strong>Launch Blocked:</strong><br/>${(guard.reasons || []).map((r) => `• ${esc(r)}`).join("<br/>")}`;
+      }
+    }
+    if (els.wbOverrideWrap) {
+      els.wbOverrideWrap.style.display = guard.can_override && !isRunning ? "flex" : "none";
+    }
+    const overrideChecked = Boolean(els.wbOverrideGuard && els.wbOverrideGuard.checked);
+    const canStart = !isRunning && !state.wbBusy && (guard.allowed || (guard.can_override && overrideChecked));
+    if (els.btnWbStart) {
+      els.btnWbStart.style.display = isRunning ? "none" : "inline-flex";
+      els.btnWbStart.disabled = !canStart;
+    }
+    if (els.wbActiveControls) {
+      els.wbActiveControls.style.display = isRunning ? "grid" : "none";
+    }
+
+    // Scope allow/deny chips
+    if (els.wbScopeLists) {
+      const allowChips = (cfg.allow_paths || []).map((p) => `<span class="wb-chip allow">${esc(p)}</span>`).join("");
+      const denyChips = (cfg.deny_paths || []).map((p) => `<span class="wb-chip deny">${esc(p)}</span>`).join("");
+      els.wbScopeLists.innerHTML = `
+        <div><strong>Allowed World Paths</strong><div class="wb-scope-chips">${allowChips}</div></div>
+        <div><strong>Hard-Denied Paths</strong><div class="wb-scope-chips">${denyChips}</div></div>
+      `;
+    }
+
+    // History list
+    const runs = data.runs || [];
+    if (els.wbHistoryCount) els.wbHistoryCount.textContent = `${runs.length} run${runs.length === 1 ? "" : "s"}`;
+    if (els.wbHistoryList) {
+      if (!runs.length) {
+        els.wbHistoryList.innerHTML = `<div class="wb-empty">No World Builder runs yet.</div>`;
+      } else {
+        els.wbHistoryList.innerHTML = runs
+          .map((r) => {
+            const active = cur && cur.run_id === r.run_id;
+            return `<button type="button" class="wb-history-item ${active ? "active" : ""}" data-wb-run="${esc(r.run_id)}">
+              <div>
+                <div><strong>${esc(r.tag)}</strong></div>
+                <div class="wb-muted">${esc((r.started_at || "").replace("T", " ").replace("Z", " UTC"))}</div>
+              </div>
+              <span class="wb-badge ${esc(r.status)}">${esc(r.status)}</span>
+            </button>`;
+          })
+          .join("");
+        els.wbHistoryList.querySelectorAll("[data-wb-run]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.wbSelectedRunId = btn.dataset.wbRun;
+            fetchWorldBuilderState();
+          });
+        });
+      }
+    }
+
+    // Main status header
+    if (els.wbStatusHeader) {
+      if (!cur) {
+        els.wbStatusHeader.innerHTML = `<div class="wb-empty">Select a past run or launch a new World Builder persistence session.</div>`;
+      } else {
+        const delta = data.asset_delta || {};
+        const softLeft = cur.status === "running" ? fmtWbCountdown(cur.soft_deadline_at) : "00:00";
+        const hardLeft = cur.status === "running" ? fmtWbCountdown(cur.hard_deadline_at) : "00:00";
+        const prLink = cur.draft_pr_url
+          ? `<a href="${esc(cur.draft_pr_url)}" target="_blank" rel="noopener noreferrer" class="wb-tag-pill">Draft PR ↗</a>`
+          : "";
+        els.wbStatusHeader.innerHTML = `
+          <div class="wb-status-row">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <h2 style="margin:0;font-size:16px;">${esc(cur.tag)}</h2>
+                <span class="wb-badge ${esc(cur.phase || cur.status)}">${esc(cur.phase || cur.status)}</span>
+                ${cur.local_tag_created ? `<span class="wb-badge passed">Tagged Locally</span>` : ""}
+                ${prLink}
+              </div>
+              <div class="wb-muted" style="margin-top:4px;">
+                Base: <code>${esc(cur.base_version)}</code> · Worktree: <code>${esc(cur.worktree_path || "")}</code> ${cur.worktree_exists ? "" : "(cleaned)"}
+              </div>
+            </div>
+            <div class="wb-status-metrics">
+              <div class="wb-metric-box"><div class="wb-metric-label">Soft Wrap-Up</div><div class="wb-metric-val">${esc(softLeft)}</div></div>
+              <div class="wb-metric-box"><div class="wb-metric-label">Hard Cutoff</div><div class="wb-metric-val">${esc(hardLeft)}</div></div>
+              <div class="wb-metric-box"><div class="wb-metric-label">Files Changed</div><div class="wb-metric-val">${esc(delta.total_changed ?? 0)}</div></div>
+              <div class="wb-metric-box"><div class="wb-metric-label">Commits</div><div class="wb-metric-val">${esc((delta.commits || []).length)}</div></div>
+            </div>
+          </div>
+        `;
+      }
+    }
+
+    // Post-run buttons
+    const canPostRun = Boolean(cur && cur.status !== "running");
+    if (els.btnWbDraftPr) {
+      els.btnWbDraftPr.style.display = canPostRun && !cur.draft_pr_url ? "inline-flex" : "none";
+      els.btnWbDraftPr.disabled = state.wbBusy;
+    }
+    if (els.btnWbCleanup) {
+      els.btnWbCleanup.style.display = canPostRun && cur.worktree_exists ? "inline-flex" : "none";
+      els.btnWbCleanup.disabled = state.wbBusy;
+    }
+
+    // Workers grid (cap 1..8, only displays spawned workers)
+    const workersObj = (cur && cur.workers) || {};
+    const workerIds = Object.keys(workersObj);
+    const activeCount = workerIds.filter((id) => workersObj[id].status === "running").length;
+    const cap = (cur && cur.max_workers) || cfg.max_workers_cap || 8;
+    if (els.wbWorkersSubtitle) {
+      els.wbWorkersSubtitle.textContent = `(${activeCount} active · ${workerIds.length} spawned · cap ${cap})`;
+    }
+    const violations = (cur && cur.scope_violations) || [];
+    if (els.wbScopeAlertBadge) {
+      els.wbScopeAlertBadge.style.display = violations.length ? "inline-flex" : "none";
+      els.wbScopeAlertBadge.textContent = `⚠ ${violations.length} Scope Violation${violations.length === 1 ? "" : "s"}`;
+    }
+    if (els.wbWorkersGrid) {
+      if (!workerIds.length) {
+        els.wbWorkersGrid.innerHTML = `<div class="wb-empty">No workers dispatched yet. The Lead spawns only as many isolated worktree workers as needed (up to cap ${esc(cap)}).</div>`;
+      } else {
+        els.wbWorkersGrid.innerHTML = workerIds
+          .map((wid) => {
+            const w = workersObj[wid];
+            const leases = (w.leases || []).join(", ");
+            return `<div class="wb-worker-card" data-wb-worker-log="${esc(wid)}">
+              <div class="wb-worker-head">
+                <span class="wb-worker-id">${esc(wid)}</span>
+                <span class="wb-badge ${esc(w.status)}">${esc(w.status)}</span>
+              </div>
+              <div class="wb-worker-title">${esc(w.title || wid)}</div>
+              <div class="wb-worker-leases">${esc(leases)}</div>
+            </div>`;
+          })
+          .join("");
+        els.wbWorkersGrid.querySelectorAll("[data-wb-worker-log]").forEach((card) => {
+          card.addEventListener("click", () => {
+            const wid = card.dataset.wbWorkerLog;
+            state.wbLogTarget = `worker:${wid}`;
+            if (els.wbLogTarget) els.wbLogTarget.value = state.wbLogTarget;
+            setWbOutputTab("logs");
+          });
+        });
+      }
+    }
+
+    // Update log target dropdown options
+    if (els.wbLogTarget) {
+      const prev = state.wbLogTarget || els.wbLogTarget.value || "lead";
+      const opts = [
+        `<option value="lead">Lead World Builder (lead.log)</option>`,
+        ...workerIds.map((wid) => `<option value="worker:${esc(wid)}">Worker: ${esc(wid)}</option>`),
+        `<option value="audit:ue-import">Audit: UE5 Import</option>`,
+        `<option value="audit:autofix">Audit: Deterministic Auto-Fix</option>`,
+        `<option value="audit:code-review">Audit: Scoped Code Review</option>`,
+        `<option value="audit:art-audit">Audit: Art Auditor</option>`,
+        `<option value="audit:perf-audit">Audit: Performance Auditor</option>`,
+      ];
+      els.wbLogTarget.innerHTML = opts.join("");
+      if ([...els.wbLogTarget.options].some((o) => o.value === prev)) {
+        els.wbLogTarget.value = prev;
+      }
+    }
+
+    // Events pane
+    if (els.wbPaneEvents) {
+      const evs = (data.events || []).slice().reverse();
+      if (!evs.length) {
+        els.wbPaneEvents.innerHTML = `<div class="wb-empty">No events recorded yet.</div>`;
+      } else {
+        els.wbPaneEvents.innerHTML = evs
+          .map((e) => {
+            const isViol = e.type === "scope_violation";
+            const t = (e.ts || "").slice(11, 19);
+            return `<div class="wb-event-row ${isViol ? "violation" : ""}">
+              <span class="wb-event-ts">${esc(t)}</span>
+              <span class="wb-event-type">${esc(e.type)}</span>
+              <span>${esc(e.message || "")}</span>
+            </div>`;
+          })
+          .join("");
+      }
+    }
+
+    // Audits & Report pane
+    if (els.wbPaneAudits) {
+      const audits = (cur && cur.audits) || {};
+      const order = [
+        ["scope_diff", "1. Scope & Diff Audit"],
+        ["ue_import", "2. UE5 Headless Import"],
+        ["validators", "3. Deterministic Validators"],
+        ["autofix", "3b. Bounded Auto-Fix (max 1)"],
+        ["code_review", "4. Scoped Code Review"],
+        ["art_audit", "5. Art Auditor"],
+        ["perf_audit", "6. Package + Playtest + Perf"],
+      ];
+      const auditCards = order
+        .map(([k, label]) => {
+          const a = audits[k] || { status: "pending", summary: "" };
+          return `<div class="wb-audit-card">
+            <div class="wb-worker-head"><strong>${esc(label)}</strong><span class="wb-badge ${esc(a.status)}">${esc(a.status)}</span></div>
+            <div class="wb-muted">${esc(a.summary || "Waiting")}</div>
+          </div>`;
+        })
+        .join("");
+      const reportText = data.report_md || "Report will be generated once the run finishes post-run audits.";
+      els.wbPaneAudits.innerHTML = `
+        <div class="wb-audit-grid">${auditCards}</div>
+        <pre class="wb-report-pre">${esc(reportText)}</pre>
+      `;
+    }
+
+    // Previews pane
+    if (els.wbPanePreviews) {
+      const previews = data.previews || [];
+      if (!previews.length || !cur) {
+        els.wbPanePreviews.innerHTML = `<div class="wb-empty">No visual preview contact sheets found in worktree Saved/Previews/ yet.</div>`;
+      } else {
+        els.wbPanePreviews.innerHTML = `<div class="wb-previews-grid">${previews
+          .map((p) => {
+            const url = `/api/world-builder/preview?project=${encodeURIComponent(state.projectId || "")}&run=${encodeURIComponent(cur.run_id)}&path=${encodeURIComponent(p.path)}`;
+            return `<div class="wb-preview-card" data-wb-preview-url="${esc(url)}" data-wb-preview-cap="${esc(p.path)}">
+              <img src="${esc(url)}" alt="${esc(p.name)}" loading="lazy" />
+              <div class="wb-preview-caption" title="${esc(p.path)}">${esc(p.path)}</div>
+            </div>`;
+          })
+          .join("")}</div>`;
+        els.wbPanePreviews.querySelectorAll("[data-wb-preview-url]").forEach((card) => {
+          card.addEventListener("click", () => {
+            if (els.imgLightbox && els.lightboxImg) {
+              els.lightboxImg.src = card.dataset.wbPreviewUrl;
+              if (els.lightboxCaption) els.lightboxCaption.textContent = card.dataset.wbPreviewCap;
+              els.imgLightbox.classList.remove("collapsed");
+            }
+          });
+        });
+      }
+    }
+  }
+
+  if (els.pipelineModeSwitch) {
+    els.pipelineModeSwitch.querySelectorAll(".pipeline-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setActivePipeline(btn.dataset.pipelineMode));
+    });
+  }
+  if (els.wbOutputTabs) {
+    els.wbOutputTabs.querySelectorAll(".wb-tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setWbOutputTab(btn.dataset.wbTab));
+    });
+  }
+  if (els.wbOverrideGuard) {
+    els.wbOverrideGuard.addEventListener("change", () => renderWorldBuilder());
+  }
+  if (els.btnWbStart) {
+    els.btnWbStart.addEventListener("click", () => startWorldBuilderRun());
+  }
+  if (els.btnWbWrapUp) {
+    els.btnWbWrapUp.addEventListener("click", () => postWorldBuilderAction("/api/world-builder/wrap-up", {}, "Triggering soft wrap-up..."));
+  }
+  if (els.btnWbStop) {
+    els.btnWbStop.addEventListener("click", () => postWorldBuilderAction("/api/world-builder/stop", { skip_audits: false }, "Hard-stopping build phase & starting post-run audits..."));
+  }
+  if (els.btnWbDraftPr) {
+    els.btnWbDraftPr.addEventListener("click", () => {
+      const cur = state.wbData && state.wbData.current_run;
+      if (cur) postWorldBuilderAction("/api/world-builder/draft-pr", { run_id: cur.run_id }, "Pushing branch & creating Draft PR...");
+    });
+  }
+  if (els.btnWbCleanup) {
+    els.btnWbCleanup.addEventListener("click", () => {
+      const cur = state.wbData && state.wbData.current_run;
+      if (cur) postWorldBuilderAction("/api/world-builder/cleanup", { run_id: cur.run_id }, "Removing isolated worktree...");
+    });
+  }
+  if (els.wbLogTarget) {
+    els.wbLogTarget.addEventListener("change", () => {
+      state.wbLogTarget = els.wbLogTarget.value;
+      fetchWorldBuilderLog();
+    });
+  }
+  if (els.btnWbRefreshLog) {
+    els.btnWbRefreshLog.addEventListener("click", () => fetchWorldBuilderLog());
+  }
+
+  setActivePipeline(state.activePipeline);
+
   Promise.all([fetchModels(), fetchState()]).then(() => {
     fetchGithubPrs(true);
     fetchUsage(true);
+    fetchWorldBuilderState();
   });
   setInterval(() => {
     updateClock();
-    if (state.autoRefresh) fetchState({ background: true });
+    if (state.autoRefresh) {
+      if (state.activePipeline === "world-builder") {
+        fetchWorldBuilderState();
+      } else {
+        fetchState({ background: true });
+      }
+    }
   }, 3000);
   setInterval(() => {
     if (state.autoRefresh) fetchGithubPrs(false);

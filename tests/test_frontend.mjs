@@ -2753,4 +2753,180 @@ test("What's Happening button opens plain-English activity drawer and fetches /a
   assert.ok(drawer.classList.contains("collapsed"), "Activity drawer should close on × click");
 });
 
+test("World Builder pipeline toggle switches workspace, enforces guard, launches with cap <= 8, and handles post-run actions", async () => {
+  const wbPayload = {
+    ok: true,
+    is_running: false,
+    active_run_id: null,
+    config: {
+      preset: "the-winds-of-murim",
+      config_source: "auto-detected",
+      provider: "openai-codex",
+      model: "gpt-6.3-astra",
+      thinking: "high",
+      max_workers_cap: 8,
+      blender_max_concurrent: 4,
+      allow_paths: ["Staging/", "tools/dcc/", "Content/Data/", "VERSION"],
+      deny_paths: ["Source/", "Config/", "quality-gates/"],
+    },
+    guard: {
+      allowed: true,
+      can_override: false,
+      hard_blocks: [],
+      soft_blocks: [],
+      reasons: [],
+      base_branch: "main",
+      base_version: "v0.2.2",
+      next_tag: "v0.2.3-persistence",
+    },
+    current_run: {
+      run_id: "v0.2.3-persistence-20261215-050000",
+      tag: "v0.2.3-persistence",
+      branch: "v0.2.3-persistence",
+      base_branch: "main",
+      base_version: "v0.2.2",
+      worktree_path: "/tmp/wb-the-winds-of-murim-v0.2.3-persistence",
+      worktree_exists: true,
+      status: "completed",
+      phase: "completed",
+      max_workers: 8,
+      local_tag_created: true,
+      draft_pr_url: null,
+      workers: {
+        "d1-lanterns": {
+          id: "d1-lanterns",
+          title: "D1 lantern clusters",
+          leases: ["Staging/Meshes/Shuangjin/Details/"],
+          status: "merged",
+        },
+        "d2-rogue": {
+          id: "d2-rogue",
+          title: "Rogue C++ edit",
+          leases: ["tools/dcc/build_shuangjin_details.py"],
+          status: "scope_rejected",
+        },
+      },
+      scope_violations: [{ path: "Source/MurimCore/Core.cpp", reason: "denied_by:Source/" }],
+      audits: {
+        scope_diff: { status: "passed", summary: "4 changed files — all inside allowlist" },
+        ue_import: { status: "passed", summary: "Serialized UE5 import/assembly succeeded" },
+        validators: { status: "passed", summary: "All 4 deterministic checks passed" },
+        autofix: { status: "skipped", summary: "Validators passed on first run" },
+        code_review: { status: "passed", summary: "Reviewed 2 script/JSON files" },
+        art_audit: { status: "passed", summary: "Art audit completed" },
+        perf_audit: { status: "skipped", summary: "Not enabled at launch" },
+      },
+    },
+    runs: [
+      {
+        run_id: "v0.2.3-persistence-20261215-050000",
+        tag: "v0.2.3-persistence",
+        status: "completed",
+        phase: "completed",
+        started_at: "2026-12-15T05:00:00Z",
+        duration_sec: 3600,
+        max_workers: 8,
+        worktree_exists: true,
+      },
+    ],
+    events: [
+      { ts: "2026-12-15T05:00:01Z", type: "run_started", message: "Started World Builder v0.2.3-persistence" },
+      { ts: "2026-12-15T05:12:00Z", type: "scope_violation", message: "REJECTED worker d2-rogue merge" },
+    ],
+    asset_delta: { total_changed: 4, commits: [{ sha: "abcdef12", subject: "add lanterns" }] },
+    report_md: "# World Builder Run Report — `v0.2.3-persistence`\n\nAll clean.",
+    previews: [{ path: "Saved/Previews/d1_sheet.png", name: "d1_sheet.png" }],
+  };
+
+  const { doc, apiCalls, flush } = createMockRuntime(
+    {
+      project: { id: "demo", name: "The Winds of Murim", version: "v0.2.2", versions: ["v0.2.2"] },
+    },
+    async ({ url, method, body }) => {
+      if (url.startsWith("/api/world-builder/state")) {
+        return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(wbPayload)) };
+      }
+      if (url.startsWith("/api/world-builder/log")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, exists: true, content: "LEAD LOG LINE 1\n" }) };
+      }
+      if (url === "/api/world-builder/start" && method === "POST") {
+        wbPayload.is_running = true;
+        wbPayload.current_run.status = "running";
+        wbPayload.current_run.phase = "building";
+        return { ok: true, status: 200, json: async () => ({ ok: true, run: wbPayload.current_run }) };
+      }
+      if (url === "/api/world-builder/wrap-up" && method === "POST") {
+        wbPayload.current_run.phase = "wrapping_up";
+        return { ok: true, status: 200, json: async () => ({ ok: true, run: wbPayload.current_run }) };
+      }
+      if (url === "/api/world-builder/stop" && method === "POST") {
+        wbPayload.is_running = false;
+        wbPayload.current_run.status = "completed";
+        wbPayload.current_run.phase = "completed";
+        return { ok: true, status: 200, json: async () => ({ ok: true, run: wbPayload.current_run }) };
+      }
+      if (url === "/api/world-builder/draft-pr" && method === "POST") {
+        wbPayload.current_run.draft_pr_url = "https://github.com/zunsxl/the-winds-of-murim/pull/99";
+        return { ok: true, status: 200, json: async () => ({ ok: true, url: wbPayload.current_run.draft_pr_url }) };
+      }
+      if (url === "/api/world-builder/cleanup" && method === "POST") {
+        wbPayload.current_run.worktree_exists = false;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return undefined;
+    },
+  );
+  await flush();
+
+  const shell = doc.querySelector(".app-shell");
+  assert.equal(shell.dataset.pipeline, "release");
+
+  // Toggle to World Builder pipeline
+  doc.getElementById("btn-pipeline-wb").click();
+  await flush();
+  assert.equal(shell.dataset.pipeline, "world-builder");
+  assert.equal(doc.getElementById("wb-next-tag").textContent, "v0.2.3-persistence");
+  assert.match(doc.getElementById("wb-workers-subtitle").textContent, /cap 8/);
+  assert.match(doc.getElementById("wb-scope-alert-badge").textContent, /1 Scope Violation/);
+  assert.match(doc.getElementById("wb-pane-events").innerHTML, /scope_violation/);
+  assert.match(doc.getElementById("wb-pane-audits").innerHTML, /4\. Scoped Code Review/);
+  assert.match(doc.getElementById("wb-pane-audits").innerHTML, /World Builder Run Report/);
+
+  // Create Draft PR & Cleanup post-run actions
+  doc.getElementById("btn-wb-draft-pr").click();
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url === "/api/world-builder/draft-pr" && c.method === "POST"));
+
+  doc.getElementById("btn-wb-cleanup").click();
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url === "/api/world-builder/cleanup" && c.method === "POST"));
+
+  // Start a new World Builder run with optional focus brief & cap 6
+  doc.getElementById("wb-max-workers").value = "6";
+  doc.getElementById("wb-focus-brief").value = "Shuangjin D1 stalls and lanterns";
+  doc.getElementById("btn-wb-start").click();
+  await flush();
+  const startCall = apiCalls.find((c) => c.url === "/api/world-builder/start" && c.method === "POST");
+  assert.ok(startCall, "Expected POST /api/world-builder/start");
+  const startBody = typeof startCall.body === "string" ? JSON.parse(startCall.body) : startCall.body;
+  assert.equal(startBody.duration_sec, 3600);
+  assert.equal(startBody.max_workers, 6);
+  assert.equal(startBody.focus_brief, "Shuangjin D1 stalls and lanterns");
+  assert.equal(startBody.include_perf_audit, false);
+
+  // Trigger Wrap Up Now and Hard Stop while running
+  doc.getElementById("btn-wb-wrap-up").click();
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url === "/api/world-builder/wrap-up" && c.method === "POST"));
+
+  doc.getElementById("btn-wb-stop").click();
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url === "/api/world-builder/stop" && c.method === "POST"));
+
+  // Switch back to Release Pipeline cleanly
+  doc.getElementById("btn-pipeline-release").click();
+  assert.equal(shell.dataset.pipeline, "release");
+});
+
+
 

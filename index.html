@@ -18,7 +18,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell" data-pipeline="release">
     <!-- Top Header -->
     <header class="topbar">
       <div class="topbar-left">
@@ -28,6 +28,12 @@
             <h1 id="project-name">Agent Workflow Monitor</h1>
             <div class="subtitle" id="project-subtitle">Connecting to orchestrator...</div>
           </div>
+        </div>
+        <div class="pipeline-mode-switch" id="pipeline-mode-switch" role="tablist" aria-label="Switch execution pipeline">
+          <button class="pipeline-mode-btn active" id="btn-pipeline-release" data-pipeline-mode="release" type="button" role="tab" aria-selected="true">Release Pipeline</button>
+          <button class="pipeline-mode-btn" id="btn-pipeline-wb" data-pipeline-mode="world-builder" type="button" role="tab" aria-selected="false">
+            <span class="wb-live-dot" id="wb-live-dot"></span>World Builder
+          </button>
         </div>
         <select id="project-select" class="version-select" title="Select GitHub / local project"></select>
         <button id="btn-clone-project" class="btn-secondary" style="display:none;" title="Clone this GitHub repository locally">Clone Locally</button>
@@ -190,6 +196,136 @@
           </div>
         </div>
       </aside>
+    </main>
+
+    <!-- Dedicated Manual Persistence Pipeline: World Builder Workspace -->
+    <main class="wb-workspace" id="world-builder-view" aria-label="World Builder Pipeline">
+      <section class="wb-sidebar">
+        <div class="wb-card wb-launch-card">
+          <div class="wb-card-head">
+            <div>
+              <h2>World Builder Pipeline</h2>
+              <div class="wb-card-sub">Persistence Mode · Manual Trigger · World Detail Only</div>
+            </div>
+            <span class="wb-tag-pill" id="wb-next-tag">v--</span>
+          </div>
+
+          <div class="wb-guard-box" id="wb-guard-box">
+            Checking repository baseline...
+          </div>
+
+          <label class="wb-checkbox-row" id="wb-override-wrap" style="display:none;">
+            <input type="checkbox" id="wb-override-guard" />
+            <span>Override in-development guard (force launch from base commit)</span>
+          </label>
+
+          <div class="wb-form-grid">
+            <div class="wb-field">
+              <label for="wb-duration-select">Build Ceiling (Two-Stage Timer, Max 1 HR)</label>
+              <select id="wb-duration-select" class="version-select wb-input">
+                <option value="900">15m (12m soft / 15m hard)</option>
+                <option value="1800">30m (24m soft / 30m hard)</option>
+                <option value="2700">45m (36m soft / 45m hard)</option>
+                <option value="3600" selected>60m (50m soft / 60m hard)</option>
+              </select>
+            </div>
+            <div class="wb-field">
+              <label for="wb-max-workers">Worker Sub-Agent Cap (1–8 max)</label>
+              <select id="wb-max-workers" class="version-select wb-input">
+                <option value="1">Up to 1 worker</option>
+                <option value="2">Up to 2 workers</option>
+                <option value="4">Up to 4 workers</option>
+                <option value="6">Up to 6 workers</option>
+                <option value="8" selected>Up to 8 workers (cap)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="wb-field">
+            <label for="wb-focus-brief">Focus Brief <span class="wb-muted">(optional — leave blank to auto-survey art direction &amp; city layout)</span></label>
+            <textarea id="wb-focus-brief" class="wb-textarea" rows="3" placeholder="e.g. Expand Shuangjin City D1–D6 street props, market stalls, awnings, lantern clusters, and waterfront vibrancy — no new systems."></textarea>
+          </div>
+
+          <label class="wb-checkbox-row">
+            <input type="checkbox" id="wb-include-perf" />
+            <span>Run Package + Playtest + Performance Audit after build (heavy)</span>
+          </label>
+
+          <div class="wb-model-note" id="wb-model-note">
+            Lead: <strong>openai-codex/gpt-6.3-astra</strong> (persistent) · Workers: auto-managed non-persistent (max 4 CPU Blender · serialized UE5 import)
+          </div>
+
+          <div class="wb-launch-actions">
+            <button id="btn-wb-start" class="btn-primary wb-btn-full" type="button">▶ Start World Builder</button>
+            <div class="wb-active-controls" id="wb-active-controls" style="display:none;">
+              <button id="btn-wb-wrap-up" class="btn-secondary" type="button" title="Stop spawning new workers and let active workers finish &amp; merge">⏱ Wrap Up Now</button>
+              <button id="btn-wb-stop" class="btn-danger" type="button" title="Immediately stop build phase, clean dirty state, and run post-run audits">■ Hard Stop</button>
+            </div>
+          </div>
+          <div class="wb-action-status" id="wb-action-status"></div>
+        </div>
+
+        <div class="wb-card wb-scope-card">
+          <div class="wb-card-head">
+            <h3>Enforced Scope Boundaries</h3>
+            <span class="wb-muted" id="wb-config-source">auto-detected</span>
+          </div>
+          <div class="wb-scope-lists" id="wb-scope-lists"></div>
+        </div>
+
+        <div class="wb-card wb-history-card">
+          <div class="wb-card-head">
+            <h3>Run History</h3>
+            <span class="wb-muted" id="wb-history-count">0 runs</span>
+          </div>
+          <div class="wb-history-list" id="wb-history-list">
+            <div class="wb-empty">No World Builder runs yet.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="wb-main">
+        <div class="wb-card wb-status-header" id="wb-status-header">
+          <div class="wb-empty">Select a past run or launch a new World Builder persistence session.</div>
+        </div>
+
+        <div class="wb-card wb-workers-panel">
+          <div class="wb-card-head">
+            <h3>Worker Sub-Agents <span class="wb-muted" id="wb-workers-subtitle">(0 active · cap 8)</span></h3>
+            <span class="wb-scope-alert-badge" id="wb-scope-alert-badge" style="display:none;">0 Scope Violations</span>
+          </div>
+          <div class="wb-workers-grid" id="wb-workers-grid">
+            <div class="wb-empty">No workers dispatched yet. The Lead spawns only as many isolated worktree workers as needed (up to the configured cap).</div>
+          </div>
+        </div>
+
+        <div class="wb-card wb-output-panel">
+          <div class="wb-output-tabs" id="wb-output-tabs">
+            <button class="wb-tab-btn active" data-wb-tab="events" type="button">Events &amp; Loggers</button>
+            <button class="wb-tab-btn" data-wb-tab="audits" type="button">Audits &amp; Report</button>
+            <button class="wb-tab-btn" data-wb-tab="previews" type="button">Visual Previews</button>
+            <button class="wb-tab-btn" data-wb-tab="logs" type="button">Agent Transcripts</button>
+            <div class="wb-postrun-actions" id="wb-postrun-actions">
+              <button id="btn-wb-draft-pr" class="btn-secondary" type="button" style="display:none;">Create Draft PR</button>
+              <button id="btn-wb-cleanup" class="btn-secondary" type="button" style="display:none;">Clean Up Worktree</button>
+            </div>
+          </div>
+          <div class="wb-tab-body">
+            <div class="wb-tab-pane active" id="wb-pane-events"></div>
+            <div class="wb-tab-pane" id="wb-pane-audits"></div>
+            <div class="wb-tab-pane" id="wb-pane-previews"></div>
+            <div class="wb-tab-pane" id="wb-pane-logs">
+              <div class="wb-log-toolbar">
+                <select id="wb-log-target" class="version-select">
+                  <option value="lead">Lead World Builder</option>
+                </select>
+                <button id="btn-wb-refresh-log" class="btn-secondary" type="button">Refresh Log</button>
+              </div>
+              <pre class="wb-log-pre" id="wb-log-pre">Select a run to inspect transcripts.</pre>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <!-- Bottom Activity & System Tabs -->
