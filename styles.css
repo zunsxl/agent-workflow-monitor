@@ -4436,7 +4436,7 @@ html, body {
 }
 
 /* ==========================================================================
-   Top-Level Pipeline Toggle & World Builder Persistence Pipeline
+   Top-Level Pipeline Toggle & World Builder Pipeline
    ========================================================================== */
 
 .pipeline-mode-switch {
@@ -4493,7 +4493,7 @@ html, body {
   display: none;
   flex: 1;
   min-height: 0;
-  grid-template-columns: 380px 1fr;
+  grid-template-columns: 380px minmax(0, 1fr);
   gap: 14px;
   padding: 14px 18px 18px;
   overflow: hidden;
@@ -4503,6 +4503,10 @@ html, body {
   display: grid;
 }
 
+.app-shell[data-pipeline="world-builder"] #summary-pills,
+.app-shell[data-pipeline="world-builder"] #watchdog-dot,
+.app-shell[data-pipeline="world-builder"] #btn-activity-summary,
+.app-shell[data-pipeline="world-builder"] .mobile-nav,
 .app-shell[data-pipeline="world-builder"] #version-select,
 .app-shell[data-pipeline="world-builder"] #btn-check-prs,
 .app-shell[data-pipeline="world-builder"] #btn-mobile-hub-toggle,
@@ -4528,7 +4532,33 @@ html, body {
   flex-direction: column;
   gap: 12px;
   min-height: 0;
-  overflow: hidden;
+  overflow-y: auto;
+}
+
+.wb-workspace {
+  overflow-wrap: anywhere;
+}
+
+.wb-card-head, .wb-log-toolbar, .wb-postrun-actions, .wb-worker-head {
+  flex-wrap: wrap;
+}
+
+.wb-field, .wb-log-toolbar select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.wb-workspace button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wb-failure {
+  color: #fecdd3;
+  border-left: 3px solid var(--failed);
+  background: rgba(251, 113, 133, 0.12);
+  padding: 10px;
+  white-space: pre-wrap;
 }
 
 .wb-card {
@@ -4809,6 +4839,8 @@ html, body {
 }
 
 .wb-worker-card {
+  text-align: left;
+  color: var(--running);
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -4862,7 +4894,7 @@ html, body {
 
 .wb-output-panel {
   flex: 1;
-  min-height: 0;
+  min-height: 290px;
   overflow: hidden;
 }
 
@@ -5055,10 +5087,75 @@ html, body {
   color: #cbd5e1;
 }
 
+@media (min-width: 769px) {
+  .topbar, .topbar-left, .topbar-right {
+    flex-wrap: wrap;
+  }
+
+  .topbar-left, .topbar-right, .topbar-center {
+    max-width: 100%;
+  }
+}
+
 @media (max-width: 1080px) {
   .wb-workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: max-content;
     overflow-y: auto;
+  }
+
+  .wb-sidebar, .wb-main, .wb-output-panel {
+    overflow: visible;
+    flex: none;
+  }
+
+  .wb-tab-body {
+    flex: auto;
+    max-height: 65vh;
+  }
+}
+
+@media (max-width: 768px) {
+  .pipeline-mode-switch, .app-shell[data-pipeline="world-builder"] #project-select {
+    grid-column: 1 / -1;
+    max-width: 100%;
+  }
+
+  .pipeline-mode-btn {
+    flex: 1;
+    justify-content: center;
+    min-height: 36px;
+    padding-inline: 4px;
+  }
+
+  .app-shell[data-pipeline="world-builder"] .topbar {
+    position: static;
+  }
+
+  .app-shell[data-pipeline="world-builder"] {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .wb-workspace {
+    flex: auto;
+    overflow: visible;
+    padding: 10px;
+  }
+
+  .wb-form-grid, .wb-workers-grid, .wb-audit-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wb-postrun-actions {
+    margin-left: 0;
+  }
+
+  .wb-event-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .wb-event-row > :last-child {
+    grid-column: 1 / -1;
   }
 }
 

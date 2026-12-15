@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -70,7 +71,7 @@ class TestWorldBuilderCore(unittest.TestCase):
         hard_over, soft_over, grace_over = wb.compute_two_stage_timings(99999)
         self.assertEqual((hard_over, soft_over, grace_over), (3600, 3000, 600))
 
-        # Clamp tiny value up to 5m minimum
+        # Clamp tiny values up to the shortest (15m) preset.
         hard_low, soft_low, grace_low = wb.compute_two_stage_timings(30)
         self.assertEqual(hard_low, wb.MIN_DURATION_SEC)
         self.assertLess(soft_low, hard_low)
@@ -112,19 +113,19 @@ class TestWorldBuilderCore(unittest.TestCase):
     def test_version_increment_and_repeat_suffix(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _init_sample_twom_repo(Path(td), "0.2.2")
-            info = wb.compute_next_persistence_tag(repo, "main")
+            info = wb.compute_next_worldbuild_tag(repo, "main")
             self.assertEqual(info["base_version"], "v0.2.2")
-            self.assertEqual(info["next_tag"], "v0.2.3-persistence")
-            self.assertEqual(info["next_version_file"], "0.2.3-persistence")
+            self.assertEqual(info["next_tag"], "v0.2.3-worldbuild")
+            self.assertEqual(info["next_version_file"], "0.2.3-worldbuild")
 
-            # Simulate existing v0.2.3-persistence tag -> next run suffixes .2
-            _git(repo, "tag", "v0.2.3-persistence")
-            info2 = wb.compute_next_persistence_tag(repo, "main")
-            self.assertEqual(info2["next_tag"], "v0.2.3-persistence.2")
+            # Simulate existing v0.2.3-worldbuild tag -> next run suffixes .2
+            _git(repo, "tag", "v0.2.3-worldbuild")
+            info2 = wb.compute_next_worldbuild_tag(repo, "main")
+            self.assertEqual(info2["next_tag"], "v0.2.3-worldbuild.2")
 
-            _git(repo, "branch", "v0.2.3-persistence.2")
-            info3 = wb.compute_next_persistence_tag(repo, "main")
-            self.assertEqual(info3["next_tag"], "v0.2.3-persistence.3")
+            _git(repo, "branch", "v0.2.3-worldbuild.2")
+            info3 = wb.compute_next_worldbuild_tag(repo, "main")
+            self.assertEqual(info3["next_tag"], "v0.2.3-worldbuild.3")
 
     def test_in_dev_guard_and_mutual_exclusion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -134,7 +135,7 @@ class TestWorldBuilderCore(unittest.TestCase):
             # Clean main -> allowed
             g_clean = wb.check_world_builder_guard(repo, orch)
             self.assertTrue(g_clean["allowed"])
-            self.assertEqual(g_clean["next_tag"], "v0.2.3-persistence")
+            self.assertEqual(g_clean["next_tag"], "v0.2.3-worldbuild")
 
             # Open spec PR -> soft block (overridable)
             g_pr = wb.check_world_builder_guard(
@@ -160,28 +161,29 @@ class TestWorldBuilderCore(unittest.TestCase):
 
 
 class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
-    def test_worker_cap_disjoint_leases_scope_rejection_and_clean_merge(self) -> None:
+    @patch('world_builder_audits._role_command', return_value=[sys.executable, '-c', "print('WB_VERDICT: PASS')"])
+    def test_worker_cap_disjoint_leases_scope_rejection_and_clean_merge(self, review) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _init_sample_twom_repo(Path(td), "0.2.2")
             orch = repo / "Saved" / "Logs" / "orchestrator"
             mgr = wb.WorldBuilderManager()
 
-            def _lead_driver(wt: Path, st: dict) -> int:
+            @patch.dict(os.environ, PI_SUB_AGENT_DEPTH="0")
+            @patch.object(wbd, "_worker_command")
+            def _lead_driver(wt: Path, st: dict, command) -> int:
                 run_dir = Path(st["run_dir"])
                 # 1. Spawn worker 1 inside Staging/Meshes/Shuangjin/Details/
-                cmd_w1 = json.dumps(
-                    [
-                        sys.executable,
-                        "-c",
-                        (
-                            "import pathlib, subprocess;"
-                            "p = pathlib.Path('Staging/Meshes/Shuangjin/Details/lantern_d1.txt');"
-                            "p.write_text('lantern mesh\\n');"
-                            "subprocess.check_call(['git','add','-A']);"
-                            "subprocess.check_call(['git','commit','-m','add lantern d1'])"
-                        ),
-                    ]
-                )
+                command.return_value = [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import pathlib, subprocess;"
+                        "p = pathlib.Path('Staging/Meshes/Shuangjin/Details/lantern_d1.txt');"
+                        "p.write_text('lantern mesh\\n');"
+                        "subprocess.check_call(['git','add','-A']);"
+                        "subprocess.check_call(['git','commit','-m','add lantern d1'])"
+                    ),
+                ]
                 rc1 = wbd.main(
                     [
                         "--run-dir",
@@ -195,8 +197,6 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
                         "Staging/Meshes/Shuangjin/Details/lantern_d1.txt",
                         "--prompt",
                         "add lantern",
-                        "--custom-cmd-json",
-                        cmd_w1,
                     ]
                 )
                 assert rc1 == 0
@@ -215,8 +215,6 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
                         "Staging/Meshes/Shuangjin/Details/",
                         "--prompt",
                         "overlap",
-                        "--custom-cmd-json",
-                        cmd_w1,
                     ]
                 )
                 assert rc_overlap == 1
@@ -235,25 +233,21 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
                         "Source/MurimCore/Core.cpp",
                         "--prompt",
                         "bad",
-                        "--custom-cmd-json",
-                        cmd_w1,
                     ]
                 )
                 assert rc_denied == 1
 
                 # 4. Spawn worker 2 on a disjoint lease that illegally edits Source/MurimCore/Core.cpp
-                cmd_rogue = json.dumps(
-                    [
-                        sys.executable,
-                        "-c",
-                        (
-                            "import pathlib, subprocess;"
-                            "pathlib.Path('Source/MurimCore/Core.cpp').write_text('// hacked\\n');"
-                            "subprocess.check_call(['git','add','-A']);"
-                            "subprocess.check_call(['git','commit','-m','rogue cpp edit'])"
-                        ),
-                    ]
-                )
+                command.return_value = [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import pathlib, subprocess;"
+                        "pathlib.Path('Source/MurimCore/Core.cpp').write_text('// hacked\\n');"
+                        "subprocess.check_call(['git','add','-A']);"
+                        "subprocess.check_call(['git','commit','-m','rogue cpp edit'])"
+                    ),
+                ]
                 rc2 = wbd.main(
                     [
                         "--run-dir",
@@ -267,8 +261,6 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
                         "tools/dcc/build_shuangjin_details.py",
                         "--prompt",
                         "edit dcc",
-                        "--custom-cmd-json",
-                        cmd_rogue,
                     ]
                 )
                 assert rc2 == 0
@@ -295,8 +287,6 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
                         "tools/dcc/build_shuangjin_details.py",
                         "--prompt",
                         "late",
-                        "--custom-cmd-json",
-                        cmd_w1,
                     ]
                 )
                 assert rc_wrap == 2
@@ -322,16 +312,16 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
             self.assertIsNotNone(final)
             self.assertEqual(final["status"], "completed")
             self.assertTrue(final["local_tag_created"])
-            self.assertEqual(final["tag"], "v0.2.3-persistence")
+            self.assertEqual(final["tag"], "v0.2.3-worldbuild")
 
             wt = Path(final["worktree_path"])
             self.assertTrue((wt / "Staging" / "Meshes" / "Shuangjin" / "Details" / "lantern_d1.txt").is_file())
             self.assertEqual((wt / "Source" / "MurimCore" / "Core.cpp").read_text(encoding="utf-8"), "// core\n")
-            self.assertEqual((wt / "VERSION").read_text(encoding="utf-8").strip(), "0.2.3-persistence")
+            self.assertEqual((wt / "VERSION").read_text(encoding="utf-8").strip(), "0.2.3-worldbuild")
 
             # Verify local tag & report & events exist
             tags = _git(repo, "tag", "-l").splitlines()
-            self.assertIn("v0.2.3-persistence", tags)
+            self.assertIn("v0.2.3-worldbuild", tags)
             run_dir = Path(final["run_dir"])
             self.assertTrue((run_dir / "REPORT.md").is_file())
             self.assertTrue((run_dir / "asset-delta.json").is_file())
@@ -345,7 +335,7 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
             c_code, c_resp = mgr.cleanup_worktree(repo, orch, run_id)
             self.assertEqual(c_code, 200)
             self.assertFalse(wt.exists())
-            self.assertIn("v0.2.3-persistence", _git(repo, "tag", "-l").splitlines())
+            self.assertIn("v0.2.3-worldbuild", _git(repo, "tag", "-l").splitlines())
 
     def test_worker_cap_enforces_upper_limit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -353,9 +343,10 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
             orch = repo / "Saved" / "Logs" / "orchestrator"
             mgr = wb.WorldBuilderManager()
 
-            def _cap_driver(wt: Path, st: dict) -> int:
+            @patch.dict(os.environ, PI_SUB_AGENT_DEPTH="0")
+            @patch.object(wbd, "_worker_command", return_value=[sys.executable, "-c", "import time; time.sleep(2.5)"])
+            def _cap_driver(wt: Path, st: dict, command) -> int:
                 run_dir = Path(st["run_dir"])
-                sleep_cmd = json.dumps([sys.executable, "-c", "import time; time.sleep(2.5)"])
                 assert (
                     wbd.main(
                         [
@@ -368,8 +359,6 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
                             "Staging/Meshes/Shuangjin/Details/a.txt",
                             "--prompt",
                             "a",
-                            "--custom-cmd-json",
-                            sleep_cmd,
                         ]
                     )
                     == 0
@@ -386,8 +375,6 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
                             "Staging/Meshes/Shuangjin/Details/b.txt",
                             "--prompt",
                             "b",
-                            "--custom-cmd-json",
-                            sleep_cmd,
                         ]
                     )
                     == 0
@@ -404,8 +391,6 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
                         "Staging/Meshes/Shuangjin/Details/c.txt",
                         "--prompt",
                         "c",
-                        "--custom-cmd-json",
-                        sleep_cmd,
                     ]
                 )
                 assert rc3 == 1
@@ -418,7 +403,11 @@ class TestWorldBuilderDispatcherAndLifecycle(unittest.TestCase):
             while mgr.is_running(repo) and time.time() < deadline:
                 time.sleep(0.1)
             final = wb.load_world_builder_run(orch, resp["run"]["run_id"])
-            self.assertEqual(final["status"], "completed")
+            # Both mock workers deliberately produced no assets. A version bump alone must not be tagged.
+            self.assertEqual(final["status"], "failed")
+            self.assertIn('No world-detail checkpoint', final['error'])
+            self.assertFalse(final['local_tag_created'])
+            self.assertEqual(len(final['workers']), 2)
             mgr.cleanup_worktree(repo, orch, resp["run"]["run_id"])
 
     def test_blender_semaphore_runs_command(self) -> None:
@@ -460,7 +449,7 @@ class TestWorldBuilderHTTP(unittest.TestCase):
                     data = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(data["ok"])
                 self.assertTrue(data["guard"]["allowed"])
-                self.assertEqual(data["guard"]["next_tag"], "v0.2.3-persistence")
+                self.assertEqual(data["guard"]["next_tag"], "v0.2.3-worldbuild")
                 self.assertEqual(data["config"]["max_workers_cap"], 8)
 
                 # 2. POST without CSRF token -> 403

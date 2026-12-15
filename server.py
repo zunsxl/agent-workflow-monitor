@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,7 +46,10 @@ APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from world_builder import WORLD_BUILDER_MANAGER  # noqa: E402
+from world_builder import (  # noqa: E402
+    DEFAULT_DURATION_SEC, DEFAULT_WORKERS_CAP, DEV_BRANCH_RE, MAX_DURATION_SEC, MAX_WORKERS_CAP,
+    MIN_DURATION_SEC, MIN_WORKERS_CAP, WORLD_BUILDER_MANAGER,
+)
 
 
 def _load_or_create_csrf_token() -> str:
@@ -139,6 +143,7 @@ def _snapshot_future(key: tuple[Any, ...], collect: Callable[[], Any], ttl: floa
 _PR_CACHE_LOCK = threading.Lock()
 _PR_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 PR_CACHE_TTL_SEC = 25.0
+_PR_LIST_LIMIT = 50
 
 _USAGE_CACHE_LOCK = threading.Lock()
 _USAGE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -314,6 +319,8 @@ _AUTO_START_STATE: dict[str, Any] = {
 AUTO_START_POLL_SEC = 30.0
 HANDOFF_POLL_SEC = 5.0
 
+_REPO_LOCKS: dict[Path, threading.Lock] = {}
+_REPO_LOCKS_LOCK = threading.Lock()
 _LAUNCH_LOCK = threading.RLock()
 _ACTIVE_LAUNCHES: dict[tuple[str, str, str], dict[str, Any]] = {}
 _RESETTING_STAGES: set[tuple[str, str, str]] = set()
@@ -491,8 +498,10 @@ def _command_output(cmd: list[str], timeout: float = 4.0, *, env: dict[str, str]
             check=False,
             env=run_env,
         )
-        # Non-Git callers historically consume diagnostic output even on failure.
-        return proc.stdout if proc.returncode == 0 or not is_git else None
+        # A failed PR listing (even with partial stdout) is not a clean guard.
+        if proc.returncode and (is_git or cmd[1:3] == ["pr", "list"]):
+            return None
+        return proc.stdout
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
@@ -587,9 +596,15 @@ def is_git_repo(path: Path) -> bool:
     return (path / ".git").exists()
 
 
+def _is_wb_worktree(path: Path) -> bool:
+    # Integration and worker checkouts are siblings of the monitored repository.
+    # A normal clone named wb-* still has a .git directory, not a gitfile.
+    return path.name.startswith(("wb-", "wbw-")) and (path / ".git").is_file()
+
+
 def looks_like_monitored_project(path: Path, explicit_orch_rel: str | None = None) -> bool:
     """Return True if a Git repo has orchestrator runtime logs, toolkit, or technical specs."""
-    if not is_git_repo(path):
+    if not is_git_repo(path) or _is_wb_worktree(path):
         return False
     if explicit_orch_rel and (path / explicit_orch_rel).is_dir():
         return True
@@ -703,7 +718,7 @@ def discover_projects(
 
     def index_local_repo(p: Path) -> None:
         resolved = p.resolve()
-        if not is_git_repo(resolved):
+        if not is_git_repo(resolved) or _is_wb_worktree(resolved):
             return
         local_by_name.setdefault(resolved.name.lower(), resolved)
         slug = _parse_github_slug(resolved)
@@ -712,7 +727,7 @@ def discover_projects(
 
     def add_path(p: Path) -> None:
         resolved = p.resolve()
-        if resolved not in seen_paths and resolved.is_dir():
+        if resolved not in seen_paths and resolved.is_dir() and not _is_wb_worktree(resolved):
             seen_paths.add(resolved)
             ordered_paths.append(resolved)
 
@@ -2410,13 +2425,15 @@ def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str,
             "--state",
             "open",
             "--limit",
-            "50",
+            str(_PR_LIST_LIMIT),
             "--json",
             "number,title,headRefName,headRefOid,url,updatedAt,author,isDraft,state",
         ],
         timeout=8.0,
     )
     prs: list[dict[str, Any]] = []
+    dev_prs: list[dict[str, Any]] = []
+    pr_check_error = ""
     gh_versions_set: set[str] = set()
     version_meta: dict[str, dict[str, Any]] = {}
     err = ""
@@ -2431,14 +2448,23 @@ def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str,
         if not isinstance(items, list):
             items = []
             err = "Unexpected gh pr list payload"
+        if len(items) >= _PR_LIST_LIMIT:
+            pr_check_error = f"Open PR list may be truncated at {_PR_LIST_LIMIT} results"
         for item in items:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or not isinstance(item.get("headRefName"), str) or not item["headRefName"]:
+                pr_check_error = "Incomplete GitHub PR data"
                 continue
-            head_ref = str(item.get("headRefName") or "")
+            head_ref = item["headRefName"]
             pr_state = str(item.get("state") or "OPEN").upper()
             if pr_state != "OPEN":
+                if pr_state not in ("CLOSED", "MERGED"):
+                    pr_check_error = "Unknown GitHub PR state"
                 continue
+            # Keep all development heads, even when spec and impl share a version.
+            # Only spec PRs belong in `prs`, which also feeds PM automation.
             vm = GITHUB_PR_VERSION_RE.match(head_ref)
+            if vm or DEV_BRANCH_RE.match(head_ref):
+                dev_prs.append({"number": item.get("number"), "branch": head_ref})
             if vm:
                 ver = vm.group(1)
                 gh_versions_set.add(ver)
@@ -2487,6 +2513,8 @@ def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str,
         "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "repo": slug,
         "prs": prs,
+        "dev_prs": dev_prs,
+        "pr_check_error": pr_check_error,
         "github_versions": _sort_versions_desc(gh_versions_set),
         "version_meta": version_meta,
         "error": err,
@@ -2587,12 +2615,36 @@ def _meta_matches_version(meta: dict[str, Any], version: str) -> bool:
     return True
 
 
+def _repo_key(project_dir: Path) -> Path:
+    config = _resolve_git_config_file(project_dir)
+    return (config.parent if config else project_dir / ".git").resolve()
+
+
+def _repo_launch_lock(project_dir: Path) -> threading.Lock:
+    key = _repo_key(project_dir)
+    with _REPO_LOCKS_LOCK:
+        return _REPO_LOCKS.setdefault(key, threading.Lock())
+
+
+@contextmanager
+def _release_launch_allowed(project_dir: Path):
+    # Always take the repository gate BEFORE any registry lock. Never hold a
+    # registry lock when consulting the manager or while waiting on GitHub.
+    with _repo_launch_lock(project_dir):
+        yield not _is_wb_worktree(project_dir) and not WORLD_BUILDER_MANAGER.is_running(project_dir)
+
+
+def _wb_conflict() -> tuple[int, dict[str, Any]]:
+    return HTTPStatus.CONFLICT, {"error": "World Builder is active on this repository.", "world_builder_active": True}
+
+
 def _register_launched_proc(
     orch_dir: Path,
     version: str,
     stage_id: str,
     proc: subprocess.Popen[Any],
     *,
+    project_dir: Path,
     role: str = "",
 ) -> None:
     """Track an in-flight spawned pipeline/stage subprocess and reap it cleanly upon exit."""
@@ -2605,6 +2657,7 @@ def _register_launched_proc(
         "pid": proc.pid,
         "pgid": pgid,
         "proc": proc,
+        "repo_key": _repo_key(project_dir),
         "stage_id": stage_id,
         "version": version,
         "role": role,
@@ -2628,7 +2681,7 @@ def _register_launched_proc(
     threading.Thread(target=_reap, daemon=True).start()
 
 
-def _is_release_pipeline_active(orch_dir: Path | None) -> bool:
+def _is_release_pipeline_active(orch_dir: Path | None, repo_key: Path | None = None) -> bool:
     """Return True if any Release Pipeline process is currently alive for `orch_dir`."""
     if orch_dir is None:
         return False
@@ -2638,40 +2691,82 @@ def _is_release_pipeline_active(orch_dir: Path | None) -> bool:
         orch_key = str(orch_dir)
     with _LAUNCH_LOCK:
         for (k_orch, _, _), entry in list(_ACTIVE_LAUNCHES.items()):
-            if k_orch != orch_key:
+            if k_orch != orch_key and (repo_key is None or entry.get("repo_key") != repo_key):
                 continue
             proc = entry.get("proc")
+            if proc is not None:
+                if proc.poll() is None:
+                    return True
+                continue
             pid = entry.get("pid")
-            if proc is not None and proc.poll() is not None:
-                continue
             if isinstance(pid, int) and pid > 0 and pid_alive(pid):
                 return True
-    active_dir = orch_dir / "active"
-    if active_dir.is_dir():
-        for p in active_dir.glob("*.json"):
-            if p.name.endswith(".exit.json"):
-                continue
-            try:
-                data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            pid = data.get("pid")
-            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+    with _OVERSEER_LOCK:
+        for (key, _), entry in _OVERSEER_ACTIVE.items():
+            if entry.get("busy") and (key == orch_key or (repo_key is not None and entry.get("repo_key") == repo_key)):
                 return True
+
+    def live(data: Any, field: str = "pid") -> bool:
+        pid = data.get(field) if isinstance(data, dict) else None
+        return type(pid) is int and pid > 0 and pid_alive(pid)
+
+    for path in (orch_dir / "active").glob("*.json"):
+        if not path.name.endswith(".exit.json") and live(safe_read_json(path)):
+            return True
+    # After a monitor restart, runners and individual stages can outlive the
+    # in-memory registry, without an active/*.json dispatch record.
+    for path in orch_dir.glob("v*/pipeline-state.json"):
+        state = safe_read_json(path)
+        if not isinstance(state, dict):
+            continue
+        if state.get("status") == "running" and live(state, "runner_pid"):
+            return True
+        stages = state.get("stages")
+        if isinstance(stages, dict) and any(live(s) and s.get("status") == "running" for s in stages.values()):
+            return True
+    for path in orch_dir.glob("v*/overseer/state.json"):
+        state = safe_read_json(path)
+        if live(state) and (state.get("busy") or state.get("status") == "intervening"):
+            return True
     return False
 
 
-def _cached_open_prs_for_project(project_dir: Path | None, github_slug: str | None) -> list[dict[str, Any]]:
-    """Return cached open GitHub PRs if available (non-blocking)."""
-    key = github_slug or (str(project_dir.resolve()) if project_dir else "")
-    if not key:
-        return []
-    entry = _PR_CACHE.get(key)
-    if isinstance(entry, dict):
-        data = entry.get("data")
-        if isinstance(data, dict) and isinstance(data.get("prs"), list):
-            return data["prs"]
-    return []
+def _repo_release_active(project_dir: Path, orch_dir: Path, projects: list[dict[str, Any]]) -> bool:
+    key = _repo_key(project_dir)
+    if _is_release_pipeline_active(orch_dir, key):
+        return True
+    return any(
+        p.get("path") and p.get("orch_dir") and Path(p["orch_dir"]) != orch_dir
+        and _repo_key(Path(p["path"])) == key and _is_release_pipeline_active(Path(p["orch_dir"]))
+        for p in projects
+    )
+
+
+def _wb_pr_check(project_dir: Path, github_slug: str | None, *, refresh: bool) -> tuple[list[dict[str, Any]], str]:
+    """Use the normal (lowercase slug, resolved checkout) PR cache and TTL for UI reads only."""
+    try:
+        slug = github_slug or _parse_github_slug(project_dir)
+        if not slug and _command_output(["git", "-C", str(project_dir), "remote"]) == "":
+            return [], ""  # A confirmed local-only repository has no remote PRs.
+        snap = fetch_github_spec_prs(project_dir, None, force_refresh=refresh, github_slug=slug)
+        error = snap.get("error") or snap.get("pr_check_error") or ""
+        if error and not (snap.get("dev_prs") or snap.get("prs") or snap.get("version_meta")):
+            return [], str(error)
+        prs = snap.get("dev_prs")
+        if prs is None:
+            # Older snapshots expose only spec PRs plus a representative head per version.
+            prs = list(snap["prs"])
+            branches = {pr.get("branch") or pr.get("headRefName") for pr in prs}
+            for meta in snap.get("version_meta", {}).values():
+                if meta["branch"] not in branches:
+                    prs.append({"branch": meta["branch"], "number": meta.get("pr_number")})
+            if snap.get("github_versions") and not prs:
+                error = error or "Incomplete GitHub PR data"
+        if not isinstance(prs, list) or not all(isinstance(pr, dict) and (pr.get("branch") or pr.get("headRefName")) for pr in prs):
+            raise ValueError("Invalid GitHub PR data")
+        return prs, str(error)
+    except Exception as exc:
+        return [], f"Unable to verify open GitHub PRs: {exc}"
 
 
 def _get_live_launched_pid(orch_dir: Path, version: str, stage_ids: list[str] | set[str]) -> int | None:
@@ -2741,10 +2836,12 @@ def start_pipeline_run(
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
 
     ver_dir = orch_dir / version
-    ver_dir.mkdir(parents=True, exist_ok=True)
     role_defaults = get_role_defaults(project_dir)
 
-    with _LAUNCH_LOCK:
+    with _release_launch_allowed(project_dir) as allowed, _LAUNCH_LOCK:
+        if not allowed:
+            return _wb_conflict()
+        ver_dir.mkdir(parents=True, exist_ok=True)
         existing = safe_read_json(ver_dir / "pipeline-state.json") or {}
         rpid = existing.get("runner_pid")
         if existing.get("status") == "running" and isinstance(rpid, int) and pid_alive(rpid):
@@ -2831,7 +2928,7 @@ def start_pipeline_run(
             )
         finally:
             fh.close()
-        _register_launched_proc(orch_dir, version, "__PIPELINE__", proc)
+        _register_launched_proc(orch_dir, version, "__PIPELINE__", proc, project_dir=project_dir)
 
     try:
         wake_overseer(
@@ -3884,7 +3981,9 @@ def run_stage_action(
         except Exception:
             return HTTPStatus.CONFLICT, {"error": f"Cannot verify prerequisites for {stage_id}"}
 
-    with _LAUNCH_LOCK:
+    with _release_launch_allowed(project_dir) as allowed, _LAUNCH_LOCK:
+        if not allowed:
+            return _wb_conflict()
         live_pid = _find_live_stage_pid(orch_dir, version, stage_id, project_dir=project_dir, check_ps=False)
         if live_pid is not None:
             return HTTPStatus.CONFLICT, {
@@ -3968,7 +4067,7 @@ def run_stage_action(
             )
         finally:
             fh.close()
-        _register_launched_proc(orch_dir, version, stage_id, proc, role=role)
+        _register_launched_proc(orch_dir, version, stage_id, proc, project_dir=project_dir, role=role)
     if stage_id == "PRODUCT-MANAGER" and action in ("start", "resume"):
         try:
             wake_overseer(
@@ -4712,7 +4811,7 @@ def set_automation_enabled(config: MonitorConfig, enabled: bool) -> dict[str, An
         if not proj.get("local_cloned") or not proj.get("path"):
             continue
         p_dir = Path(proj["path"])
-        if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
+        if _is_wb_worktree(p_dir) or not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
             continue
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
         snap = fetch_github_spec_prs(p_dir, o_dir, force_refresh=False, github_slug=proj.get("github_slug") or None)
@@ -4880,6 +4979,8 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
         if not proj.get("local_cloned") or not proj.get("path"):
             continue
         p_dir = Path(proj["path"])
+        if _is_wb_worktree(p_dir) or WORLD_BUILDER_MANAGER.is_running(p_dir):
+            continue
         if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
             continue
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
@@ -5039,6 +5140,8 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
         if not proj.get("local_cloned") or not proj.get("path"):
             continue
         p_dir = Path(proj["path"])
+        if _is_wb_worktree(p_dir) or WORLD_BUILDER_MANAGER.is_running(p_dir):
+            continue
         if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
             continue
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
@@ -5063,6 +5166,9 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
                 overrides=pr.get("spec_overrides") if isinstance(pr.get("spec_overrides"), dict) else {},
             )
             if status_code == HTTPStatus.CONFLICT:
+                if resp.get("world_builder_active"):
+                    with _AUTO_START_LOCK:
+                        _AUTO_START_STATE["seen_keys"].discard(skey)
                 continue
             ev = {
                 "time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -5877,7 +5983,9 @@ def trigger_overseer_turn(
     anomalies_list = list(anomalies or [])
     ov_cfg, rem_cfg = _resolve_overseer_models(project_dir, orch_dir, version)
 
-    with _OVERSEER_LOCK:
+    with _release_launch_allowed(project_dir) as allowed, _OVERSEER_LOCK:
+        if not allowed:
+            return _wb_conflict()
         odir = _overseer_dir(orch_dir, version)
         odir.mkdir(parents=True, exist_ok=True)
         st = _read_overseer_state(orch_dir, version, project_id=project_id)
@@ -5923,7 +6031,7 @@ def trigger_overseer_turn(
         except Exception:
             fh.close()
             raise
-        active_rec: dict[str, Any] = {"busy": True, "pid": None, "started_ts": started_ts}
+        active_rec: dict[str, Any] = {"busy": True, "pid": None, "started_ts": started_ts, "repo_key": _repo_key(project_dir)}
         _OVERSEER_ACTIVE[key] = active_rec
 
     def _finish(rc: int | None, error: str = "") -> None:
@@ -6161,6 +6269,8 @@ def tick_overseer_watchers(
         if not proj.get("local_cloned") or not proj.get("path"):
             continue
         p_dir = Path(proj["path"])
+        if _is_wb_worktree(p_dir) or WORLD_BUILDER_MANAGER.is_running(p_dir):
+            continue
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
         if not o_dir.is_dir():
             continue
@@ -10893,6 +11003,55 @@ class MonitorHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
 
 
+def _wb_run_id(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}", value) or ".." in value:
+        raise ValueError("Missing or invalid World Builder run ID")
+    return value
+
+
+def _wb_action(action: str, body: dict[str, Any], proj: dict[str, Any], projects: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+    project_dir, orch_dir = Path(proj["path"]), Path(proj["orch_dir"])
+    for field in ("include_perf_audit", "override_guard", "skip_audits"):
+        if field in body and not isinstance(body[field], bool):
+            raise ValueError(f"{field} must be a boolean")
+    if action == "start":
+        duration = body.get("duration_sec", DEFAULT_DURATION_SEC)
+        workers = body.get("max_workers", DEFAULT_WORKERS_CAP)
+        brief = body.get("focus_brief", "")
+        if type(duration) is not int or not MIN_DURATION_SEC <= duration <= MAX_DURATION_SEC:
+            raise ValueError(f"duration_sec must be an integer from {MIN_DURATION_SEC} to {MAX_DURATION_SEC}")
+        if type(workers) is not int or not MIN_WORKERS_CAP <= workers <= MAX_WORKERS_CAP:
+            raise ValueError(f"max_workers must be an integer from {MIN_WORKERS_CAP} to {MAX_WORKERS_CAP}")
+        if not isinstance(brief, str) or "\0" in brief or re.search(r"[\ud800-\udfff]", brief):
+            raise ValueError("Invalid focus_brief")
+        prs, error = _wb_pr_check(project_dir, proj.get("github_slug"), refresh=True)
+        with _repo_launch_lock(project_dir):
+            return WORLD_BUILDER_MANAGER.start_run(
+                project_dir, orch_dir, duration_sec=duration, max_workers=workers, focus_brief=brief,
+                include_perf_audit=body.get("include_perf_audit", False), override_guard=body.get("override_guard", False),
+                release_pipeline_active=_repo_release_active(project_dir, orch_dir, projects),
+                open_dev_prs=prs, pr_check_error=error,
+            )
+    if action in ("wrap-up", "stop"):
+        run_id = _wb_run_id(body["run_id"]) if "run_id" in body else None
+        with _repo_launch_lock(project_dir):
+            active = WORLD_BUILDER_MANAGER.get_active_run(project_dir)
+            if not active:
+                return HTTPStatus.NOT_FOUND, {"ok": False, "error": "No active World Builder run"}
+            if (run_id and active.get("run_id") != run_id) or (
+                active.get("project_dir") and Path(active["project_dir"]).resolve() != project_dir.resolve()
+            ):
+                return HTTPStatus.CONFLICT, {"ok": False, "error": "Active World Builder run does not match this request"}
+            if action == "wrap-up":
+                return WORLD_BUILDER_MANAGER.trigger_wrap_up(project_dir)
+            return WORLD_BUILDER_MANAGER.trigger_hard_stop(project_dir, skip_audits=body.get("skip_audits", False))
+    if action == "draft-pr":
+        return WORLD_BUILDER_MANAGER.create_draft_pr(project_dir, orch_dir, _wb_run_id(body.get("run_id")))
+    if action == "cleanup":
+        return WORLD_BUILDER_MANAGER.cleanup_worktree(project_dir, orch_dir, _wb_run_id(body.get("run_id")))
+    return HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown World Builder action"}
+
+
 class WorkflowHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     config: MonitorConfig = MonitorConfig([], [])
@@ -10999,7 +11158,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
     def _verify_post_security(self) -> tuple[bool, str]:
         token = (self.headers.get("X-CSRF-Token") or "").strip()
-        if not token or not secrets.compare_digest(token, CSRF_TOKEN):
+        if not token or not token.isascii() or not secrets.compare_digest(token, CSRF_TOKEN):
             return False, "Missing or invalid X-CSRF-Token"
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
@@ -11048,10 +11207,30 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             return None
         return target
 
+    def _local_project(self, params: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        # Never use resolve_project's dashboard fallback for a checkout-specific request.
+        project_id = params.get("project")
+        if "project" in params and (not isinstance(project_id, str) or not project_id.strip()):
+            self.send_json({"ok": False, "error": "Invalid project ID"}, status=HTTPStatus.BAD_REQUEST)
+            return None
+        projects = self.config.get_projects()
+        matches = [p for p in projects if not project_id or project_id in (p["id"], p.get("github_slug"))]
+        if len(matches) != 1:
+            status = HTTPStatus.CONFLICT if matches else HTTPStatus.NOT_FOUND
+            self.send_json({"ok": False, "error": "Unknown or ambiguous project; select a checkout ID"}, status=status)
+            return None
+        proj = matches[0]
+        if (not proj.get("local_cloned", True) or not proj.get("path") or not proj.get("orch_dir")
+                or not Path(proj["path"]).is_dir() or _is_wb_worktree(Path(proj["path"]))):
+            self.send_json({"ok": False, "error": "Select a local project checkout", "is_running": False, "runs": []},
+                           status=HTTPStatus.BAD_REQUEST)
+            return None
+        return proj, projects
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
-        qs = parse_qs(parsed.query)
+        qs = parse_qs(parsed.query, keep_blank_values=path.startswith("/api/world-builder/"))
         project_id = qs.get("project", [None])[0]
 
         if path in ("/api/files", "/api/images"):
@@ -11089,64 +11268,45 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(get_overseer_snapshot(proj["id"], p_dir, o_dir, version))
             return
 
-        if path == "/api/world-builder/state":
-            proj, _ = self.config.resolve_project(project_id)
-            if not proj.get("local_cloned", True) or not proj.get("path"):
-                self.send_json(
-                    {
-                        "ok": False,
-                        "error": f"Project {proj.get('display_name') or proj['name']} is not cloned locally yet.",
-                        "is_running": False,
-                        "runs": [],
-                    },
-                    status=HTTPStatus.BAD_REQUEST,
-                )
+        if path in ("/api/world-builder/state", "/api/world-builder/log", "/api/world-builder/preview"):
+            if any(len(values) != 1 for values in qs.values()):
+                self.send_json({"ok": False, "error": "Duplicate query parameter"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            p_dir = Path(proj["path"])
-            o_dir = Path(proj["orch_dir"])
-            run_id = qs.get("run", [None])[0]
-            wb_state = WORLD_BUILDER_MANAGER.collect_ui_state(
-                p_dir,
-                o_dir,
-                selected_run_id=run_id,
-                release_pipeline_active=_is_release_pipeline_active(o_dir),
-                open_dev_prs=_cached_open_prs_for_project(p_dir, proj.get("github_slug")),
-            )
+            resolved = self._local_project({k: v[0] for k, v in qs.items()})
+            if not resolved:
+                return
+            proj, projects = resolved
+            p_dir, o_dir = Path(proj["path"]), Path(proj["orch_dir"])
+            try:
+                run_id = _wb_run_id(qs.get("run", [None])[0]) if "run" in qs or not path.endswith("/state") else None
+                if path.endswith("/log"):
+                    target = qs.get("target", ["lead"])[0]
+                    tail_bytes = max(1024, min(500_000, int(qs.get("tail", ["120000"])[0])))
+                    code, resp = WORLD_BUILDER_MANAGER.read_log(o_dir, run_id, target=target, tail_bytes=tail_bytes)
+                    self.send_json(resp, status=code)
+                    return
+                if path.endswith("/preview"):
+                    preview_target = WORLD_BUILDER_MANAGER.resolve_preview_file(o_dir, run_id, qs.get("path", [""])[0])
+                    if preview_target is None:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Preview not found")
+                        return
+                    self.send_file(preview_target)
+                    return
+                prs, error = _wb_pr_check(p_dir, proj.get("github_slug"), refresh=False)
+                wb_state = WORLD_BUILDER_MANAGER.collect_ui_state(
+                    p_dir, o_dir, selected_run_id=run_id,
+                    release_pipeline_active=_repo_release_active(p_dir, o_dir, projects),
+                    open_dev_prs=prs, pr_check_error=error,
+                )
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
             wb_state["project"] = {
                 "id": proj["id"],
                 "name": proj.get("display_name") or proj["name"],
                 "path": str(p_dir),
             }
             self.send_json(wb_state)
-            return
-
-        if path == "/api/world-builder/log":
-            proj, _ = self.config.resolve_project(project_id)
-            if not proj.get("orch_dir"):
-                self.send_json({"ok": False, "error": "Project has no orchestrator directory"}, status=HTTPStatus.BAD_REQUEST)
-                return
-            run_id = qs.get("run", [""])[0]
-            target = qs.get("target", ["lead"])[0] or "lead"
-            try:
-                tail_bytes = max(1024, min(500_000, int(qs.get("tail", ["120000"])[0])))
-            except ValueError:
-                tail_bytes = 120_000
-            status_code, resp = WORLD_BUILDER_MANAGER.read_log(Path(proj["orch_dir"]), run_id, target=target, tail_bytes=tail_bytes)
-            self.send_json(resp, status=status_code)
-            return
-
-        if path == "/api/world-builder/preview":
-            proj, _ = self.config.resolve_project(project_id)
-            if not proj.get("orch_dir"):
-                self.send_error(HTTPStatus.NOT_FOUND, "Project not found")
-                return
-            run_id = qs.get("run", [""])[0]
-            rel = qs.get("path", [""])[0]
-            preview_target = WORLD_BUILDER_MANAGER.resolve_preview_file(Path(proj["orch_dir"]), run_id, rel)
-            if preview_target is None:
-                self.send_error(HTTPStatus.NOT_FOUND, "Preview not found")
-                return
-            self.send_file(preview_target)
             return
 
         if path in ("/api/state", "/api/activity"):
@@ -11299,7 +11459,10 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_POST(self) -> None:
-        ok, err = self._verify_post_security()
+        try:
+            ok, err = self._verify_post_security()
+        except ValueError:
+            ok, err = False, "Invalid Origin or Host"
         if not ok:
             self.send_json({"error": err}, status=HTTPStatus.FORBIDDEN)
             return
@@ -11386,8 +11549,21 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(resp, status=status_code)
             return
 
-        project_id = body.get("project")
-        proj, _ = self.config.resolve_project(str(project_id) if project_id else None)
+        if path.startswith(("/api/world-builder/", "/api/pipeline/")) or path in ("/api/stage/action", "/api/overseer/action"):
+            resolved = self._local_project(body)
+            if not resolved:
+                return
+            proj, projects = resolved
+            if path.startswith("/api/world-builder/"):
+                try:
+                    code, resp = _wb_action(path.removeprefix("/api/world-builder/"), body, proj, projects)
+                except ValueError as exc:
+                    code, resp = HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
+                self.send_json(resp, status=code)
+                return
+        else:
+            project_id = body.get("project")
+            proj, _ = self.config.resolve_project(str(project_id) if project_id else None)
 
         if path == "/api/project/clone":
             status_code, resp = self.config.clone_github_project(proj)
@@ -11490,63 +11666,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json({"error": f"Unsupported overseer action: {action}"}, status=HTTPStatus.BAD_REQUEST)
             return
 
-        if path == "/api/world-builder/start":
-            try:
-                duration_sec = int(body.get("duration_sec", 3600))
-            except (TypeError, ValueError):
-                duration_sec = 3600
-            try:
-                max_workers = int(body.get("max_workers", 8))
-            except (TypeError, ValueError):
-                max_workers = 8
-            status_code, resp = WORLD_BUILDER_MANAGER.start_run(
-                project_dir,
-                orch_dir,
-                duration_sec=duration_sec,
-                max_workers=max_workers,
-                focus_brief=str(body.get("focus_brief") or ""),
-                include_perf_audit=bool(body.get("include_perf_audit")),
-                override_guard=bool(body.get("override_guard")),
-                release_pipeline_active=_is_release_pipeline_active(orch_dir),
-                open_dev_prs=_cached_open_prs_for_project(project_dir, proj.get("github_slug")),
-            )
-            self.send_json(resp, status=status_code)
-            return
-
-        if path == "/api/world-builder/wrap-up":
-            status_code, resp = WORLD_BUILDER_MANAGER.trigger_wrap_up(project_dir)
-            self.send_json(resp, status=status_code)
-            return
-
-        if path == "/api/world-builder/stop":
-            status_code, resp = WORLD_BUILDER_MANAGER.trigger_hard_stop(
-                project_dir,
-                skip_audits=bool(body.get("skip_audits")),
-            )
-            self.send_json(resp, status=status_code)
-            return
-
-        if path == "/api/world-builder/draft-pr":
-            run_id = str(body.get("run_id") or "").strip()
-            status_code, resp = WORLD_BUILDER_MANAGER.create_draft_pr(project_dir, orch_dir, run_id)
-            self.send_json(resp, status=status_code)
-            return
-
-        if path == "/api/world-builder/cleanup":
-            run_id = str(body.get("run_id") or "").strip()
-            status_code, resp = WORLD_BUILDER_MANAGER.cleanup_worktree(project_dir, orch_dir, run_id)
-            self.send_json(resp, status=status_code)
-            return
-
         if path == "/api/pipeline/start":
-            if WORLD_BUILDER_MANAGER.is_running(project_dir):
-                self.send_json(
-                    {
-                        "error": "World Builder pipeline is currently active on this repository. Stop or wait for it to finish before starting the Release Pipeline.",
-                    },
-                    status=HTTPStatus.CONFLICT,
-                )
-                return
             version = str(body.get("version") or "").strip()
             branch = str(body.get("branch") or f"{version}-spec").strip()
             pr_num = body.get("pr_number")
@@ -11609,14 +11729,6 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             version = str(body.get("version") or "").strip()
             stage_id = str(body.get("stage_id") or "").strip()
             action = str(body.get("action") or "").strip().lower()
-            if action in ("start", "resume") and WORLD_BUILDER_MANAGER.is_running(project_dir):
-                self.send_json(
-                    {
-                        "error": "World Builder pipeline is currently active on this repository. Stop or wait for it to finish before starting a Release Pipeline stage.",
-                    },
-                    status=HTTPStatus.CONFLICT,
-                )
-                return
             branch = str(body.get("branch") or "").strip()
             pr_num = body.get("pr_number")
             pr_int: int | None = None

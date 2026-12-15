@@ -337,7 +337,7 @@ function parseHtmlInto(html, root, doc) {
   }
 }
 
-function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
+function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, search = "") {
   const doc = {
     activeElement: null,
     root: null,
@@ -823,7 +823,7 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
   const windowObj = {
     innerWidth: 1440,
     innerHeight: 900,
-    location: { search: "", pathname: "/" },
+    location: { search, pathname: "/" },
     history: { replaceState() {} },
     scrollTo() {},
     addEventListener(type, fn) {
@@ -851,6 +851,7 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
   };
 
   const timers = [];
+  const intervals = new Map();
   const sandbox = {
     window: windowObj,
     document: doc,
@@ -868,7 +869,10 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
       return timers.length;
     },
     clearTimeout() {},
-    setInterval: () => 1,
+    setInterval: (fn, ms) => {
+      intervals.set(ms, fn);
+      return intervals.size;
+    },
     clearInterval() {},
     requestAnimationFrame: (fn) => fn(),
     encodeURIComponent,
@@ -894,7 +898,7 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
     for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
   }
 
-  return { doc, windowObj, apiCalls, office3dCalls, savedOverrides, flush };
+  return { doc, windowObj, apiCalls, office3dCalls, savedOverrides, flush, intervals };
 }
 
 // ---------- Component Tests ----------
@@ -2756,6 +2760,8 @@ test("What's Happening button opens plain-English activity drawer and fetches /a
 test("World Builder pipeline toggle switches workspace, enforces guard, launches with cap <= 8, and handles post-run actions", async () => {
   const wbPayload = {
     ok: true,
+    project: { id: "demo" },
+    log_targets: ["audit:validator-dcc-retry", "audit:perf-profile", "audit:validator-dcc-retry"],
     is_running: false,
     active_run_id: null,
     config: {
@@ -2777,15 +2783,15 @@ test("World Builder pipeline toggle switches workspace, enforces guard, launches
       reasons: [],
       base_branch: "main",
       base_version: "v0.2.2",
-      next_tag: "v0.2.3-persistence",
+      next_tag: "v0.2.3-worldbuild",
     },
     current_run: {
-      run_id: "v0.2.3-persistence-20261215-050000",
-      tag: "v0.2.3-persistence",
-      branch: "v0.2.3-persistence",
+      run_id: "v0.2.3-worldbuild-20261215-050000",
+      tag: "v0.2.3-worldbuild",
+      branch: "v0.2.3-worldbuild",
       base_branch: "main",
       base_version: "v0.2.2",
-      worktree_path: "/tmp/wb-the-winds-of-murim-v0.2.3-persistence",
+      worktree_path: "/tmp/wb-the-winds-of-murim-v0.2.3-worldbuild",
       worktree_exists: true,
       status: "completed",
       phase: "completed",
@@ -2819,8 +2825,8 @@ test("World Builder pipeline toggle switches workspace, enforces guard, launches
     },
     runs: [
       {
-        run_id: "v0.2.3-persistence-20261215-050000",
-        tag: "v0.2.3-persistence",
+        run_id: "v0.2.3-worldbuild-20261215-050000",
+        tag: "v0.2.3-worldbuild",
         status: "completed",
         phase: "completed",
         started_at: "2026-12-15T05:00:00Z",
@@ -2830,15 +2836,15 @@ test("World Builder pipeline toggle switches workspace, enforces guard, launches
       },
     ],
     events: [
-      { ts: "2026-12-15T05:00:01Z", type: "run_started", message: "Started World Builder v0.2.3-persistence" },
+      { ts: "2026-12-15T05:00:01Z", type: "run_started", message: "Started World Builder v0.2.3-worldbuild" },
       { ts: "2026-12-15T05:12:00Z", type: "scope_violation", message: "REJECTED worker d2-rogue merge" },
     ],
     asset_delta: { total_changed: 4, commits: [{ sha: "abcdef12", subject: "add lanterns" }] },
-    report_md: "# World Builder Run Report — `v0.2.3-persistence`\n\nAll clean.",
+    report_md: "# World Builder Run Report — `v0.2.3-worldbuild`\n\nAll clean.",
     previews: [{ path: "Saved/Previews/d1_sheet.png", name: "d1_sheet.png" }],
   };
 
-  const { doc, apiCalls, flush } = createMockRuntime(
+  const { doc, apiCalls, windowObj, flush } = createMockRuntime(
     {
       project: { id: "demo", name: "The Winds of Murim", version: "v0.2.2", versions: ["v0.2.2"] },
     },
@@ -2851,6 +2857,7 @@ test("World Builder pipeline toggle switches workspace, enforces guard, launches
       }
       if (url === "/api/world-builder/start" && method === "POST") {
         wbPayload.is_running = true;
+        wbPayload.active_run_id = wbPayload.current_run.run_id;
         wbPayload.current_run.status = "running";
         wbPayload.current_run.phase = "building";
         return { ok: true, status: 200, json: async () => ({ ok: true, run: wbPayload.current_run }) };
@@ -2861,6 +2868,7 @@ test("World Builder pipeline toggle switches workspace, enforces guard, launches
       }
       if (url === "/api/world-builder/stop" && method === "POST") {
         wbPayload.is_running = false;
+        wbPayload.active_run_id = null;
         wbPayload.current_run.status = "completed";
         wbPayload.current_run.phase = "completed";
         return { ok: true, status: 200, json: async () => ({ ok: true, run: wbPayload.current_run }) };
@@ -2881,17 +2889,47 @@ test("World Builder pipeline toggle switches workspace, enforces guard, launches
   const shell = doc.querySelector(".app-shell");
   assert.equal(shell.dataset.pipeline, "release");
 
+  assert.equal(apiCalls.filter((c) => c.url.includes("world-builder")).length, 0);
+  assert.equal(doc.getElementById("btn-wb-start").disabled, true);
   // Toggle to World Builder pipeline
   doc.getElementById("btn-pipeline-wb").click();
   await flush();
   assert.equal(shell.dataset.pipeline, "world-builder");
-  assert.equal(doc.getElementById("wb-next-tag").textContent, "v0.2.3-persistence");
+  assert.equal(doc.getElementById("wb-next-tag").textContent, "v0.2.3-worldbuild");
   assert.match(doc.getElementById("wb-workers-subtitle").textContent, /cap 8/);
   assert.match(doc.getElementById("wb-scope-alert-badge").textContent, /1 Scope Violation/);
   assert.match(doc.getElementById("wb-pane-events").innerHTML, /scope_violation/);
   assert.match(doc.getElementById("wb-pane-audits").innerHTML, /4\. Scoped Code Review/);
   assert.match(doc.getElementById("wb-pane-audits").innerHTML, /World Builder Run Report/);
 
+  const log = doc.getElementById("wb-log-target");
+  assert.deepEqual(log.options.map((o) => o.value), ["lead", "worker:d1-lanterns", "worker:d2-rogue", "audit:validator-dcc-retry", "audit:perf-profile"]);
+  doc.querySelector('[data-wb-worker-log="d1-lanterns"]').click();
+  await flush();
+  assert.equal(log.value, "worker:d1-lanterns");
+  assert.match(doc.getElementById("wb-log-pre").textContent, /LEAD LOG LINE 1/);
+  log.value = "audit:validator-dcc-retry";
+  log.dispatchEvent({ type: "change" });
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url.includes("target=audit%3Avalidator-dcc-retry")));
+  doc.querySelector('[data-wb-tab="previews"]').click();
+  doc.querySelector("[data-wb-preview-url]").click();
+  assert.equal(doc.getElementById("img-lightbox").style.display, "flex");
+  assert.match(doc.getElementById("lightbox-img").src, /^\/api\/world-builder\/preview\?project=demo&run=/);
+  assert.equal(doc.getElementById("lightbox-caption").textContent, "Saved/Previews/d1_sheet.png");
+  doc.getElementById("btn-lightbox-close").click();
+
+  // Cancel both warnings, then reconfirm the exact run before allowing each action.
+  const warnings = [];
+  windowObj.confirm = (msg) => { warnings.push(msg); return false; };
+  doc.getElementById("btn-wb-draft-pr").click();
+  doc.getElementById("btn-wb-cleanup").click();
+  assert.match(warnings[0], /Push .* to origin/);
+  assert.match(warnings[1], /Uncommitted changes/);
+  assert.ok(warnings[1].includes(wbPayload.current_run.worktree_path));
+  assert.ok(warnings.every((msg) => msg.includes(wbPayload.current_run.run_id)));
+  assert.ok(!apiCalls.some((c) => c.method === "POST" && c.url.includes("world-builder")));
+  windowObj.confirm = () => true;
   // Create Draft PR & Cleanup post-run actions
   doc.getElementById("btn-wb-draft-pr").click();
   await flush();
@@ -2922,10 +2960,205 @@ test("World Builder pipeline toggle switches workspace, enforces guard, launches
   doc.getElementById("btn-wb-stop").click();
   await flush();
   assert.ok(apiCalls.some((c) => c.url === "/api/world-builder/stop" && c.method === "POST"));
+  for (const action of ["draft-pr", "cleanup", "wrap-up", "stop"]) {
+    const call = apiCalls.find((c) => c.url === `/api/world-builder/${action}`);
+    assert.equal(call.body.run_id, wbPayload.current_run.run_id);
+    assert.equal(call.body.project, "demo");
+  }
 
   // Switch back to Release Pipeline cleanly
   doc.getElementById("btn-pipeline-release").click();
   assert.equal(shell.dataset.pipeline, "release");
+});
+
+function wbFixture(id = "demo", run = "current") {
+  return {
+    ok: true, project: { id }, config: { max_workers_cap: 3 },
+    guard: { allowed: true, next_tag: `${id}-next` }, is_running: false, active_run_id: null,
+    current_run: { run_id: run, tag: `${id}-${run}`, status: "completed", local_tag_created: true,
+      worktree_path: `/tmp/wb-${run}`, worktree_exists: true },
+    runs: [{ run_id: "current", tag: "current" }, { run_id: "past", tag: "past" }],
+  };
+}
+
+const wbResponse = (payload, status = 200) => ({ ok: status === 200, status, json: async () => structuredClone(payload) });
+
+test("World Builder deep link uses resolved project, coalesces polls, fails closed, and enforces cap and run outcome", async () => {
+  const data = wbFixture();
+  let respond = () => wbResponse(data);
+  const { doc, flush, apiCalls, intervals } = createMockRuntime({ project: { id: "demo", name: "Demo" } }, ({ url }) => {
+    if (url.startsWith("/api/world-builder/state")) return respond();
+    if (url === "/api/world-builder/start") return wbResponse({ ok: false, error: "Start refused" }, 409);
+  }, "?pipeline=world-builder");
+  const el = (id) => doc.getElementById(id);
+  const tick = intervals.get(3000);
+  const reads = () => apiCalls.filter((c) => c.url.startsWith("/api/world-builder/state"));
+  await flush();
+  assert.deepEqual(reads().map((c) => c.url), ["/api/world-builder/state?project=demo"]);
+  assert.match(el("project-subtitle").textContent, /World Builder/);
+  assert.deepEqual(el("wb-duration-select").options.map((o) => o.textContent),
+    ["5m soft / 15m hard", "20m soft / 30m hard", "35m soft / 45m hard", "50m soft / 60m hard"]);
+  assert.deepEqual(el("wb-max-workers").options.map((o) => o.value), ["1", "2", "3"]);
+  assert.equal(el("wb-max-workers").value, "3");
+  el("wb-max-workers").value = "8";
+  el("btn-wb-start").click();
+  assert.ok(!apiCalls.some((c) => c.url.endsWith("/start")));
+  doc.hidden = true;
+  tick();
+  assert.equal(reads().length, 1);
+  doc.hidden = false;
+  let finishPoll;
+  respond = () => new Promise((resolve) => { finishPoll = resolve; });
+  tick(); tick(); tick();
+  assert.equal(reads().length, 2);
+  data.config.max_workers_cap = 12;
+  data.guard = { allowed: false, can_override: true };
+  Object.assign(data.current_run, { status: "failed", phase: "completed", error: "<bad> import" });
+  finishPoll(wbResponse(data));
+  await flush();
+  assert.equal(el("wb-max-workers").options.length, 8);
+  assert.match(el("wb-status-header").innerHTML, /Run failed:.*&lt;bad&gt; import/);
+  assert.doesNotMatch(el("wb-status-header").innerHTML, /wb-badge completed/);
+  assert.equal(el("btn-wb-start").disabled, true);
+  assert.equal(el("btn-wb-draft-pr").style.display, "none");
+  el("btn-wb-draft-pr").click();
+  el("wb-override-guard").checked = true;
+  el("wb-override-guard").dispatchEvent({ type: "change" });
+  assert.equal(el("btn-wb-start").disabled, false);
+  Object.assign(data.current_run, { status: "completed", local_tag_created: false });
+  respond = () => wbResponse(data);
+  tick();
+  await flush();
+  assert.equal(el("btn-wb-draft-pr").disabled, true);
+  el("btn-wb-draft-pr").click();
+  for (const [reply, error] of [
+    [wbResponse({ ok: false, error: "Not cloned" }, 400), /Not cloned/],
+    [wbResponse({ ok: false, error: "Unavailable" }), /Unavailable/],
+    [wbResponse(wbFixture("wrong")), /project or run unavailable/],
+    [wbResponse({ ...data, is_running: true }), /Incomplete/],
+  ]) {
+    respond = () => reply;
+    tick();
+    await flush();
+    assert.match(el("wb-action-status").textContent, error);
+    assert.equal(el("wb-override-guard").checked, false);
+    assert.doesNotMatch(el("wb-status-header").innerHTML, /demo-current/);
+    for (const action of ["start", "stop", "wrap-up", "draft-pr", "cleanup"]) {
+      assert.equal(el(`btn-wb-${action}`).disabled, true);
+      el(`btn-wb-${action}`).click();
+    }
+  }
+  assert.ok(!apiCalls.some((c) => c.method === "POST" && c.url.includes("world-builder")));
+  respond = () => wbResponse(wbFixture());
+  tick();
+  await flush();
+  el("btn-wb-start").click();
+  await flush();
+  assert.match(el("wb-action-status").textContent, /Start refused/);
+  assert.equal(el("btn-wb-start").disabled, true);
+});
+
+test("World Builder run changes invalidate pending polls and logs; history never controls another run", async () => {
+  const data = wbFixture();
+  data.is_running = true;
+  data.active_run_id = "current";
+  data.current_run.status = "running";
+  let slowPoll, slowLog, oldRun, mismatch = false;
+  const { doc, flush, apiCalls, intervals } = createMockRuntime({ project: { id: "demo" } }, ({ url }) => {
+    if (url.startsWith("/api/world-builder/log")) {
+      if (url.includes("run=current")) return new Promise((resolve) => { slowLog = resolve; });
+      return wbResponse({ ok: false, error: "Log read failed" }, 500);
+    }
+    if (url.startsWith("/api/world-builder/state")) {
+      if (mismatch) return wbResponse(data);
+      if (url.includes("run=past")) return new Promise((resolve) => { oldRun = resolve; });
+      if (slowPoll === null) return new Promise((resolve) => { slowPoll = resolve; });
+      return wbResponse(data);
+    }
+  });
+  const el = (id) => doc.getElementById(id);
+  await flush();
+  el("btn-pipeline-wb").click();
+  await flush();
+  assert.equal(el("btn-wb-stop").disabled, false);
+  doc.querySelector('[data-wb-tab="logs"]').click();
+  slowPoll = null;
+  intervals.get(3000)();
+  doc.querySelector('[data-wb-run="past"]').click();
+  assert.equal(el("btn-wb-stop").disabled, true);
+  el("btn-wb-stop").click();
+  oldRun(wbResponse({ ...data, current_run: wbFixture("demo", "past").current_run }));
+  await flush();
+  slowPoll(wbResponse(data));
+  slowLog(wbResponse({ ok: true, exists: true, content: "stale log" }));
+  await flush();
+  assert.match(el("wb-log-pre").textContent, /Log read failed/);
+  assert.match(el("wb-status-header").textContent, /demo-past/);
+  assert.match(el("wb-guard-box").textContent, /Active run:.*current/);
+  el("btn-wb-wrap-up").click();
+  el("btn-wb-stop").click();
+  assert.ok(!apiCalls.some((c) => c.method === "POST" && c.url.includes("world-builder")));
+  mismatch = true;
+  intervals.get(3000)();
+  await flush();
+  assert.match(el("wb-action-status").textContent, /run unavailable/);
+  assert.equal(el("btn-wb-stop").disabled, true);
+  el("btn-wb-latest").click();
+  await flush();
+  assert.equal(el("btn-wb-stop").disabled, false);
+});
+
+test("World Builder project change clears controls and rejects late action, state and log replies even after switching pipelines", async () => {
+  let finishStart, finishLog, finishState;
+  const { doc, flush, apiCalls, intervals } = createMockRuntime({}, ({ url, baseState }) => {
+    const id = new URL(url, "http://mock").searchParams.get("project") || "first";
+    if (url.startsWith("/api/state")) return wbResponse({ ...baseState(), project: { id, name: id }, projects: ["first", "second"].map((id) => ({ id, name: id })) });
+    if (url.startsWith("/api/world-builder/state")) {
+      if (finishState === null) return new Promise((resolve) => { finishState = resolve; });
+      return wbResponse(wbFixture(id));
+    }
+    if (url.startsWith("/api/world-builder/log")) {
+      if (id === "first") return new Promise((resolve) => { finishLog = resolve; });
+      return wbResponse({ ok: true, exists: true, content: id });
+    }
+    if (url === "/api/world-builder/start") return new Promise((resolve) => { finishStart = resolve; });
+  });
+  const el = (id) => doc.getElementById(id);
+  await flush();
+  el("btn-pipeline-wb").click();
+  await flush();
+  el("wb-focus-brief").value = "private";
+  doc.querySelector('[data-wb-tab="logs"]').click();
+  finishState = null;
+  intervals.get(3000)();
+  el("btn-wb-start").click();
+  intervals.get(3000)();
+  el("project-select").value = "second";
+  el("project-select").dispatchEvent({ type: "change" });
+  assert.equal(el("wb-focus-brief").value, "");
+  assert.equal(el("btn-wb-start").disabled, true);
+  assert.doesNotMatch(el("wb-status-header").textContent, /first-current/);
+  el("btn-wb-start").click();
+  el("btn-wb-cleanup").click();
+  await flush();
+  assert.equal(el("wb-next-tag").textContent, "second-next");
+  finishLog(wbResponse({ ok: true, exists: true, content: "first" }));
+  finishState(wbResponse(wbFixture("first")));
+  finishStart(wbResponse({ ok: true, run: { run_id: "wrong-run" } }));
+  await flush();
+  assert.equal(el("wb-log-pre").textContent, "second");
+  assert.match(el("wb-status-header").textContent, /second-current/);
+  assert.equal(el("btn-wb-start").disabled, false);
+  assert.equal(el("wb-action-status").textContent, "");
+  assert.equal(apiCalls.filter((c) => c.method === "POST" && c.url.includes("world-builder")).length, 1);
+  assert.ok(!apiCalls.some((c) => c.url.includes("wrong-run")));
+  finishState = null;
+  intervals.get(3000)();
+  el("btn-pipeline-release").click();
+  finishState(wbResponse(wbFixture("second")));
+  await flush();
+  assert.equal(el("btn-wb-start").disabled, true);
+  assert.doesNotMatch(el("project-subtitle").textContent, /World Builder/);
 });
 
 

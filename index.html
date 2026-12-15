@@ -198,16 +198,16 @@
       </aside>
     </main>
 
-    <!-- Dedicated Manual Persistence Pipeline: World Builder Workspace -->
+    <!-- Dedicated Manual World Builder Pipeline Workspace -->
     <main class="wb-workspace" id="world-builder-view" aria-label="World Builder Pipeline">
       <section class="wb-sidebar">
         <div class="wb-card wb-launch-card">
           <div class="wb-card-head">
             <div>
               <h2>World Builder Pipeline</h2>
-              <div class="wb-card-sub">Persistence Mode · Manual Trigger · World Detail Only</div>
+              <div class="wb-card-sub">Manual Trigger · World Detail Only</div>
             </div>
-            <span class="wb-tag-pill" id="wb-next-tag">v--</span>
+            <div class="wb-muted">Next tag <span class="wb-tag-pill" id="wb-next-tag">—</span></div>
           </div>
 
           <div class="wb-guard-box" id="wb-guard-box">
@@ -221,23 +221,17 @@
 
           <div class="wb-form-grid">
             <div class="wb-field">
-              <label for="wb-duration-select">Build Ceiling (Two-Stage Timer, Max 1 HR)</label>
+              <label for="wb-duration-select">Build timer · wrap up 10m before cutoff</label>
               <select id="wb-duration-select" class="version-select wb-input">
-                <option value="900">15m (12m soft / 15m hard)</option>
-                <option value="1800">30m (24m soft / 30m hard)</option>
-                <option value="2700">45m (36m soft / 45m hard)</option>
-                <option value="3600" selected>60m (50m soft / 60m hard)</option>
+                <option value="900">5m soft / 15m hard</option>
+                <option value="1800">20m soft / 30m hard</option>
+                <option value="2700">35m soft / 45m hard</option>
+                <option value="3600" selected>50m soft / 60m hard</option>
               </select>
             </div>
             <div class="wb-field">
-              <label for="wb-max-workers">Worker Sub-Agent Cap (1–8 max)</label>
-              <select id="wb-max-workers" class="version-select wb-input">
-                <option value="1">Up to 1 worker</option>
-                <option value="2">Up to 2 workers</option>
-                <option value="4">Up to 4 workers</option>
-                <option value="6">Up to 6 workers</option>
-                <option value="8" selected>Up to 8 workers (cap)</option>
-              </select>
+              <label for="wb-max-workers">Worker limit</label>
+              <select id="wb-max-workers" class="version-select wb-input" disabled></select>
             </div>
           </div>
 
@@ -256,13 +250,13 @@
           </div>
 
           <div class="wb-launch-actions">
-            <button id="btn-wb-start" class="btn-primary wb-btn-full" type="button">▶ Start World Builder</button>
+            <button id="btn-wb-start" class="btn-primary wb-btn-full" type="button" disabled>▶ Start World Builder</button>
             <div class="wb-active-controls" id="wb-active-controls" style="display:none;">
               <button id="btn-wb-wrap-up" class="btn-secondary" type="button" title="Stop spawning new workers and let active workers finish &amp; merge">⏱ Wrap Up Now</button>
               <button id="btn-wb-stop" class="btn-danger" type="button" title="Immediately stop build phase, clean dirty state, and run post-run audits">■ Hard Stop</button>
             </div>
           </div>
-          <div class="wb-action-status" id="wb-action-status"></div>
+          <div class="wb-action-status" id="wb-action-status" role="status"></div>
         </div>
 
         <div class="wb-card wb-scope-card">
@@ -278,6 +272,7 @@
             <h3>Run History</h3>
             <span class="wb-muted" id="wb-history-count">0 runs</span>
           </div>
+          <button type="button" class="btn-secondary" id="btn-wb-latest">Show active or latest run</button>
           <div class="wb-history-list" id="wb-history-list">
             <div class="wb-empty">No World Builder runs yet.</div>
           </div>
@@ -285,13 +280,13 @@
       </section>
 
       <section class="wb-main">
-        <div class="wb-card wb-status-header" id="wb-status-header">
-          <div class="wb-empty">Select a past run or launch a new World Builder persistence session.</div>
+        <div class="wb-card wb-status-header" id="wb-status-header" aria-live="polite">
+          <div class="wb-empty">Select a past run or launch a new World Builder session.</div>
         </div>
 
         <div class="wb-card wb-workers-panel">
           <div class="wb-card-head">
-            <h3>Worker Sub-Agents <span class="wb-muted" id="wb-workers-subtitle">(0 active · cap 8)</span></h3>
+            <h3>Worker Sub-Agents <span class="wb-muted" id="wb-workers-subtitle">(0 active)</span></h3>
             <span class="wb-scope-alert-badge" id="wb-scope-alert-badge" style="display:none;">0 Scope Violations</span>
           </div>
           <div class="wb-workers-grid" id="wb-workers-grid">
@@ -301,13 +296,13 @@
 
         <div class="wb-card wb-output-panel">
           <div class="wb-output-tabs" id="wb-output-tabs">
-            <button class="wb-tab-btn active" data-wb-tab="events" type="button">Events &amp; Loggers</button>
+            <button class="wb-tab-btn active" data-wb-tab="events" type="button">Events</button>
             <button class="wb-tab-btn" data-wb-tab="audits" type="button">Audits &amp; Report</button>
             <button class="wb-tab-btn" data-wb-tab="previews" type="button">Visual Previews</button>
-            <button class="wb-tab-btn" data-wb-tab="logs" type="button">Agent Transcripts</button>
+            <button class="wb-tab-btn" data-wb-tab="logs" type="button">Lead, Worker &amp; Audit Logs</button>
             <div class="wb-postrun-actions" id="wb-postrun-actions">
-              <button id="btn-wb-draft-pr" class="btn-secondary" type="button" style="display:none;">Create Draft PR</button>
-              <button id="btn-wb-cleanup" class="btn-secondary" type="button" style="display:none;">Clean Up Worktree</button>
+              <button id="btn-wb-draft-pr" class="btn-secondary" type="button" style="display:none;">Push &amp; Create Draft PR…</button>
+              <button id="btn-wb-cleanup" class="btn-secondary" type="button" style="display:none;">Remove Worktree…</button>
             </div>
           </div>
           <div class="wb-tab-body">
@@ -316,6 +311,7 @@
             <div class="wb-tab-pane" id="wb-pane-previews"></div>
             <div class="wb-tab-pane" id="wb-pane-logs">
               <div class="wb-log-toolbar">
+                <label for="wb-log-target">Log source</label>
                 <select id="wb-log-target" class="version-select">
                   <option value="lead">Lead World Builder</option>
                 </select>

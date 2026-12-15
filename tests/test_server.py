@@ -942,7 +942,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual([o["label"] for o in opts], ["A", "B"])
             self.assertTrue(opts[1]["is_recommended"])
 
-    def test_pipeline_model_overrides_propagate_through_http_state_and_stage_execution(self) -> None:
+    @mock.patch.object(server, 'load_user_default_models', return_value={})
+    def test_pipeline_model_overrides_propagate_through_http_state_and_stage_execution(self, _defaults) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = root / "demo-proj"
