@@ -365,6 +365,7 @@
           <div class="images-sub" id="files-drawer-sub">Save any AI file (images, PDFs, docs, etc.) to view &amp; share from anywhere</div>
         </div>
         <div class="images-header-actions">
+          <button id="btn-files-upload" class="btn-primary" type="button" title="Upload one or more files into Shared Files">⬆️ Upload</button>
           <button id="btn-files-refresh" class="btn-secondary" type="button" title="Rescan files folder">Refresh</button>
           <button id="btn-files-close" class="btn-icon" type="button" title="Close Files">&times;</button>
         </div>
@@ -375,7 +376,15 @@
           <code class="images-dir-code" id="files-dir-code">~/agent-files</code>
           <button id="btn-files-copy-dir" class="btn-secondary btn-xs" type="button" title="Copy folder path to paste into an AI prompt">Copy Path</button>
         </div>
-        <input id="files-search-input" class="images-search-input" type="search" placeholder="Filter by filename, folder, or extension..." />
+        <div class="files-dropzone" id="files-upload-dropzone" role="button" tabindex="0" aria-label="Drop files here or click to upload">
+          <span class="files-dropzone-title" id="files-dropzone-title">⬆️ Drop files here or click to upload</span>
+          <span class="files-dropzone-hint">Any file · multiple supported · up to 50 MB each</span>
+        </div>
+        <input id="files-upload-input" type="file" multiple hidden />
+        <div class="files-toolbar-row">
+          <input id="files-folder-input" class="images-search-input files-folder-input" type="text" placeholder="Subfolder (optional, e.g. refs)" aria-label="Optional upload subfolder" />
+          <input id="files-search-input" class="images-search-input" type="search" placeholder="Filter by filename, folder, or extension..." />
+        </div>
       </div>
       <div class="images-body" id="files-drawer-body">
         <div class="empty-state">Loading shared files...</div>

@@ -3780,6 +3780,61 @@ html, body {
   white-space: nowrap;
 }
 
+.files-dropzone {
+  border: 1.5px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: rgba(15, 23, 42, 0.55);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  text-align: center;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.files-dropzone:hover,
+.files-dropzone:focus-visible,
+.files-dropzone.dragover {
+  border-color: var(--accent, #38bdf8);
+  background: rgba(56, 189, 248, 0.1);
+  outline: none;
+}
+
+.files-dropzone.uploading {
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+.files-dropzone-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.files-dropzone-hint {
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.files-toolbar-row {
+  display: grid;
+  grid-template-columns: 0.72fr 1.28fr;
+  gap: 8px;
+}
+
+.files-folder-input {
+  min-width: 0;
+}
+
+@media (max-width: 520px) {
+  .files-toolbar-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .images-search-input {
   width: 100%;
   background: var(--bg);

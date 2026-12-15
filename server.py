@@ -4727,6 +4727,114 @@ def list_shared_files() -> dict[str, Any]:
     }
 
 
+SHARED_FILE_UPLOAD_MAX_BYTES = 50 * 1024 * 1024  # 50 MB per uploaded file
+
+
+def save_shared_file(
+    filename: str,
+    data: bytes,
+    folder: str = "",
+    overwrite: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Safely save an uploaded file inside shared_files_dir() and return the refreshed listing."""
+    if not isinstance(data, (bytes, bytearray)):
+        return HTTPStatus.BAD_REQUEST, {"error": "Invalid file payload"}
+    if len(data) > SHARED_FILE_UPLOAD_MAX_BYTES:
+        max_mb = SHARED_FILE_UPLOAD_MAX_BYTES // (1024 * 1024)
+        return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"File exceeds maximum upload size ({max_mb} MB)."}
+
+    clean_name = str(filename or "").strip()
+    if (
+        not clean_name
+        or "\x00" in clean_name
+        or "/" in clean_name
+        or "\\" in clean_name
+        or clean_name in (".", "..")
+        or clean_name.startswith(".")
+    ):
+        return HTTPStatus.BAD_REQUEST, {"error": "Invalid filename"}
+
+    clean_folder = str(folder or "").replace("\\", "/").strip().strip("/")
+    folder_parts: list[str] = []
+    if clean_folder:
+        if "\x00" in clean_folder:
+            return HTTPStatus.BAD_REQUEST, {"error": "Invalid folder path"}
+        raw_parts = clean_folder.split("/")
+        for part in raw_parts:
+            p = part.strip()
+            if not p or p in (".", "..") or p.startswith("."):
+                return HTTPStatus.BAD_REQUEST, {"error": "Invalid folder path"}
+            folder_parts.append(p)
+
+    root = shared_files_dir().resolve()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to access shared files directory: {exc}"}
+
+    target_dir = root.joinpath(*folder_parts) if folder_parts else root
+    try:
+        resolved_dir = target_dir.resolve()
+        resolved_dir.relative_to(root)
+    except (OSError, ValueError):
+        return HTTPStatus.BAD_REQUEST, {"error": "Invalid folder path"}
+
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to create folder: {exc}"}
+
+    candidate = target_dir / clean_name
+    if not overwrite and candidate.exists():
+        stem = candidate.stem
+        suffix = candidate.suffix
+        found = None
+        for idx in range(1, 10000):
+            alt = target_dir / f"{stem}-{idx}{suffix}"
+            if not alt.exists():
+                found = alt
+                break
+        if found is None:
+            return HTTPStatus.CONFLICT, {"error": "Too many files with the same name"}
+        candidate = found
+
+    if candidate.exists() and candidate.is_symlink():
+        return HTTPStatus.BAD_REQUEST, {"error": "Cannot overwrite symlink"}
+
+    try:
+        candidate.parent.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return HTTPStatus.BAD_REQUEST, {"error": "Invalid target path"}
+
+    tmp_path = target_dir / f".upload-{secrets.token_hex(8)}.tmp"
+    try:
+        tmp_path.write_bytes(bytes(data))
+        os.replace(tmp_path, candidate)
+    except OSError as exc:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to save file: {exc}"}
+
+    try:
+        rel = candidate.resolve().relative_to(root).as_posix()
+    except (OSError, ValueError):
+        rel = "/".join(folder_parts + [candidate.name])
+
+    listing = list_shared_files()
+    listing["ok"] = True
+    listing["uploaded"] = {
+        "name": candidate.name,
+        "rel_path": rel,
+        "folder": "/".join(folder_parts),
+        "url": "/files/" + "/".join(quote(seg, safe="") for seg in rel.split("/")),
+        "size_bytes": len(data),
+    }
+    return HTTPStatus.OK, listing
+
+
 def delete_shared_file(rel_path: str) -> tuple[int, dict[str, Any]]:
     """Delete one file inside shared_files_dir() and return the refreshed listing."""
     target = resolve_shared_file_path(rel_path)
@@ -13568,6 +13676,56 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path in ("/api/files/upload", "/api/images/upload"):
+            content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if content_type == "application/json":
+                max_json = (SHARED_FILE_UPLOAD_MAX_BYTES * 4 // 3) + 65536
+                body = self._read_json_body(max_bytes=max_json)
+                if body is None:
+                    self.send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                filename = str(body.get("name") or body.get("filename") or "").strip()
+                folder = str(body.get("folder") or "").strip()
+                overwrite = bool(body.get("overwrite"))
+                if "content_base64" in body:
+                    try:
+                        raw_bytes = base64.b64decode(str(body.get("content_base64") or ""), validate=True)
+                    except Exception:
+                        self.send_json({"error": "Invalid base64 content"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                elif "content" in body:
+                    raw_bytes = str(body.get("content") or "").encode("utf-8")
+                else:
+                    self.send_json({"error": "Missing file content"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                status_code, resp = save_shared_file(filename, raw_bytes, folder=folder, overwrite=overwrite)
+                self.send_json(resp, status=status_code)
+                return
+
+            qs = parse_qs(parsed.query)
+            filename = unquote((qs.get("name", [""])[0] or self.headers.get("X-File-Name") or "").strip())
+            folder = unquote((qs.get("folder", [""])[0] or self.headers.get("X-File-Folder") or "").strip())
+            overwrite_raw = (qs.get("overwrite", [""])[0] or "").strip().lower()
+            overwrite = overwrite_raw in ("1", "true", "yes")
+            try:
+                length = int(self.headers.get("Content-Length") or "-1")
+            except ValueError:
+                length = -1
+            if length < 0:
+                self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if length > SHARED_FILE_UPLOAD_MAX_BYTES:
+                max_mb = SHARED_FILE_UPLOAD_MAX_BYTES // (1024 * 1024)
+                self.send_json(
+                    {"error": f"File exceeds maximum upload size ({max_mb} MB)."},
+                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
+                return
+            raw_bytes = self.rfile.read(length) if length > 0 else b""
+            status_code, resp = save_shared_file(filename, raw_bytes, folder=folder, overwrite=overwrite)
+            self.send_json(resp, status=status_code)
+            return
 
         max_body = 1572864 if path == "/api/plan/upload" else 262144
         body = self._read_json_body(max_bytes=max_body)

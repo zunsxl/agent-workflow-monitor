@@ -615,7 +615,18 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
 
   const mockFetch = async (url, opts = {}) => {
     const method = (opts.method || "GET").toUpperCase();
-    const body = opts.body ? JSON.parse(opts.body) : null;
+    let body = null;
+    if (opts.body !== undefined && opts.body !== null) {
+      if (typeof opts.body === "string") {
+        try {
+          body = JSON.parse(opts.body);
+        } catch {
+          body = opts.body;
+        }
+      } else {
+        body = opts.body;
+      }
+    }
     apiCalls.push({ method, url, body, headers: opts.headers || {} });
 
     if (typeof fetchInterceptor === "function") {
@@ -681,6 +692,38 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
         ok: true,
         status: 200,
         json: async () => ({ ok: true, dir: "/home/andylam/agent-files", count: sharedFiles.length, files: sharedFiles }),
+      };
+    }
+    if ((url.startsWith("/api/files/upload") || url.startsWith("/api/images/upload")) && method === "POST") {
+      const qs = new URLSearchParams(url.split("?")[1] || "");
+      const name = qs.get("name") || "upload.bin";
+      const folder = (qs.get("folder") || "").replace(/^\/+|\/+$/g, "");
+      const rel = folder ? `${folder}/${name}` : name;
+      const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+      const isImage = ["png", "jpg", "jpeg", "webp", "gif"].includes(ext);
+      const entry = {
+        name,
+        rel_path: rel,
+        folder,
+        ext,
+        kind: isImage ? "image" : ext === "pdf" ? "pdf" : "text",
+        is_image: isImage,
+        url: `/files/${rel.split("/").map(encodeURIComponent).join("/")}`,
+        size_bytes: typeof body?.size === "number" ? body.size : 128,
+        mtime: Date.now() / 1000,
+        mtime_utc: "2026-12-15T12:00:00Z",
+      };
+      sharedFiles = [entry, ...sharedFiles];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          dir: "/home/andylam/agent-files",
+          count: sharedFiles.length,
+          files: sharedFiles,
+          uploaded: { name, rel_path: rel, folder, url: entry.url, size_bytes: entry.size_bytes },
+        }),
       };
     }
     if (url === "/api/defaults/models" && method === "POST") {
@@ -1518,6 +1561,32 @@ test("Shared Files drawer opens, filters files, opens image lightbox, copies dir
   const delCall = apiCalls.find((c) => c.url === "/api/files/delete" && c.method === "POST");
   assert.ok(delCall && delCall.body.rel_path === "look-lock.pdf");
   assert.equal(body.querySelectorAll(".shared-img-card").length, 1);
+
+  // Uploading via file picker with optional subfolder posts to /api/files/upload and renders new card
+  const folderInput = doc.getElementById("files-folder-input");
+  folderInput.value = "refs/v2";
+  const uploadInput = doc.getElementById("files-upload-input");
+  uploadInput.files = [{ name: "concept.png", size: 2048, type: "image/png" }];
+  uploadInput.dispatchEvent({ type: "change" });
+  await flush();
+  const upCall = apiCalls.find((c) => c.url.startsWith("/api/files/upload?") && c.method === "POST");
+  assert.ok(upCall, "Expected POST /api/files/upload call");
+  assert.match(upCall.url, /name=concept\.png/);
+  assert.match(upCall.url, /folder=refs%2Fv2/);
+  assert.equal(body.querySelectorAll(".shared-img-card").length, 2);
+  assert.match(doc.getElementById("files-status").textContent, /Uploaded refs\/v2\/concept\.png/);
+
+  // Drag-and-drop onto dropzone uploads files as well
+  folderInput.value = "";
+  const dropzone = doc.getElementById("files-upload-dropzone");
+  dropzone.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { files: [{ name: "spec-notes.txt", size: 64, type: "text/plain" }] },
+  });
+  await flush();
+  assert.equal(body.querySelectorAll(".shared-img-card").length, 3);
+  assert.match(doc.getElementById("files-status").textContent, /Uploaded spec-notes\.txt/);
 
   // Close drawer
   doc.getElementById("btn-files-close").click();

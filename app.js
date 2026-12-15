@@ -193,6 +193,11 @@
     filesDrawerSub: document.getElementById("files-drawer-sub"),
     filesDirCode: document.getElementById("files-dir-code"),
     btnFilesCopyDir: document.getElementById("btn-files-copy-dir"),
+    btnFilesUpload: document.getElementById("btn-files-upload"),
+    filesUploadDropzone: document.getElementById("files-upload-dropzone"),
+    filesDropzoneTitle: document.getElementById("files-dropzone-title"),
+    filesUploadInput: document.getElementById("files-upload-input"),
+    filesFolderInput: document.getElementById("files-folder-input"),
     btnFilesRefresh: document.getElementById("btn-files-refresh"),
     btnFilesClose: document.getElementById("btn-files-close"),
     filesSearchInput: document.getElementById("files-search-input"),
@@ -1106,6 +1111,79 @@
     } catch {
       // ignore transient fetch errors
     }
+  }
+
+  const SHARED_FILE_UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
+
+  async function uploadSharedFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (!files.length) return;
+    const folder = ((els.filesFolderInput && els.filesFolderInput.value) || "").trim();
+    if (els.btnFilesUpload) els.btnFilesUpload.disabled = true;
+    if (els.filesUploadDropzone) els.filesUploadDropzone.classList.add("uploading");
+
+    const uploaded = [];
+    const errors = [];
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        const fname = file.name || `upload-${i + 1}`;
+        const progressLabel = files.length > 1
+          ? `Uploading ${i + 1}/${files.length}: ${fname}...`
+          : `Uploading ${fname}...`;
+        if (els.filesDropzoneTitle) els.filesDropzoneTitle.textContent = progressLabel;
+        state.filesStatusText = progressLabel;
+        state.filesStatusKind = "";
+        updateFilesStatusLine();
+
+        if (typeof file.size === "number" && file.size > SHARED_FILE_UPLOAD_MAX_BYTES) {
+          errors.push(`${fname}: exceeds 50 MB limit`);
+          continue;
+        }
+
+        const params = new URLSearchParams({ name: fname });
+        if (folder) params.set("folder", folder);
+        try {
+          const res = await fetch(`/api/files/upload?${params.toString()}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": file.type || "application/octet-stream",
+              "X-CSRF-Token": CSRF_TOKEN,
+            },
+            body: file,
+          });
+          const resp = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            errors.push(`${fname}: ${resp.error || `HTTP ${res.status}`}`);
+          } else {
+            state.filesData = resp;
+            uploaded.push((resp.uploaded && resp.uploaded.rel_path) || fname);
+          }
+        } catch (err) {
+          errors.push(`${fname}: ${err && err.message ? err.message : String(err)}`);
+        }
+      }
+    } finally {
+      if (els.btnFilesUpload) els.btnFilesUpload.disabled = false;
+      if (els.filesUploadDropzone) els.filesUploadDropzone.classList.remove("uploading");
+      if (els.filesDropzoneTitle) els.filesDropzoneTitle.textContent = "⬆️ Drop files here or click to upload";
+      if (els.filesUploadInput) els.filesUploadInput.value = "";
+    }
+
+    if (errors.length && uploaded.length) {
+      state.filesStatusText = `Uploaded ${uploaded.length} file${uploaded.length === 1 ? "" : "s"}; ${errors.length} failed (${errors[0]})`;
+      state.filesStatusKind = "err";
+    } else if (errors.length) {
+      state.filesStatusText = `Upload failed: ${errors[0]}`;
+      state.filesStatusKind = "err";
+    } else if (uploaded.length === 1) {
+      state.filesStatusText = `Uploaded ${uploaded[0]}`;
+      state.filesStatusKind = "ok";
+    } else if (uploaded.length > 1) {
+      state.filesStatusText = `Uploaded ${uploaded.length} files`;
+      state.filesStatusKind = "ok";
+    }
+    renderSharedFilesDrawer();
   }
 
   function setFilesDrawerOpen(open) {
@@ -5210,6 +5288,35 @@
       state.filesStatusText = "";
       state.filesStatusKind = "";
       fetchSharedFiles();
+    });
+  }
+  if (els.btnFilesUpload && els.filesUploadInput) {
+    els.btnFilesUpload.addEventListener("click", () => els.filesUploadInput.click());
+  }
+  if (els.filesUploadDropzone && els.filesUploadInput) {
+    els.filesUploadDropzone.addEventListener("click", () => els.filesUploadInput.click());
+    els.filesUploadDropzone.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        els.filesUploadInput.click();
+      }
+    });
+    els.filesUploadDropzone.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      els.filesUploadDropzone.classList.add("dragover");
+    });
+    els.filesUploadDropzone.addEventListener("dragleave", () => {
+      els.filesUploadDropzone.classList.remove("dragover");
+    });
+    els.filesUploadDropzone.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      els.filesUploadDropzone.classList.remove("dragover");
+      const files = ev.dataTransfer && ev.dataTransfer.files;
+      if (files && files.length) uploadSharedFiles(files);
+    });
+    els.filesUploadInput.addEventListener("change", () => {
+      const files = els.filesUploadInput.files;
+      if (files && files.length) uploadSharedFiles(files);
     });
   }
   if (els.btnFilesCopyDir) {

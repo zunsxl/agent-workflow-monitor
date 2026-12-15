@@ -2006,6 +2006,109 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 self.assertTrue(del_data["ok"])
                 self.assertEqual(del_data["count"], 2)
                 self.assertFalse((img_dir / "hero.png").exists())
+
+                # Upload requires CSRF
+                bad_up = urllib.request.Request(
+                    f"{base}/api/files/upload?name=unauth.txt",
+                    data=b"blocked",
+                    headers={"Content-Type": "application/octet-stream", "Origin": base},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_up_403:
+                    urllib.request.urlopen(bad_up, timeout=3)
+                self.assertEqual(ctx_up_403.exception.code, 403)
+
+                # Raw binary upload succeeds and is immediately downloadable
+                up_req = urllib.request.Request(
+                    f"{base}/api/files/upload?name=diagram.png",
+                    data=png_bytes,
+                    headers={
+                        "Content-Type": "image/png",
+                        "Origin": base,
+                        "X-CSRF-Token": server.CSRF_TOKEN,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(up_req, timeout=5) as resp:
+                    up_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(up_data["ok"])
+                self.assertEqual(up_data["uploaded"]["rel_path"], "diagram.png")
+                self.assertEqual(up_data["count"], 3)
+                with urllib.request.urlopen(f"{base}/files/diagram.png", timeout=5) as resp:
+                    self.assertEqual(resp.read(), png_bytes)
+
+                # Duplicate upload auto-deduplicates instead of clobbering
+                dup_req = urllib.request.Request(
+                    f"{base}/api/files/upload?name=diagram.png",
+                    data=b"second-copy",
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Origin": base,
+                        "X-CSRF-Token": server.CSRF_TOKEN,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(dup_req, timeout=5) as resp:
+                    dup_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(dup_data["uploaded"]["rel_path"], "diagram-1.png")
+                self.assertEqual((img_dir / "diagram.png").read_bytes(), png_bytes)
+                self.assertEqual((img_dir / "diagram-1.png").read_bytes(), b"second-copy")
+
+                # Subfolder upload and JSON base64 upload work
+                sub_up_req = urllib.request.Request(
+                    f"{base}/api/files/upload?name=brief.txt&folder=refs%2Fv1",
+                    data=b"hello subfolder",
+                    headers={
+                        "Content-Type": "text/plain",
+                        "Origin": base,
+                        "X-CSRF-Token": server.CSRF_TOKEN,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(sub_up_req, timeout=5) as resp:
+                    sub_up_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(sub_up_data["uploaded"]["rel_path"], "refs/v1/brief.txt")
+                self.assertEqual((img_dir / "refs" / "v1" / "brief.txt").read_bytes(), b"hello subfolder")
+
+                json_up_req = urllib.request.Request(
+                    f"{base}/api/files/upload",
+                    data=json.dumps({
+                        "name": "encoded.txt",
+                        "folder": "json-dir",
+                        "content_base64": server.base64.b64encode(b"b64 payload").decode("ascii"),
+                    }).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": base,
+                        "X-CSRF-Token": server.CSRF_TOKEN,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(json_up_req, timeout=5) as resp:
+                    json_up_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(json_up_data["uploaded"]["rel_path"], "json-dir/encoded.txt")
+                self.assertEqual((img_dir / "json-dir" / "encoded.txt").read_bytes(), b"b64 payload")
+
+                # Path traversal and hidden dotfiles are rejected with 400
+                for bad_qs in (
+                    "name=.secret",
+                    "name=..%2Fevil.txt",
+                    "name=ok.txt&folder=..%2Fescape",
+                    "name=ok.txt&folder=.hidden",
+                ):
+                    bad_req = urllib.request.Request(
+                        f"{base}/api/files/upload?{bad_qs}",
+                        data=b"nope",
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                            "Origin": base,
+                            "X-CSRF-Token": server.CSRF_TOKEN,
+                        },
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                        urllib.request.urlopen(bad_req, timeout=3)
+                    self.assertEqual(ctx_400.exception.code, 400)
             finally:
                 if prev_env is None:
                     server.os.environ.pop("WORKFLOW_FILES_DIR", None)
