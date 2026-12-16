@@ -759,7 +759,7 @@
           <div class="pers-meta-label">Elapsed / Verdict</div>
           <div class="pers-meta-val">${esc(rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--")} · ${esc(rec.verdict || "--")}</div>
         </div>
-        <div class="pers-meta-card" style="grid-column: span 2;">
+        <div class="pers-meta-card pers-meta-wide">
           <div class="pers-meta-label">Stage Remediations</div>
           <div class="pers-meta-val" title="${esc(remSummary)}">${esc(remSummary)}</div>
         </div>
@@ -789,7 +789,7 @@
           <div class="pers-meta-label">Elapsed / Exit</div>
           <div class="pers-meta-val">${esc(rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--")} · ${rec.exit_code != null ? esc(String(rec.exit_code)) : "--"}</div>
         </div>
-        <div class="pers-meta-card" style="grid-column: span 2;">
+        <div class="pers-meta-card pers-meta-wide">
           <div class="pers-meta-label">Active Model</div>
           <div class="pers-meta-val pers-mono" title="${esc(modelDisplay)}">${esc(modelDisplay)}</div>
         </div>
@@ -817,7 +817,7 @@
           <div class="pers-meta-label">Attempt / Exit</div>
           <div class="pers-meta-val">${rec.attempt ? `#${esc(String(rec.attempt))}` : "--"} · ${rec.exit_code != null ? esc(String(rec.exit_code)) : "--"}</div>
         </div>
-        <div class="pers-meta-card" style="grid-column: span 2;">
+        <div class="pers-meta-card pers-meta-wide">
           <div class="pers-meta-label">${stageId === "quality-gates" ? "Gate Command" : "Active Model"}</div>
           <div class="pers-meta-val pers-mono" title="${esc(modelDisplay)}">${esc(modelDisplay)}</div>
         </div>
@@ -1325,7 +1325,7 @@
     const remStripHtml = rems.length
       ? `
         <div class="pers-rem-strip" aria-label="Spawned Remediations">
-          <span class="pers-rem-strip-label">🔧 Remediations:</span>
+          <span class="pers-rem-strip-label">Remediations</span>
           ${rems
             .slice(0, 8)
             .map((r) => {
@@ -1341,18 +1341,20 @@
     root.innerHTML = `
       <div class="v2-toolbar">
         <div class="v2-toolbar-left">
-          <span class="v2-mode-badge">PERSISTENCE</span>
+          <span class="v2-mode-badge">Persistence</span>
           <span class="v2-project-chip" id="v2-project-chip" title="${esc(projPath)}">${esc(projName)}</span>
           ${projPath ? `<span class="v2-project-path">${esc(projPath)}</span>` : ""}
         </div>
         <div class="v2-toolbar-right">
           <button type="button" class="btn-secondary" id="btn-pers-check-prs" ${state.busy || !localCloned ? "disabled" : ""} title="Check GitHub pull requests for [PERSISTENCE] right now">
-            🔍 Check PRs Now
+            <svg class="ui-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="4.5" cy="3.8" r="1.5" stroke="currentColor" stroke-width="1.4"/><circle cx="4.5" cy="12.2" r="1.5" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="12.2" r="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 5.3v5.4M11.5 10.7V6.3A2.3 2.3 0 0 0 9.2 4H7.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span>Check PRs Now</span>
           </button>
           <button type="button" class="pers-follow-toggle ${state.followActive ? "active" : ""}" id="btn-pers-follow-active" aria-pressed="${state.followActive ? "true" : "false"}" title="Automatically switch view to follow the active running stage">
-            ${state.followActive ? "● Following Active" : "○ Follow Active"}
+            <span class="pers-follow-dot" aria-hidden="true"></span>
+            <span>${state.followActive ? "Following Active" : "Follow Active"}</span>
           </button>
-          <button type="button" class="btn-secondary v2-btn-back" id="btn-v2-back-standard" title="Switch back to the Standard pipeline">← Back to Standard</button>
+          <button type="button" class="btn-ghost-pill v2-btn-back" id="btn-v2-back-standard" title="Switch back to the Standard pipeline">← Standard</button>
         </div>
       </div>
 

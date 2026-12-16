@@ -242,6 +242,7 @@
     btnLightboxClose: document.getElementById("btn-lightbox-close"),
     btnCheckPrs: document.getElementById("btn-check-prs"),
     btnRefresh: document.getElementById("btn-refresh"),
+    btnTelemetryToggle: document.getElementById("btn-telemetry-toggle"),
     btnMobileHubToggle: document.getElementById("btn-mobile-hub-toggle"),
     mobileHubSummary: document.getElementById("mobile-hub-summary"),
     hubStrip: document.getElementById("hub-strip"),
@@ -422,15 +423,12 @@
         const pct = Math.max(0, Math.min(100, Number(item.used_pct || 0)));
         const rem = Math.max(0, Math.min(100, Number(item.remaining_pct ?? (100 - pct))));
         const resetTxt = fmtResetCountdown(item.reset_in_sec);
-        const subLeft = item.detail ? `${item.detail} • ${Math.round(rem)}% left` : `${Math.round(rem)}% left`;
+        const subMeta = [item.detail, `${Math.round(rem)}% left`, resetTxt].filter(Boolean).join(" · ");
         return `
-          <div class="usage-item" title="${esc(item.label)}: ${pct}% used (${rem}% left)${item.reset_at_utc ? ` • Resets ${item.reset_at_utc}` : ""}">
-            <div class="usage-row">
-              <span class="usage-label">${esc(item.label)}</span>
-              <span class="usage-val">${Math.round(pct)}% used</span>
-            </div>
+          <div class="usage-item" title="${esc(item.label)}: ${pct}% used (${subMeta})${item.reset_at_utc ? ` • Resets ${item.reset_at_utc}` : ""}">
+            <span class="usage-label">${esc(item.label)}</span>
             <div class="usage-track"><div class="usage-fill ${usageLevelClass(pct)}" style="width:${pct}%"></div></div>
-            <div class="usage-sub"><span>${esc(subLeft)}</span><span>${esc(resetTxt)}</span></div>
+            <span class="usage-val">${Math.round(pct)}%</span>
           </div>
         `;
       })
@@ -450,17 +448,13 @@
         `Workers: ${fmtTokens(wkTok)} · Overseer: ${fmtTokens(ovTok)} · PM Chat: ${fmtTokens(pmTok)}`,
         `Peak ctx: ${fmtTokens(tokTotals.max_context_tokens)}${wasteTok > 0 ? ` · Wasted: ${fmtTokens(wasteTok)} (${fmtUsd(tokTotals.wasted_cost_usd)})` : ""}`,
       ].join("\n");
-      const subRight = wasteTok > 0 ? `waste ${fmtTokens(wasteTok)}` : `peak ${fmtTokens(tokTotals.max_context_tokens)}`;
       tokHtml = `
         <div class="usage-group">
           <span class="usage-group-title">Tokens</span>
           <div class="usage-item token-item" title="${esc(tip)}">
-            <div class="usage-row">
-              <span class="usage-label">${esc(fmtTokens(tokTotals.total_tokens))} tok</span>
-              <span class="usage-val">${esc(fmtUsd(tokTotals.cost_usd))}</span>
-            </div>
-            <div class="usage-track"><div class="usage-fill lvl-ok" style="width:${cachePct}%"></div></div>
-            <div class="usage-sub"><span>${Math.round(cachePct)}% cache hit</span><span>${esc(subRight)}</span></div>
+            <span class="usage-label">${esc(fmtTokens(tokTotals.total_tokens))} tok</span>
+            <span class="usage-val">${esc(fmtUsd(tokTotals.cost_usd))}</span>
+            <span class="usage-meta">${Math.round(cachePct)}% cache hit</span>
           </div>
         </div>
       `;
@@ -471,11 +465,9 @@
         const pct = Math.max(0, Math.min(100, Number(item.used_pct || 0)));
         return `
           <div class="usage-item sys-item" title="${esc(item.label)}: ${esc(item.detail || `${pct}%`)}">
-            <div class="usage-row">
-              <span class="usage-label">${esc(item.label)}</span>
-              <span class="usage-val">${esc(item.detail || `${Math.round(pct)}%`)}</span>
-            </div>
+            <span class="usage-label">${esc(item.label)}</span>
             <div class="usage-track"><div class="usage-fill ${usageLevelClass(pct)}" style="width:${pct}%"></div></div>
+            <span class="usage-val">${esc(item.detail || `${Math.round(pct)}%`)}</span>
           </div>
         `;
       })
@@ -1918,7 +1910,7 @@
     els.overseerStrip.innerHTML = `
       <div class="overseer-strip-left">
         <span class="overseer-dot ${esc(vis.cls)}"></span>
-        <span class="overseer-title">👁 Overseer</span>
+        <span class="overseer-title">Overseer</span>
         <span class="overseer-pill ${esc(vis.cls)}">${esc(vis.label)}</span>
         <span class="overseer-gate-chip" title="External observer target">${esc(prTag)}</span>
         <span class="overseer-gate-chip ${relDone ? "done" : ""}" title="Sleep Gate 1: RELEASE-LOCK stage finished">${relDone ? "✓" : "○"} Release Lock</span>
@@ -3453,7 +3445,8 @@
     }
     if (els.office3dTeamPill) {
       const runningCount = nodes.filter((n) => n.status === "running").length;
-      els.office3dTeamPill.textContent = runningCount ? `👥 ${runningCount} Working` : `👥 9 Agents`;
+      els.office3dTeamPill.textContent = runningCount ? `${runningCount} Working` : `9 Agents`;
+      els.office3dTeamPill.classList.toggle("is-working", runningCount > 0);
     }
     if (els.office3dSub) {
       const ver = (d.project && d.project.version) || "No open PRs";
@@ -3494,7 +3487,7 @@
         }
         els.delegRailList.innerHTML = items.length
           ? items.join("")
-          : `<div class="kanban-empty">NO TECHNICAL LOGS YET</div>`;
+          : `<div class="kanban-empty">No technical logs yet</div>`;
       } else {
         const tl = d.timeline || [];
         if (tl.length) {
@@ -3542,7 +3535,7 @@
                   `;
                 })
                 .join("")
-            : `<div class="kanban-empty">NO OPEN PR ACTIVITY</div>`;
+            : `<div class="kanban-empty">No open PR activity yet</div>`;
           els.delegRailList.querySelectorAll(".deleg-log-entry[data-ticket]").forEach((el) => {
             el.addEventListener("click", () => {
               if (el.dataset.ticket) selectStageNode(el.dataset.ticket);
@@ -3586,7 +3579,7 @@
       const prevHudScroll = els.glassHudBody.scrollTop;
 
       if (!nodes.length) {
-        els.glassHudBody.innerHTML = `<div class="kanban-empty">NO OPEN PR STAGES YET</div>`;
+        els.glassHudBody.innerHTML = `<div class="kanban-empty">No open PR stages yet</div>`;
       } else if (state.glassHudTab === "active") {
         const rows = selectHudActiveRows(nodes);
         els.glassHudBody.innerHTML = rows.map((n) => renderGlassHudRow(n, indexMap.get(n.id) ?? 0)).join("");
@@ -5614,8 +5607,33 @@
   if (els.btnOffice3dExpand) {
     els.btnOffice3dExpand.addEventListener("click", () => {
       state.glassHudHidden = !state.glassHudHidden;
-      els.btnOffice3dExpand.textContent = state.glassHudHidden ? "◫ Show HUD" : "◫ Hide HUD";
+      els.btnOffice3dExpand.textContent = state.glassHudHidden ? "Show HUD" : "Hide HUD";
       if (state.data) renderDelegationView(state.data);
+    });
+  }
+  if (els.btnTelemetryToggle) {
+    const TELEMETRY_KEY = "awm.telemetryVisible";
+    let telemetryVisible = true;
+    try {
+      const saved = window.localStorage ? window.localStorage.getItem(TELEMETRY_KEY) : null;
+      if (saved === "0") telemetryVisible = false;
+    } catch {
+      // ignore storage errors
+    }
+    const applyTelemetryVisibility = () => {
+      if (els.appShell) els.appShell.classList.toggle("telemetry-hidden", !telemetryVisible);
+      els.btnTelemetryToggle.classList.toggle("active", telemetryVisible);
+      els.btnTelemetryToggle.setAttribute("aria-expanded", telemetryVisible ? "true" : "false");
+    };
+    applyTelemetryVisibility();
+    els.btnTelemetryToggle.addEventListener("click", () => {
+      telemetryVisible = !telemetryVisible;
+      try {
+        if (window.localStorage) window.localStorage.setItem(TELEMETRY_KEY, telemetryVisible ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      applyTelemetryVisibility();
     });
   }
   if (els.glassHudTabs) {
