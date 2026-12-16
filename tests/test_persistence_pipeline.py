@@ -139,6 +139,8 @@ exit 0
             os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
             prev_env = os.environ.get("CODEX_PERSISTENT_EXEC_SKILL_DIR")
             os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
+            prev_lock = os.environ.get("CODEX_PERSISTENT_EXEC_LOCK_DIR")
+            os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
@@ -250,6 +252,7 @@ exit 0
                 self.assertIn("--timeout\n50m\n", captured)
 
                 # Stage 1 Resume works from saved plan without re-uploading and increments attempt to 2
+                first_orch_run_id = final_state["stages"]["orchestrator"]["run_id"]
                 code_res, _ = post_json(
                     "/api/persistence/stage/action",
                     {"project": proj_id, "stage_id": "codex-persistent-exec", "action": "resume"},
@@ -263,6 +266,7 @@ exit 0
                     if (
                         resumed_state["stage1"]["attempt"] == 2
                         and resumed_state["stage1"]["status"] == "completed"
+                        and resumed_state["stages"]["orchestrator"]["run_id"] != first_orch_run_id
                         and resumed_state["stages"]["orchestrator"]["status"] == "completed"
                     ):
                         break
@@ -336,6 +340,10 @@ sleep 30
                     os.environ.pop("PERSISTENCE_PI_PROFILE_BIN", None)
                 else:
                     os.environ["PERSISTENCE_PI_PROFILE_BIN"] = prev_pi
+                if prev_lock is None:
+                    os.environ.pop("CODEX_PERSISTENT_EXEC_LOCK_DIR", None)
+                else:
+                    os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = prev_lock
 
     def test_orchestrator_supervises_gates_art_code_and_spawns_remediation_on_issues(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -432,9 +440,11 @@ cat "$LAST_MSG"
             prev_skill = os.environ.get("CODEX_PERSISTENT_EXEC_SKILL_DIR")
             prev_pi = os.environ.get("PERSISTENCE_PI_PROFILE_BIN")
             prev_pers_def = os.environ.get("WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE")
+            prev_lock = os.environ.get("CODEX_PERSISTENT_EXEC_LOCK_DIR")
             os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
             os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
             os.environ["WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE"] = str(base_dir / "pers-defaults.json")
+            os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
@@ -533,6 +543,10 @@ cat "$LAST_MSG"
                     os.environ.pop("WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE", None)
                 else:
                     os.environ["WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE"] = prev_pers_def
+                if prev_lock is None:
+                    os.environ.pop("CODEX_PERSISTENT_EXEC_LOCK_DIR", None)
+                else:
+                    os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = prev_lock
 
     def test_default_models_are_strictly_isolated_between_standard_and_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as td:

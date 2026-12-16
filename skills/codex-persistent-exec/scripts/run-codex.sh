@@ -108,6 +108,9 @@ done
 # Validate inputs
 [[ -d "$WORKDIR" ]] || die "Working directory does not exist: $WORKDIR"
 WORKDIR="$(cd "$WORKDIR" && pwd -P)"
+if command -v cygpath >/dev/null 2>&1; then
+  WORKDIR="$(cygpath -m "$WORKDIR")"
+fi
 
 [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "--threads must be a positive integer, got: $THREADS"
 
@@ -151,6 +154,9 @@ fi
 
 # Prepare log and output files
 mkdir -p "$LOG_DIR"
+if command -v cygpath >/dev/null 2>&1; then
+  LOG_DIR="$(cygpath -m "$LOG_DIR")"
+fi
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RAW_LOG_FILE="$(mktemp "${LOG_DIR}/run-${STAMP}-XXXXXX.log")"
 LAST_MSG_FILE="${RAW_LOG_FILE%.log}.last.md"
@@ -212,25 +218,51 @@ else
   CMD+=(-o "$LAST_MSG_FILE" -)
 fi
 
+parse_duration_secs() {
+  local raw="$1"
+  if [[ "$raw" =~ ^([0-9]+)s?$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ ^([0-9]+)m$ ]]; then
+    printf '%d\n' "$((10#${BASH_REMATCH[1]} * 60))"
+  elif [[ "$raw" =~ ^([0-9]+)h$ ]]; then
+    printf '%d\n' "$((10#${BASH_REMATCH[1]} * 3600))"
+  elif [[ "$raw" =~ ^([0-9]+)d$ ]]; then
+    printf '%d\n' "$((10#${BASH_REMATCH[1]} * 86400))"
+  fi
+}
+
+GUARD_SCRIPT="$SCRIPT_DIR/codex_guard.py"
+GUARD_BASH="$BASH"
+if command -v cygpath >/dev/null 2>&1; then
+  GUARD_SCRIPT="$(cygpath -m "$GUARD_SCRIPT")"
+  GUARD_BASH="$(cygpath -m "$GUARD_BASH")"
+fi
+
 START_EPOCH="$(date +%s)"
 TIMED_OUT=0
+HARD_TIMEOUT_SECS=""
 if [[ "$HARD_TIMEOUT" != "0" && "$HARD_TIMEOUT" != "none" ]]; then
+  HARD_TIMEOUT_SECS="$(parse_duration_secs "$HARD_TIMEOUT")"
   CMD=(timeout --signal=TERM --kill-after="$KILL_AFTER" "$HARD_TIMEOUT" "${CMD[@]}")
 fi
 # Only the guard's stdout carries the child exit code. A guard failure or
 # duplicate is NOT a completed Codex run and must not authorize a WIP PR.
-EXIT_CODE="$("$PYTHON" -X utf8 "$SCRIPT_DIR/codex_guard.py" "$WORKDIR" "$BASH" "${CMD[@]}" \
+EXIT_CODE="$("$PYTHON" -X utf8 "$GUARD_SCRIPT" "$WORKDIR" "$GUARD_BASH" "${CMD[@]}" \
   < "$PROMPT_TMP" 2> "$RAW_LOG_FILE")" || {
   rc=$?
   tail -n 10 "$RAW_LOG_FILE" >&2
   exit "$rc"
 }
 [[ "$EXIT_CODE" =~ ^[0-9]+$ ]] || die "No exit code received from Codex guard"
-if [[ "$HARD_TIMEOUT" != "0" && "$HARD_TIMEOUT" != "none" && ( "$EXIT_CODE" -eq 124 || "$EXIT_CODE" -eq 137 ) ]]; then
-  TIMED_OUT=1
-fi
 END_EPOCH="$(date +%s)"
 ELAPSED_SECS=$((END_EPOCH - START_EPOCH))
+if [[ "$HARD_TIMEOUT" != "0" && "$HARD_TIMEOUT" != "none" ]]; then
+  if [[ "$EXIT_CODE" -eq 124 ]]; then
+    TIMED_OUT=1
+  elif [[ "$EXIT_CODE" -eq 137 && ( -z "$HARD_TIMEOUT_SECS" || $((ELAPSED_SECS + 2)) -ge "$HARD_TIMEOUT_SECS" ) ]]; then
+    TIMED_OUT=1
+  fi
+fi
 
 if [[ "$EXIT_CODE" -eq 0 ]]; then
   STATUS="ok"
@@ -240,7 +272,7 @@ else
   STATUS="error"
 fi
 
-SESSION_ID="$(awk '/^session id: /{sub(/\r$/, ""); print $3; exit}' "$RAW_LOG_FILE" 2>/dev/null || true)"
+SESSION_ID="$("$PYTHON" -X utf8 "$GUARD_SCRIPT" --extract-session "$RAW_LOG_FILE" 2>/dev/null || true)"
 if [[ "$STATUS" == error && -z "$SESSION_ID" ]]; then
   tail -n 10 "$RAW_LOG_FILE" >&2
   exit "$EXIT_CODE"

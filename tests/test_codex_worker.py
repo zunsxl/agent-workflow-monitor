@@ -53,6 +53,7 @@ class TestCodexWorker(unittest.TestCase):
         self.runner.with_name("next-patch-version.sh").write_bytes(b"#!/usr/bin/env bash\nexit 1\n")
         stack.enter_context(patch.dict(os.environ, {
             "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill),
+            "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
             "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "models.json"),
         }))
         stack.enter_context(patch.object(pipeline, "_git_branch_and_base", return_value=("main", "main")))
@@ -195,19 +196,95 @@ printf 'LAST_MESSAGE_FILE=%s\n' "$log_dir/report-雪.md"
         self.assertEqual(pipeline._safe_read_text(log, max_bytes=4), '雪\n\n[Truncated 3 bytes]')
         log.write_bytes(b'bad: \xff\r\n{"type":"thread.started","thread_id":"native-2"}\r\n')
         self.assertEqual(pipeline._extract_session_id_from_log(log), 'native-2')
+        # Flag-like or malformed session IDs in logs must be ignored.
+        log.write_bytes(b'session id: --last\r\n{"type":"thread.started","thread_id":"--all"}\r\n')
+        self.assertEqual(pipeline._extract_session_id_from_log(log), '')
 
     def test_duplicate_project_alias_during_post_processing(self) -> None:
         def during_pr(**_kwargs):
             alias = dict(self.project, id="same-worktree", orch_dir=str(self.orch.parent / "other"))
             self.duplicate_code, _ = pipeline.start_stage1(alias, plan_content="second plan")
+            self.stage_code, _ = pipeline.start_stage(alias, stage_id=pipeline.STAGE2_ID)
+            self.reset_code, _ = pipeline.reset_stage(alias, pipeline.STAGE1_ID)
             return {}
 
         self.pr.side_effect = during_pr
         rec = self._run(OK)
         self.assertEqual(rec["status"], "completed")
         self.assertEqual(self.duplicate_code, 409)
+        self.assertEqual(self.stage_code, 409)
+        self.assertEqual(self.reset_code, 409)
         self.assertFalse((self.orch.parent / "other").exists())
         self.handoff.assert_called_once()
+
+    def test_external_wrapper_fallback_rejects_mismatched_resume_session(self) -> None:
+        # Wrapper without --resume-session uses `-- resume <id>` fallback; mismatch must still fail closed.
+        first = self._run("echo STATUS=timeout\necho EXIT_CODE=124\necho SESSION_ID=sess-orig\nexit 124")
+        self.assertEqual(first["session_id"], "sess-orig")
+        self.pr.reset_mock()
+        no_flag_wrapper = r"""#!/usr/bin/env bash
+set -eu
+args=("$@")
+while (( $# )); do
+    case "$1" in
+        --log-dir) log_dir=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+printf '%s\n' "${args[@]}" > "$log_dir/args.txt"
+echo STATUS=ok
+echo EXIT_CODE=0
+echo SESSION_ID=sess-other
+"""
+        self.runner.write_bytes(no_flag_wrapper.encode("utf-8"))
+        with patch.object(threading, "excepthook") as uncaught:
+            code, resp = pipeline.resume_stage(self.project, stage_id=pipeline.STAGE1_ID)
+            self.assertEqual(code, 200, resp)
+            with pipeline._LOCK:
+                thread = pipeline._ACTIVE_RUNS.get(self.project["id"], {}).get("thread")
+            if thread is not None:
+                thread.join(timeout=15)
+            uncaught.assert_not_called()
+        rec = pipeline._load_project_state(self.orch)["stages"][pipeline.STAGE1_ID]
+        self._assert_rejected(rec)
+        self.assertEqual(rec["session_id"], "sess-orig")
+
+    def test_reconcile_waits_for_surviving_codex_child_then_marks_failed(self) -> None:
+        root = self.orch.parent.resolve()
+        st = pipeline._load_project_state(self.orch)
+        run_dir = self.orch / "persistence" / "runs" / "run-crash"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run-1.log").write_bytes(b"session id: sess-live\r\n")
+        st["stages"][pipeline.STAGE1_ID].update(
+            status="running",
+            run_id="run-crash",
+            workspace_root=str(root),
+            run_log_dir=str(run_dir),
+            pid=99999999,
+            pid_starttime="stale",
+            monitor_pid=99999998,
+            monitor_starttime="stale",
+        )
+        pipeline._save_project_state(self.orch, st)
+        with pipeline.codex_guard.lease(root) as lock:
+            self.assertIsNotNone(lock)
+            while_alive = pipeline.get_persistence_state(self.project)["stage1"]
+            self.assertEqual(while_alive["status"], "running")
+            self.assertEqual(while_alive["session_id"], "sess-live")
+        after_exit = pipeline.get_persistence_state(self.project)["stage1"]
+        self.assertEqual(after_exit["status"], "failed")
+        self.assertEqual(after_exit["verdict"], "FAIL")
+        self.assertEqual(after_exit["session_id"], "sess-live")
+
+    def test_pi_profile_command_wraps_extensionless_shebang_on_windows(self) -> None:
+        shim = self.orch / "pi-profile-shim"
+        shim.write_bytes(b"#!/usr/bin/env bash\necho ok\n")
+        with patch.dict(os.environ, {"PERSISTENCE_PI_PROFILE_BIN": str(shim)}):
+            cmd = pipeline._pi_profile_command()
+        if os.name == "nt":
+            self.assertEqual(cmd, [pipeline._bash(), str(shim)])
+        else:
+            self.assertEqual(cmd, [str(shim)])
 
     def test_remediation_crash_never_commits(self) -> None:
         self.runner.write_bytes((WRAPPER + "echo 'bad output'\nexit 0\n").encode())
@@ -255,7 +332,14 @@ if [[ -f hold ]]; then
 fi
 ''')
         self.fake.chmod(0o755)
-        self.env = {**os.environ, "CODEX_BIN": str(self.fake), "CODEX_WRAPPER_PYTHON": sys.executable}
+        self.lock_dir = self.root / "locks"
+        stack.enter_context(patch.dict(os.environ, {"CODEX_PERSISTENT_EXEC_LOCK_DIR": str(self.lock_dir)}))
+        self.env = {
+            **os.environ,
+            "CODEX_BIN": str(self.fake),
+            "CODEX_WRAPPER_PYTHON": sys.executable,
+            "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(self.lock_dir),
+        }
         self.cmd = [BASH, str(self.script), "--cd", str(self.root), "--timeout", "0", "--log-dir", str(self.logs)]
 
     def invoke(self, *args):
@@ -294,12 +378,61 @@ fi
                 self.assertNotIn(b"STATUS=", duplicate.stdout)
                 project = {"id": "alias", "path": str(self.root), "orch_dir": str(self.root / "orch")}
                 self.assertEqual(pipeline.start_stage1(project, plan_content="duplicate")[0], 409)
+                self.assertEqual(pipeline.start_stage(project, stage_id=pipeline.STAGE2_ID)[0], 409)
+                self.assertEqual(pipeline.spawn_remediation(project, source_stage=pipeline.STAGE3_ID)[0], 409)
                 self.assertFalse((self.root / "orch").exists())
                 self.assertEqual((self.root / "calls").read_bytes(), b"invoked\n")
             finally:
                 hold.unlink(missing_ok=True)
                 self.wait_for(lambda: not pipeline.codex_guard.busy(self.root))
         self.assertEqual(self.invoke().returncode, 0)
+
+    def test_json_session_extraction_and_early_137_not_timeout(self) -> None:
+        json_fake = self.root / "fake-json"
+        json_fake.write_bytes(br'''#!/usr/bin/env bash
+set -eu
+printf '{"type":"thread.started","thread_id":"json-sess-99"}\r\n'
+if [[ "${FAKE_EXIT:-0}" != "0" ]]; then
+    exit "$FAKE_EXIT"
+fi
+while (( $# )); do
+    if [[ $1 == -o ]]; then cat > "$2"; break; fi
+    shift
+done
+''')
+        json_fake.chmod(0o755)
+        env = {**self.env, "CODEX_BIN": str(json_fake), "MSYS_NO_PATHCONV": "1"}
+        ok_res = subprocess.run(
+            [BASH, str(self.script), "--cd", str(self.root), "--timeout", "0", "--log-dir", str(self.logs), "--", "--json"],
+            input=b"hello\n", cwd=self.root, capture_output=True, timeout=12, env=env,
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        meta = pipeline.parse_kv_output(ok_res.stdout.decode("utf-8"))
+        self.assertEqual(meta["SESSION_ID"], "json-sess-99")
+        self.assertEqual(meta["STATUS"], "ok")
+
+        # Early exit 137 (e.g. OOM/external SIGKILL) with a 60m budget must NOT be reported as timeout.
+        kill_res = subprocess.run(
+            [BASH, str(self.script), "--cd", str(self.root), "--timeout", "60m", "--log-dir", str(self.logs)],
+            input=b"hello\n", cwd=self.root, capture_output=True, timeout=12,
+            env={**env, "FAKE_EXIT": "137"},
+        )
+        self.assertEqual(kill_res.returncode, 137, kill_res.stderr)
+        kill_meta = pipeline.parse_kv_output(kill_res.stdout.decode("utf-8"))
+        self.assertEqual(kill_meta["STATUS"], "error")
+        self.assertEqual(kill_meta["SESSION_ID"], "json-sess-99")
+
+    def test_guard_rejects_empty_command_and_locks_nonempty_lockfile(self) -> None:
+        guard = pipeline.BUNDLED_SKILL / "scripts/codex_guard.py"
+        bad = subprocess.run([sys.executable, str(guard), str(self.root), BASH], capture_output=True, timeout=10)
+        self.assertEqual(bad.returncode, 2)
+        # Pre-populate the lock file with bytes to ensure Windows msvcrt.locking still locks byte 0.
+        with pipeline.codex_guard.lease(self.root) as lock:
+            self.assertIsNotNone(lock)
+            lock.write(b"stale-bytes")
+            lock.flush()
+            self.assertTrue(pipeline.codex_guard.busy(self.root))
+        self.assertFalse(pipeline.codex_guard.busy(self.root))
 
     def wait_for(self, predicate) -> None:
         deadline = time.monotonic() + 6

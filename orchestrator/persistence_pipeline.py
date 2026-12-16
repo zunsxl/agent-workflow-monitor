@@ -217,10 +217,21 @@ def _pi_profile_command() -> list[str]:
     if os.name == "nt":
         # Use the npm Bash shim rather than routing user-supplied argv via cmd.exe.
         path = Path(shutil.which(binary) or binary)
-        if path.suffix.lower() == ".cmd" and path.with_suffix("").is_file():
+        suffix = path.suffix.lower()
+        if suffix == ".cmd" and path.with_suffix("").is_file():
             return [_bash(), str(path.with_suffix(""))]
-        if path.suffix.lower() == ".sh":
+        if suffix == ".sh":
             return [_bash(), str(path)]
+        if path.is_file() and suffix not in (".exe", ".com", ".bat", ".cmd"):
+            try:
+                with path.open("rb") as fh:
+                    first_line = fh.readline(128)
+                if first_line.startswith(b"#!"):
+                    if b"python" in first_line.lower():
+                        return [sys.executable, str(path)]
+                    return [_bash(), str(path)]
+            except OSError:
+                pass
     return [binary]
 
 
@@ -390,19 +401,66 @@ class _WindowsJob:
         import ctypes
         from ctypes import wintypes
 
+        class _JobBasicAccountingInfo(ctypes.Structure):
+            _fields_ = [
+                ("TotalUserTime", ctypes.c_int64),
+                ("TotalKernelTime", ctypes.c_int64),
+                ("ThisPeriodTotalUserTime", ctypes.c_int64),
+                ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                ("TotalPageFaultCount", wintypes.DWORD),
+                ("TotalProcesses", wintypes.DWORD),
+                ("ActiveProcesses", wintypes.DWORD),
+                ("TotalTerminatedProcesses", wintypes.DWORD),
+            ]
+
+        self._ctypes = ctypes
+        self._info_cls = _JobBasicAccountingInfo
+        self._lock = threading.Lock()
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
         self.kernel.CreateJobObjectW.restype = wintypes.HANDLE
-        self.handle = wintypes.HANDLE(self.kernel.CreateJobObjectW(None, None))
+        self.kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        self.kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+        self.kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        self.kernel.TerminateJobObject.restype = wintypes.BOOL
+        self.kernel.QueryInformationJobObject.argtypes = (
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        )
+        self.kernel.QueryInformationJobObject.restype = wintypes.BOOL
+        self.kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.kernel.CloseHandle.restype = wintypes.BOOL
+        raw_handle = self.kernel.CreateJobObjectW(None, None)
+        self.handle = wintypes.HANDLE(raw_handle) if raw_handle else None
         if self.handle and not self.kernel.AssignProcessToJobObject(self.handle, wintypes.HANDLE(int(proc._handle))):
             self.close()  # restrictive host job; fall back to taskkill
 
     def terminate(self) -> bool:
-        return bool(self.handle and self.kernel.TerminateJobObject(self.handle, 1))
+        with self._lock:
+            return bool(self.handle and self.kernel.TerminateJobObject(self.handle, 1))
+
+    def active_processes(self) -> int:
+        with self._lock:
+            if not self.handle:
+                return 0
+            info = self._info_cls()
+            if not self.kernel.QueryInformationJobObject(
+                self.handle, 1, self._ctypes.byref(info), self._ctypes.sizeof(info), None
+            ):
+                return 0
+            return int(info.ActiveProcesses)
+
+    def wait_empty(self, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.active_processes() == 0:
+                return
+            time.sleep(0.02)
 
     def close(self) -> None:
-        if self.handle:
-            self.kernel.CloseHandle(self.handle)
-            self.handle = None
+        with self._lock:
+            if self.handle:
+                self.kernel.CloseHandle(self.handle)
+                self.handle = None
 
 
 def _windows_process_start(pid: int) -> str | None:
@@ -411,7 +469,14 @@ def _windows_process_start(pid: int) -> str | None:
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (
+        wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    )
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
     handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
         return "" if ctypes.get_last_error() == 5 else None
@@ -475,7 +540,10 @@ def _terminate_pid(pid: int | None, grace_sec: float = 3.0, *, expected_starttim
         return
     if os.name == "nt":
         # Terminating only bash leaves the guard, npm shim and Codex running.
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10)
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10)
+        except Exception:
+            pass
         return
     try:
         os.killpg(os.getpgid(pid), signal.SIGTERM)
@@ -565,26 +633,7 @@ def _discover_run_files(run_log_dir: Path | None) -> tuple[Path | None, Path | N
 
 
 def _extract_session_id_from_log(log_path: Path | None) -> str:
-    if log_path is None or not log_path.is_file():
-        return ""
-    try:
-        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for idx, line in enumerate(fh):
-                if idx > 200:
-                    break
-                match = re.match(r"^\s*session id:\s*([\w.-]+)\s*$", line.lstrip("\ufeff"), re.I)
-                if match:
-                    return match[1]
-                if '"thread.started"' in line:
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(event, dict) and event.get("type") == "thread.started" and event.get("thread_id"):
-                        return str(event["thread_id"])
-    except OSError:
-        pass
-    return ""
+    return codex_guard.extract_session_id(log_path)
 
 
 def parse_prompt_time_budget_minutes(plan_content: str) -> int | None:
@@ -732,6 +781,9 @@ def _invoke_codex(cmd: list[str], project_dir: Path, orch_dir: Path, active: dic
         stdout = _safe_read_text(out_path, max_bytes=131072)
         stderr = _safe_read_tail(err_path, max_lines=60)
     except Exception as exc:
+        job = active.get("job")
+        if job:
+            job.terminate()
         if proc is not None and proc.poll() is None:
             _terminate_pid(proc.pid)
             proc.wait()
@@ -1724,13 +1776,31 @@ def _archive_run_entry(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _is_project_busy_locked(project_id: str, st: dict[str, Any]) -> tuple[bool, str]:
+def _resolve_workspace_root(st: dict[str, Any], project_dir: Path | None = None) -> Path | None:
+    saved = st["stages"][STAGE1_ID].get("workspace_root")
+    if saved:
+        return Path(saved)
+    if project_dir is not None and project_dir.is_dir():
+        return codex_guard.workspace_root(project_dir).resolve()
+    return None
+
+
+def _is_project_busy_locked(
+    project_id: str,
+    st: dict[str, Any],
+    *,
+    project_dir: Path | None = None,
+    check_pipeline_lease: bool = True,
+) -> tuple[bool, str]:
     active = _ACTIVE_RUNS.get(project_id)
     if active and active.get("thread") and active["thread"].is_alive():
         return True, str(active.get("stage_id") or "stage")
-    root = st["stages"][STAGE1_ID].get("workspace_root")
-    if root and codex_guard.busy(Path(root)):
-        return True, STAGE1_ID
+    root = _resolve_workspace_root(st, project_dir)
+    if root is not None:
+        if codex_guard.busy(root):
+            return True, STAGE1_ID
+        if check_pipeline_lease and codex_guard.busy(root, "stage1"):
+            return True, STAGE1_ID
     for sid in STAGE_IDS:
         if st["stages"][sid].get("status") in ("running", "post_processing"):
             return True, sid
@@ -1740,19 +1810,38 @@ def _is_project_busy_locked(project_id: str, st: dict[str, Any]) -> tuple[bool, 
     return False, ""
 
 
-def _reconcile_state_locked(project_id: str, orch_dir: Path | None, st: dict[str, Any]) -> dict[str, Any]:
+def _reconcile_state_locked(
+    project_id: str,
+    orch_dir: Path | None,
+    st: dict[str, Any],
+    *,
+    project_dir: Path | None = None,
+) -> dict[str, Any]:
     active = _ACTIVE_RUNS.get(project_id)
     is_running_in_mem = bool(active and active.get("thread") and active["thread"].is_alive())
+    workspace_root = _resolve_workspace_root(st, project_dir)
+    codex_active: bool | None = None
     dirty = False
+
+    def _is_codex_active() -> bool:
+        nonlocal codex_active
+        if codex_active is None:
+            codex_active = bool(workspace_root is not None and codex_guard.busy(workspace_root))
+        return codex_active
 
     for sid in STAGE_IDS:
         rec = st["stages"][sid]
         if rec.get("status") in ("running", "post_processing") and not is_running_in_mem:
-            # Another monitor may still be starting the shell or creating the PR.
+            # Another monitor may still be starting the shell or creating the PR,
+            # or a surviving Codex child may still hold the workspace OS lock after a wrapper crash.
             owner = rec.get("monitor_pid")
             supervised = owner and owner != os.getpid() and _pid_is_same_process(owner, rec.get("monitor_starttime", ""))
-            if not supervised and not _pid_is_same_process(rec.get("pid"), str(rec.get("pid_starttime") or "")):
+            pid_alive = _pid_is_same_process(rec.get("pid"), str(rec.get("pid_starttime") or ""))
+            child_busy = sid == STAGE1_ID and rec.get("status") == "running" and _is_codex_active()
+            if not supervised and not pid_alive and not child_busy:
                 rec["status"] = "failed"
+                if not rec.get("verdict"):
+                    rec["verdict"] = "FAIL"
                 if not rec.get("error"):
                     rec["error"] = "Monitor restarted or worker process exited unexpectedly."
                 if not rec.get("finished_utc"):
@@ -1788,7 +1877,11 @@ def _reconcile_state_locked(project_id: str, orch_dir: Path | None, st: dict[str
         if not isinstance(rem, dict):
             continue
         if rem.get("status") == "running" and not is_running_in_mem:
-            if not _pid_is_same_process(rem.get("pid"), str(rem.get("pid_starttime") or "")):
+            owner = rem.get("monitor_pid")
+            supervised = owner and owner != os.getpid() and _pid_is_same_process(owner, rem.get("monitor_starttime", ""))
+            pid_alive = _pid_is_same_process(rem.get("pid"), str(rem.get("pid_starttime") or ""))
+            child_busy = bool(rem.get("sandbox")) and _is_codex_active()
+            if not supervised and not pid_alive and not child_busy:
                 rem["status"] = "failed"
                 rem["pid"] = None
                 rem["pid_starttime"] = ""
@@ -1805,9 +1898,18 @@ def _reconcile_state_locked(project_id: str, orch_dir: Path | None, st: dict[str
             if (raw_log is None or not raw_log.is_file()) or (last_msg is None or not last_msg.is_file()):
                 found_raw, found_last = _discover_run_files(Path(rem["run_log_dir"]))
                 if found_raw and (raw_log is None or not raw_log.is_file()):
+                    raw_log = found_raw
                     rem["raw_log_path"] = str(found_raw)
+                    dirty = True
                 if found_last and (last_msg is None or not last_msg.is_file()):
+                    last_msg = found_last
                     rem["last_message_path"] = str(found_last)
+                    dirty = True
+            if not rem.get("session_id") and raw_log is not None:
+                sid_val = _extract_session_id_from_log(raw_log)
+                if sid_val:
+                    rem["session_id"] = sid_val
+                    dirty = True
 
     if dirty and orch_dir is not None:
         _save_project_state(orch_dir, st)
@@ -1834,7 +1936,7 @@ def get_persistence_state(
 
     with _LOCK:
         st = _load_project_state(orch_dir)
-        st = _reconcile_state_locked(project_id, orch_dir, st)
+        st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
         stages_copy = {sid: dict(st["stages"][sid]) for sid in STAGE_IDS}
         stage_overrides_copy = {sid: dict(ov) for sid, ov in st["stage_overrides"].items()}
         remediations_copy = [dict(r) for r in st["remediations"] if isinstance(r, dict)]
@@ -2030,6 +2132,8 @@ def _execute_quality_gates_sync(
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 start_new_session=True,
             )
             with _LOCK:
@@ -2193,6 +2297,8 @@ def _execute_review_stage_sync(
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=_clean_pi_env(),
                 start_new_session=True,
             )
@@ -2302,6 +2408,8 @@ def _execute_remediation_sync(
             "thinking": thinking,
             "threads": threads,
             "sandbox": DEFAULT_SANDBOX if use_codex else "",
+            "monitor_pid": os.getpid(),
+            "monitor_starttime": _get_pid_starttime(os.getpid()),
             "pid": None,
             "pid_starttime": "",
             "started_utc": _utc_now(),
@@ -2415,6 +2523,8 @@ def _execute_remediation_sync(
                     stdout=fh,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     env=_clean_pi_env(),
                     start_new_session=True,
                 )
@@ -2811,6 +2921,8 @@ def _execute_release_stage_sync(
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=_clean_pi_env(),
                 start_new_session=True,
             )
@@ -3164,7 +3276,7 @@ def _stage1_worker(
 
         reported_session = kv.get("SESSION_ID") or _extract_session_id_from_log(Path(raw_log_path) if raw_log_path else None)
         session_id = reported_session or rec.get("session_id") or ""
-        if "--resume-session" in cmd and rec.get("session_id") != session_id:
+        if is_resume and rec.get("session_id") and rec.get("session_id") != session_id:
             kv.pop("STATUS", None)
             stderr_text = "Native resume returned a different Codex session; no changes published."
         else:
@@ -3307,8 +3419,8 @@ def start_stage1(
         if startup.enter_context(codex_guard.lease(root, "stage1")) is None or codex_guard.busy(root):
             return 409, {"error": "Codex is already running in this workspace. Wait for it to finish before retrying."}
         st = _load_project_state(orch_dir)
-        st = _reconcile_state_locked(project_id, orch_dir, st)
-        busy, busy_stage = _is_project_busy_locked(project_id, st)
+        st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
+        busy, busy_stage = _is_project_busy_locked(project_id, st, project_dir=project_dir, check_pipeline_lease=False)
         if busy:
             return 409, {"error": f"Persistence pipeline is already running ({busy_stage}). Stop it first before starting a new run."}
 
@@ -3357,7 +3469,7 @@ def start_stage1(
             prior_session_id=prior_session_id,
         )
         prompt_path = run_log_dir / "prompt.md"
-        prompt_path.write_text(structured_prompt, encoding="utf-8")
+        prompt_path.write_text(structured_prompt, encoding="utf-8", newline="\n")
 
         s1_provider = "openai-codex"
         s1_model = DEFAULT_MODEL
@@ -3509,10 +3621,13 @@ def start_stage(
     if not project_dir.is_dir():
         return 400, {"error": f"Project directory does not exist: {project_dir}"}
 
-    with _LOCK:
+    root = codex_guard.workspace_root(project_dir).resolve()
+    with _LOCK, ExitStack() as startup:
+        if startup.enter_context(codex_guard.lease(root, "stage1")) is None or codex_guard.busy(root):
+            return 409, {"error": "Codex or Persistence pipeline is already running in this workspace. Wait for it to finish before retrying."}
         st = _load_project_state(orch_dir)
-        st = _reconcile_state_locked(project_id, orch_dir, st)
-        busy, busy_stage = _is_project_busy_locked(project_id, st)
+        st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
+        busy, busy_stage = _is_project_busy_locked(project_id, st, project_dir=project_dir, check_pipeline_lease=False)
         if busy:
             return 409, {"error": f"Persistence pipeline is already running ({busy_stage}). Stop it first."}
 
@@ -3571,11 +3686,18 @@ def start_stage(
                 with _LOCK:
                     if _ACTIVE_RUNS.get(project_id) is active_ctx:
                         _ACTIVE_RUNS.pop(project_id, None)
+                    ownership.close()
 
         worker = threading.Thread(target=_runner, name=f"persistence-{sid}", daemon=True)
         active_ctx["thread"] = worker
         _ACTIVE_RUNS[project_id] = active_ctx
-        worker.start()
+        ownership = startup.pop_all()
+        try:
+            worker.start()
+        except Exception as exc:
+            ownership.close()
+            _ACTIVE_RUNS.pop(project_id, None)
+            return 500, {"error": f"Could not start {sid}: {exc}"}
 
     return 200, {"ok": True, "state": get_persistence_state(project)}
 
@@ -3641,11 +3763,16 @@ def spawn_remediation(
         return 400, {"error": "Project is not cloned locally."}
     project_dir = Path(project["path"])
     orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else (project_dir / ".orchestrator")
+    if not project_dir.is_dir():
+        return 400, {"error": f"Project directory does not exist: {project_dir}"}
 
-    with _LOCK:
+    root = codex_guard.workspace_root(project_dir).resolve()
+    with _LOCK, ExitStack() as startup:
+        if startup.enter_context(codex_guard.lease(root, "stage1")) is None or codex_guard.busy(root):
+            return 409, {"error": "Codex or Persistence pipeline is already running in this workspace. Wait for it to finish before retrying."}
         st = _load_project_state(orch_dir)
-        st = _reconcile_state_locked(project_id, orch_dir, st)
-        busy, busy_stage = _is_project_busy_locked(project_id, st)
+        st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
+        busy, busy_stage = _is_project_busy_locked(project_id, st, project_dir=project_dir, check_pipeline_lease=False)
         if busy:
             return 409, {"error": f"Persistence pipeline is already running ({busy_stage}). Stop it first."}
 
@@ -3682,11 +3809,18 @@ def spawn_remediation(
                 with _LOCK:
                     if _ACTIVE_RUNS.get(project_id) is active_ctx:
                         _ACTIVE_RUNS.pop(project_id, None)
+                    ownership.close()
 
         worker = threading.Thread(target=_runner, name=f"persistence-rem-{sid}", daemon=True)
         active_ctx["thread"] = worker
         _ACTIVE_RUNS[project_id] = active_ctx
-        worker.start()
+        ownership = startup.pop_all()
+        try:
+            worker.start()
+        except Exception as exc:
+            ownership.close()
+            _ACTIVE_RUNS.pop(project_id, None)
+            return 500, {"error": f"Could not start remediation for {sid}: {exc}"}
 
     return 200, {"ok": True, "state": get_persistence_state(project)}
 
@@ -3696,6 +3830,7 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
     orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
 
     proc: subprocess.Popen[str] | None = None
+    job_ref: _WindowsJob | None = None
     active_ref: dict[str, Any] | None = None
     worker_thread: threading.Thread | None = None
     fallback_pids: list[tuple[int, str]] = []
@@ -3705,7 +3840,8 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
             active["stop_requested"] = True
             active_ref = active
             proc = active.get("proc")
-            if active.get("job") and active["job"].terminate():
+            job_ref = active.get("job")
+            if job_ref and job_ref.terminate():
                 proc = None
             worker_thread = active.get("thread")
         st = _load_project_state(orch_dir)
@@ -3721,6 +3857,8 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
         _terminate_pid(proc.pid)
     for pid, start_ts in fallback_pids:
         _terminate_pid(pid, expected_starttime=start_ts)
+    if job_ref is not None:
+        job_ref.wait_empty(timeout=2.0)
 
     if worker_thread is not None and worker_thread.is_alive() and worker_thread is not threading.current_thread():
         worker_thread.join(timeout=5.0)
@@ -3761,14 +3899,15 @@ def reset_stage(project: dict[str, Any], stage_id: str) -> tuple[int, dict[str, 
     if sid not in STAGE_SPEC_BY_ID:
         return 400, {"error": f"Unknown Persistence stage: {stage_id}"}
     project_id = str(project.get("id") or "")
+    project_dir = Path(project["path"]) if project.get("path") else None
     orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
     if orch_dir is None:
         return 400, {"error": "Project is not cloned locally."}
 
     with _LOCK:
         st = _load_project_state(orch_dir)
-        st = _reconcile_state_locked(project_id, orch_dir, st)
-        busy, busy_stage = _is_project_busy_locked(project_id, st)
+        st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
+        busy, busy_stage = _is_project_busy_locked(project_id, st, project_dir=project_dir)
         if busy:
             return 409, {"error": f"Cannot reset while {busy_stage} is running. Stop it first."}
         st["stages"][sid] = _default_stage_record(sid)
