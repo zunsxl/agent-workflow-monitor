@@ -36,7 +36,7 @@ import server  # noqa: E402
 
 def _make_executable(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    path.write_text(content, encoding="utf-8", newline="\n")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
@@ -212,9 +212,9 @@ exit 0
 """,
             )
 
-            # Use the REAL next-patch-version.sh from the skill repo + stubbed run-codex.sh
+            # Use the bundled version helper + stubbed run-codex.sh.
             skill_dir = base / "skill"
-            real_next_ver = Path("/home/andyblam/.pi/agent/skills/codex-persistent-exec/scripts/next-patch-version.sh")
+            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
             _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
             _make_executable(
                 skill_dir / "scripts" / "run-codex.sh",
@@ -608,7 +608,7 @@ exit 0
 """,
             )
             skill_dir = base / "skill"
-            real_next_ver = Path("/home/andyblam/.pi/agent/skills/codex-persistent-exec/scripts/next-patch-version.sh")
+            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
             _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
             _make_executable(
                 skill_dir / "scripts" / "run-codex.sh",
@@ -985,7 +985,7 @@ exit 0
 """,
             )
             skill_dir = base / "skill"
-            real_next_ver = Path("/home/andyblam/.pi/agent/skills/codex-persistent-exec/scripts/next-patch-version.sh")
+            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
             _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
             _make_executable(
                 skill_dir / "scripts" / "run-codex.sh",
@@ -1357,7 +1357,7 @@ exit 0
 """,
             )
             skill_dir = base / "skill"
-            real_next_ver = Path("/home/andyblam/.pi/agent/skills/codex-persistent-exec/scripts/next-patch-version.sh")
+            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
             _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
             _make_executable(
                 skill_dir / "scripts" / "run-codex.sh",
@@ -1471,7 +1471,7 @@ exit 0
 """,
             )
             skill_dir = base / "skill"
-            real_next_ver = Path("/home/andyblam/.pi/agent/skills/codex-persistent-exec/scripts/next-patch-version.sh")
+            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
             _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
             # Include --resume-session flag support so Stage 1 passes --resume-session <prior_session_id>
             _make_executable(

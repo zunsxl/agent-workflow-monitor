@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import {
   AGENT_RADIUS,
@@ -15,7 +16,7 @@ import {
   resolveStaticCollisions,
 } from "../office3d-nav.js";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const INDEX_HTML = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
 const APP_JS = fs.readFileSync(path.join(ROOT, "app.js"), "utf8");
 const PERSISTENCE_JS = fs.readFileSync(path.join(ROOT, "persistence-pipeline.js"), "utf8");

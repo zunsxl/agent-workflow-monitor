@@ -33,6 +33,12 @@ python3 server.py --scan-root /path/to/workspace --agents-dir /path/to/agents --
 
 Then open **http://localhost:8765** in your browser.
 
+### Codex Persistent Exec
+
+Persistence Stage 1 and Codex remediation use `skills/codex-persistent-exec/` (Python 3.10+, Git, Bash, Codex CLI; use Git Bash on Windows). Set `CODEX_PERSISTENT_EXEC_SKILL_DIR` to use a compatible external skill instead. For the Pi slash command, install the whole directory under `~/.pi/agent/skills/` and run `/reload`.
+
+One Codex invocation per worktree is allowed, even across separate log directories or monitor restarts. A duplicate gets HTTP 409 or standalone wrapper exit 75. OS locks release automatically; do not delete lock files. If the wrapper crashes, inspect `wrapper.stdout.log`, `wrapper.stderr.log` and the `run-*.log` in the run directory. No PR or downstream stage starts without a verified result. Once the worktree is free, **Resume** uses the saved session ID and plan. For manual continuation, pipe a follow-up prompt to `bash skills/codex-persistent-exec/scripts/run-codex.sh --cd <worktree> --resume-session <ID>`.
+
 ### Environment Variables
 - `WORKFLOW_AGENTS_DIR`: Path to the local `zunsxl/agents` repository (auto-discovers `<scan-root>/agents` or `../agents` when omitted).
 - `WORKFLOW_PROJECT_DIR` (or `PROJECT_DIR`): Default project directory if `--project` is omitted.

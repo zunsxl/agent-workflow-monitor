@@ -13,12 +13,14 @@ pipeline):
 
 from __future__ import annotations
 
+import codecs
 import collections
 import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,6 +28,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +36,10 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+
+BUNDLED_SKILL = SCRIPT_DIR.parent / "skills" / "codex-persistent-exec"
+sys.path.insert(0, str(BUNDLED_SKILL / "scripts"))
+import codex_guard  # noqa: E402
 
 try:
     import common as orch_common  # noqa: E402
@@ -183,7 +190,20 @@ def resolve_skill_dir() -> Path:
     env_dir = (os.environ.get("CODEX_PERSISTENT_EXEC_SKILL_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    return Path.home() / ".pi" / "agent" / "skills" / "codex-persistent-exec"
+    return BUNDLED_SKILL
+
+
+def _bash() -> str:
+    # CreateProcess searches System32 (WSL's bash.exe) before PATH. Use the
+    # absolute Git Bash path so native project/prompt paths reach the wrapper.
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            for parent in Path(git).parents:
+                candidate = parent / "bin" / "bash.exe"
+                if candidate.is_file():
+                    return str(candidate)
+    return shutil.which("bash") or "bash"
 
 
 def get_skill_scripts() -> tuple[Path, Path]:
@@ -192,9 +212,16 @@ def get_skill_scripts() -> tuple[Path, Path]:
     return scripts_dir / "run-codex.sh", scripts_dir / "next-patch-version.sh"
 
 
-def _resolve_pi_profile_bin() -> str:
-    override = (os.environ.get("PERSISTENCE_PI_PROFILE_BIN") or "").strip()
-    return override or "pi-profile"
+def _pi_profile_command() -> list[str]:
+    binary = (os.environ.get("PERSISTENCE_PI_PROFILE_BIN") or "").strip() or "pi-profile"
+    if os.name == "nt":
+        # Use the npm Bash shim rather than routing user-supplied argv via cmd.exe.
+        path = Path(shutil.which(binary) or binary)
+        if path.suffix.lower() == ".cmd" and path.with_suffix("").is_file():
+            return [_bash(), str(path.with_suffix(""))]
+        if path.suffix.lower() == ".sh":
+            return [_bash(), str(path)]
+    return [binary]
 
 
 def _clean_pi_env() -> dict[str, str]:
@@ -356,10 +383,54 @@ def _resolve_role_model(role_key: str) -> dict[str, str]:
     return {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"}
 
 
+class _WindowsJob:
+    """Stop the whole MSYS process tree even if an intermediate Bash PID exits."""
+
+    def __init__(self, proc: subprocess.Popen):
+        import ctypes
+        from ctypes import wintypes
+
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        self.handle = wintypes.HANDLE(self.kernel.CreateJobObjectW(None, None))
+        if self.handle and not self.kernel.AssignProcessToJobObject(self.handle, wintypes.HANDLE(int(proc._handle))):
+            self.close()  # restrictive host job; fall back to taskkill
+
+    def terminate(self) -> bool:
+        return bool(self.handle and self.kernel.TerminateJobObject(self.handle, 1))
+
+    def close(self) -> None:
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _windows_process_start(pid: int) -> str | None:
+    """None = exited; empty = access denied. os.kill(pid, 0) kills on Windows!"""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return "" if ctypes.get_last_error() == 5 else None
+    handle = wintypes.HANDLE(handle)
+    try:
+        times = (ctypes.c_ulonglong * 4)()
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(times, i * 8) for i in range(4))):
+            return ""
+        return None if times[1] else str(times[0])
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _get_pid_starttime(pid: int | None) -> str:
-    """Return kernel process start time ticks from /proc/<pid>/stat to guard against PID reuse."""
+    """Return kernel process start time ticks to guard against PID reuse."""
     if not pid or pid <= 0:
         return ""
+    if os.name == "nt":
+        return _windows_process_start(pid) or ""
     stat_path = Path(f"/proc/{int(pid)}/stat")
     try:
         raw = stat_path.read_text(encoding="utf-8", errors="replace")
@@ -376,6 +447,8 @@ def _get_pid_starttime(pid: int | None) -> str:
 def _pid_is_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
+    if os.name == "nt":
+        return _windows_process_start(pid) is not None
     try:
         os.kill(pid, 0)
         return True
@@ -392,13 +465,17 @@ def _pid_is_same_process(pid: int | None, expected_starttime: str = "") -> bool:
         return False
     if expected_starttime:
         cur_start = _get_pid_starttime(pid)
-        if cur_start and cur_start != expected_starttime:
+        if cur_start != expected_starttime:
             return False
     return True
 
 
 def _terminate_pid(pid: int | None, grace_sec: float = 3.0, *, expected_starttime: str = "") -> None:
     if not pid or not _pid_is_same_process(pid, expected_starttime):
+        return
+    if os.name == "nt":
+        # Terminating only bash leaves the guard, npm shim and Codex running.
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10)
         return
     try:
         os.killpg(os.getpgid(pid), signal.SIGTERM)
@@ -467,13 +544,14 @@ def _safe_read_text(path: Path | None, max_bytes: int = 65536) -> str:
     if path is None or not path.is_file():
         return ""
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as stream:
+            raw = stream.read(max_bytes + 1)
         if len(raw) > max_bytes:
-            return (
-                raw[:max_bytes].decode("utf-8", errors="replace")
-                + f"\n\n[Truncated {len(raw) - max_bytes} bytes]"
-            )
-        return raw.decode("utf-8", errors="replace").strip()
+            decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
+            text = decoder.decode(raw[:max_bytes], final=False)
+            skipped = path.stat().st_size - max_bytes + len(decoder.getstate()[0])
+            return text + f"\n\n[Truncated {skipped} bytes]"
+        return raw.decode("utf-8-sig", errors="replace").strip()
     except OSError:
         return ""
 
@@ -494,10 +572,16 @@ def _extract_session_id_from_log(log_path: Path | None) -> str:
             for idx, line in enumerate(fh):
                 if idx > 200:
                     break
-                if line.startswith("session id: "):
-                    parts = line.strip().split()
-                    if len(parts) >= 3:
-                        return parts[2]
+                match = re.match(r"^\s*session id:\s*([\w.-]+)\s*$", line.lstrip("\ufeff"), re.I)
+                if match:
+                    return match[1]
+                if '"thread.started"' in line:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") == "thread.started" and event.get("thread_id"):
+                        return str(event["thread_id"])
     except OSError:
         pass
     return ""
@@ -602,7 +686,7 @@ def build_remediation_prompt(
 
 def parse_kv_output(stdout_text: str) -> dict[str, str]:
     parsed: dict[str, str] = {}
-    for line in stdout_text.splitlines():
+    for line in (stdout_text or "").lstrip("\ufeff").splitlines():
         if line.strip() == "--- LAST MESSAGE ---":
             break
         if "=" not in line:
@@ -610,8 +694,66 @@ def parse_kv_output(stdout_text: str) -> dict[str, str]:
         key, val = line.split("=", 1)
         key = key.strip()
         if re.fullmatch(r"[A-Z0-9_]+", key):
-            parsed[key] = val.strip()
+            if key in ("STATUS", "EXIT_CODE") and key in parsed:
+                # Ambiguous or concatenated reports must not authorize a PR.
+                parsed[key] = ""
+            else:
+                parsed[key] = val.strip()
     return parsed
+
+
+def _invoke_codex(cmd: list[str], project_dir: Path, orch_dir: Path, active: dict[str, Any],
+                  *, run_id: str = "", rem_id: str = "") -> tuple[int, dict[str, str], str]:
+    """Require a complete wrapper result, not just a successful shell exit."""
+    proc = None
+    try:
+        with _LOCK:
+            st = _load_project_state(orch_dir)
+            rec = (next(r for r in st["remediations"] if r["id"] == rem_id) if rem_id
+                   else st["stages"][STAGE1_ID])
+            if active.get("stop_requested") or (run_id and rec.get("run_id") != run_id):
+                return 1, {}, "Run cancelled before launch."
+            # A descendant can keep inherited pipes open long after a wrapper
+            # crash. Wait on the actual wrapper, and retain both streams on disk.
+            log_dir = Path(rec["run_log_dir"])
+            out_path = log_dir / "wrapper.stdout.log"
+            err_path = log_dir / "wrapper.stderr.log"
+            with out_path.open("wb") as out, err_path.open("wb") as err:
+                proc = subprocess.Popen(
+                    cmd, cwd=str(project_dir), stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                    start_new_session=True, env={**os.environ, "CODEX_WRAPPER_PYTHON": sys.executable},
+                )
+            active["proc"] = proc
+            if os.name == "nt":
+                active["job"] = _WindowsJob(proc)
+            rec.update(pid=proc.pid, pid_starttime=_get_pid_starttime(proc.pid))
+            _save_project_state(orch_dir, st)
+        rc = proc.wait()
+        stdout = _safe_read_text(out_path, max_bytes=131072)
+        stderr = _safe_read_tail(err_path, max_lines=60)
+    except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            _terminate_pid(proc.pid)
+            proc.wait()
+        return 1, {}, f"Codex wrapper failed: {exc}"
+    finally:
+        with _LOCK:
+            active["proc"] = None
+            job = active.pop("job", None)
+            if job:
+                job.close()
+
+    kv = parse_kv_output(stdout)
+    status = kv.get("STATUS")
+    valid = ((status == "ok" and rc == 0) or (status == "timeout" and rc in (124, 137))
+             or (status == "error" and rc > 0))
+    if not valid or kv.get("EXIT_CODE") != str(rc):
+        # Preserve paths and session for recovery, but never authorize Git/PR
+        # side effects or an automatic retry on a broken wrapper protocol.
+        kv.pop("STATUS", None)
+        diagnostic = (stderr or stdout or "").strip()[-1600:]
+        return rc, kv, f"Missing or inconsistent Codex wrapper result (exit {rc}). {diagnostic}".strip()
+    return rc, kv, (stderr or "").strip()
 
 
 def _concise_summary_from_prompt(prompt: str, max_len: int = 72) -> str:
@@ -703,7 +845,7 @@ def _run_cmd(cmd: list[str], cwd: Path, timeout: int = 120) -> subprocess.Comple
         cmd,
         cwd=str(cwd),
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         timeout=timeout,
     )
 
@@ -789,7 +931,7 @@ def detect_quality_gate_command(project_dir: Path, base_branch: str = "") -> tup
 
     verify_sh = project_dir / "tools" / "verify-all.sh"
     if verify_sh.is_file():
-        return ["bash", str(verify_sh)], "tools/verify-all.sh"
+        return [_bash(), str(verify_sh)], "tools/verify-all.sh"
 
     pkg_json = project_dir / "package.json"
     if pkg_json.is_file():
@@ -1102,8 +1244,8 @@ def _build_pr_body(
     if session_id:
         body_parts.append(f"- **Codex Session ID:** `{session_id}`")
     if is_partial:
-        resume_cmd = f"codex exec resume {session_id}" if session_id else "codex exec resume --last"
-        body_parts.append(f"- **Resume hint:** `{resume_cmd}`")
+        if session_id:
+            body_parts.append(f"- **Resume hint:** `codex exec resume {session_id}`")
         if raw_log_path:
             body_parts.append(f"- **Raw log:** `{raw_log_path}`")
     if last_message.strip():
@@ -1211,7 +1353,7 @@ def run_post_codex_pr_automation(
         result["pr_skipped_reason"] = f"Version helper script missing: {next_version_script}"
         return result
 
-    ver_proc = _run_cmd(["bash", str(next_version_script), "-C", str(project_dir)], cwd=project_dir, timeout=60)
+    ver_proc = _run_cmd([_bash(), str(next_version_script), "-C", str(project_dir)], cwd=project_dir, timeout=60)
     if ver_proc.returncode != 0:
         result["pr_error"] = (ver_proc.stderr or ver_proc.stdout or "next-patch-version.sh failed").strip()
         return result
@@ -1586,6 +1728,9 @@ def _is_project_busy_locked(project_id: str, st: dict[str, Any]) -> tuple[bool, 
     active = _ACTIVE_RUNS.get(project_id)
     if active and active.get("thread") and active["thread"].is_alive():
         return True, str(active.get("stage_id") or "stage")
+    root = st["stages"][STAGE1_ID].get("workspace_root")
+    if root and codex_guard.busy(Path(root)):
+        return True, STAGE1_ID
     for sid in STAGE_IDS:
         if st["stages"][sid].get("status") in ("running", "post_processing"):
             return True, sid
@@ -1603,7 +1748,10 @@ def _reconcile_state_locked(project_id: str, orch_dir: Path | None, st: dict[str
     for sid in STAGE_IDS:
         rec = st["stages"][sid]
         if rec.get("status") in ("running", "post_processing") and not is_running_in_mem:
-            if not _pid_is_same_process(rec.get("pid"), str(rec.get("pid_starttime") or "")):
+            # Another monitor may still be starting the shell or creating the PR.
+            owner = rec.get("monitor_pid")
+            supervised = owner and owner != os.getpid() and _pid_is_same_process(owner, rec.get("monitor_starttime", ""))
+            if not supervised and not _pid_is_same_process(rec.get("pid"), str(rec.get("pid_starttime") or "")):
                 rec["status"] = "failed"
                 if not rec.get("error"):
                     rec["error"] = "Monitor restarted or worker process exited unexpectedly."
@@ -1625,13 +1773,16 @@ def _reconcile_state_locked(project_id: str, orch_dir: Path | None, st: dict[str
                 if found_raw and (raw_log is None or not raw_log.is_file()):
                     raw_log = found_raw
                     rec["raw_log_path"] = str(found_raw)
+                    dirty = True
                 if found_last and (last_msg is None or not last_msg.is_file()):
                     last_msg = found_last
                     rec["last_message_path"] = str(found_last)
+                    dirty = True
             if not rec.get("session_id") and raw_log is not None:
                 sid_val = _extract_session_id_from_log(raw_log)
                 if sid_val:
                     rec["session_id"] = sid_val
+                    dirty = True
 
     for rem in st.get("remediations") or []:
         if not isinstance(rem, dict):
@@ -2003,9 +2154,8 @@ def _execute_review_stage_sync(
     prompt_text = _build_reviewer_prompt(stage_id, project_dir, base_branch, original_goal)
     prompt_path = run_dir / f"{stage_id}.prompt.md"
     prompt_path.write_text(prompt_text, encoding="utf-8")
-    pi_bin = _resolve_pi_profile_bin()
     cmd = [
-        pi_bin,
+        *_pi_profile_command(),
         role_key,
         "--",
         "-p",
@@ -2190,7 +2340,6 @@ def _execute_remediation_sync(
 
     is_git_repo_pre, fp_before = _git_tree_fingerprint(project_dir)
 
-    stdout_text = ""
     stderr_text = ""
     rc = 1
     proc: subprocess.Popen[str] | None = None
@@ -2200,7 +2349,7 @@ def _execute_remediation_sync(
 
     if use_codex:
         cmd = [
-            "bash",
+            _bash(),
             str(run_script),
             "--cd",
             str(project_dir),
@@ -2219,34 +2368,9 @@ def _execute_remediation_sync(
             "--log-dir",
             str(run_log_dir),
         ]
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(project_dir),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            with _LOCK:
-                active_ctx["proc"] = proc
-                st = _load_project_state(orch_dir)
-                for r in st["remediations"]:
-                    if r.get("id") == rem_id:
-                        r["pid"] = proc.pid
-                        r["pid_starttime"] = _get_pid_starttime(proc.pid)
-                        break
-                _save_project_state(orch_dir, st)
-            stdout_text, stderr_text = proc.communicate()
-            rc = proc.returncode if proc.returncode is not None else 1
-        except Exception as exc:
-            stderr_text = str(exc)
-            rc = 1
-        finally:
-            with _LOCK:
-                active_ctx["proc"] = None
-
-        kv = parse_kv_output(stdout_text)
+        rc, kv, stderr_text = _invoke_codex(cmd, project_dir, orch_dir, active_ctx, rem_id=rem_id)
+        if not kv.get("STATUS"):
+            rc = rc or 1
         found_raw, found_last = _discover_run_files(run_log_dir)
         raw_log_path = kv.get("RAW_LOG_FILE") or (str(found_raw) if found_raw else "")
         last_msg_path = kv.get("LAST_MESSAGE_FILE") or (str(found_last) if found_last else "")
@@ -2256,9 +2380,8 @@ def _execute_remediation_sync(
         pi_report = run_log_dir / f"{rem_id.lower()}.last.md"
         raw_log_path = str(pi_log)
         last_msg_path = str(pi_report)
-        pi_bin = _resolve_pi_profile_bin()
         cmd = [
-            pi_bin,
+            *_pi_profile_command(),
             "implementer",
             "--",
             "-p",
@@ -2328,7 +2451,7 @@ def _execute_remediation_sync(
     commit_sha = ""
     pushed = False
     git_note = ""
-    if not stopped:
+    if not stopped and rc == 0:
         commit_sha, pushed, git_note = _commit_and_push_remediation(project_dir, source_stage, pass_number, default_branch)
 
     ok = (not stopped) and (rc == 0)
@@ -2563,7 +2686,7 @@ def _execute_release_stage_sync(
         _, next_ver_script = get_skill_scripts()
         if next_ver_script.is_file():
             try:
-                vp = _run_cmd(["bash", str(next_ver_script), "-C", str(project_dir)], cwd=project_dir, timeout=30)
+                vp = _run_cmd([_bash(), str(next_ver_script), "-C", str(project_dir)], cwd=project_dir, timeout=30)
                 if vp.returncode == 0:
                     vinfo = parse_kv_output(vp.stdout)
                     release_tag = vinfo.get("NEXT_TAG") or ""
@@ -2655,9 +2778,8 @@ def _execute_release_stage_sync(
     )
     prompt_path = run_dir / "release.prompt.md"
     prompt_path.write_text(prompt_text, encoding="utf-8")
-    pi_bin = _resolve_pi_profile_bin()
     cmd = [
-        pi_bin,
+        *_pi_profile_command(),
         "orchestrator",
         "--",
         "-p",
@@ -3010,7 +3132,6 @@ def _stage1_worker(
     project_dir: Path,
     orch_dir: Path,
     run_id: str,
-    run_script: Path,
     next_ver_script: Path,
     cmd: list[str],
     prompt_text: str,
@@ -3021,47 +3142,13 @@ def _stage1_worker(
     prior_pr_draft: bool = False,
     prior_version_bump: dict[str, Any] | None = None,
 ) -> None:
-    proc: subprocess.Popen[str] | None = None
-    stdout_text = ""
-    stderr_text = ""
-    returncode = 1
-
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(project_dir),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        with _LOCK:
-            active_ctx["proc"] = proc
-            st = _load_project_state(orch_dir)
-            if st["stages"][STAGE1_ID].get("run_id") == run_id:
-                st["stages"][STAGE1_ID]["pid"] = proc.pid
-                st["stages"][STAGE1_ID]["pid_starttime"] = _get_pid_starttime(proc.pid)
-                _save_project_state(orch_dir, st)
-
-        stdout_text, stderr_text = proc.communicate()
-        returncode = proc.returncode if proc.returncode is not None else 1
-    except Exception as exc:
-        stderr_text = str(exc)
-        returncode = 1
-    finally:
-        with _LOCK:
-            active_ctx["proc"] = None
-
-    stopped = bool(active_ctx.get("stop_requested"))
-    kv = parse_kv_output(stdout_text)
+    returncode, kv, stderr_text = _invoke_codex(cmd, project_dir, orch_dir, active_ctx, run_id=run_id)
 
     run_log_dir: Path | None = None
     with _LOCK:
         st = _load_project_state(orch_dir)
         rec = st["stages"][STAGE1_ID]
         if rec.get("run_id") != run_id:
-            if _ACTIVE_RUNS.get(project_id) is active_ctx:
-                _ACTIVE_RUNS.pop(project_id, None)
             return
 
         rec["pid"] = None
@@ -3075,27 +3162,35 @@ def _stage1_worker(
         rec["raw_log_path"] = raw_log_path
         rec["last_message_path"] = last_msg_path
 
-        session_id = kv.get("SESSION_ID") or _extract_session_id_from_log(Path(raw_log_path) if raw_log_path else None)
-        if session_id:
+        reported_session = kv.get("SESSION_ID") or _extract_session_id_from_log(Path(raw_log_path) if raw_log_path else None)
+        session_id = reported_session or rec.get("session_id") or ""
+        if "--resume-session" in cmd and rec.get("session_id") != session_id:
+            kv.pop("STATUS", None)
+            stderr_text = "Native resume returned a different Codex session; no changes published."
+        else:
             rec["session_id"] = session_id
 
-        if kv.get("ELAPSED_SECONDS") and kv["ELAPSED_SECONDS"].isdigit():
+        if re.fullmatch(r"[0-9]{1,12}", kv.get("ELAPSED_SECONDS", "")):
             rec["elapsed_seconds"] = int(kv["ELAPSED_SECONDS"])
         elif rec.get("started_epoch"):
             rec["elapsed_seconds"] = max(0, int(time.time() - float(rec["started_epoch"])))
 
-        if stopped:
-            rec["status"] = "stopped"
-            rec["codex_status"] = "stopped"
-            rec["finished_utc"] = _utc_now()
-            rec["pr_skipped_reason"] = "Run was stopped by user; skipped PR creation."
+        stopped = active_ctx.get("stop_requested")
+        # A CLI launch/configuration error is not evidence of partial work.
+        # Never scoop up unrelated dirty files into a draft PR on that path.
+        if kv.get("STATUS") == "error" and not reported_session:
+            kv.pop("STATUS", None)
+            stderr_text = stderr_text or "Codex exited without starting a session. Check the raw log."
+        if stopped or not kv.get("STATUS"):
+            rec.update(status="stopped" if stopped else "failed", verdict="STOPPED" if stopped else "FAIL",
+                       codex_status="stopped" if stopped else "error", finished_utc=_utc_now(),
+                       error="" if stopped else stderr_text[:2000],
+                       pr_skipped_reason="Run stopped by user." if stopped else "No verified Codex result; skipped PR creation.")
             st["runs"] = ([_archive_run_entry(rec)] + st["runs"])[:MAX_HISTORY_RUNS]
             _save_project_state(orch_dir, st)
-            if _ACTIVE_RUNS.get(project_id) is active_ctx:
-                _ACTIVE_RUNS.pop(project_id, None)
             return
 
-        codex_status = kv.get("STATUS") or ("ok" if returncode == 0 else "error")
+        codex_status = kv["STATUS"]
         rec["codex_status"] = codex_status
         if codex_status == "error" and stderr_text.strip() and not rec.get("error"):
             rec["error"] = stderr_text.strip()[:2000]
@@ -3129,7 +3224,9 @@ def _stage1_worker(
             rec["pr_draft"] = bool(pr_outcome.get("pr_draft"))
             rec["pr_skipped_reason"] = pr_outcome.get("pr_skipped_reason") or ""
             rec["pr_error"] = pr_outcome.get("pr_error") or ""
-            if codex_status == "ok":
+            if active_ctx.get("stop_requested"):
+                rec.update(status="stopped", verdict="STOPPED")
+            elif codex_status == "ok":
                 rec["status"] = "completed"
                 rec["verdict"] = "PASS"
                 # Auto-handoff to Orchestrator is the only mode (always runs after Stage 1 completes)
@@ -3146,18 +3243,9 @@ def _stage1_worker(
             st["runs"] = ([_archive_run_entry(rec)] + st["runs"])[:MAX_HISTORY_RUNS]
             _save_project_state(orch_dir, st)
 
-    if should_auto_orchestrate:
-        try:
-            active_ctx["stage_id"] = STAGE2_ID
-            _run_orchestrator_loop_sync(project_id, project_dir, orch_dir, active_ctx)
-        finally:
-            with _LOCK:
-                if _ACTIVE_RUNS.get(project_id) is active_ctx:
-                    _ACTIVE_RUNS.pop(project_id, None)
-    else:
-        with _LOCK:
-            if _ACTIVE_RUNS.get(project_id) is active_ctx:
-                _ACTIVE_RUNS.pop(project_id, None)
+    if should_auto_orchestrate and not active_ctx.get("stop_requested"):
+        active_ctx["stage_id"] = STAGE2_ID
+        _run_orchestrator_loop_sync(project_id, project_dir, orch_dir, active_ctx)
 
 
 def _sanitize_plan_filename(raw_name: str) -> str:
@@ -3189,7 +3277,7 @@ def start_stage1(
     if not project_dir.is_dir():
         return 400, {"error": f"Project directory does not exist: {project_dir}"}
 
-    raw_plan = str(plan_content if plan_content else prompt or "")
+    raw_plan = str(plan_content if plan_content else prompt or "").lstrip("\ufeff")
     plan_clean = raw_plan.strip()
     if not plan_clean:
         return 400, {"error": "Upload a plan.md file before starting Stage 1."}
@@ -3212,7 +3300,12 @@ def start_stage1(
     if not run_script.is_file():
         return 500, {"error": f"Skill runner script not found: {run_script}"}
 
-    with _LOCK:
+    root = codex_guard.workspace_root(project_dir).resolve()
+    with _LOCK, ExitStack() as startup:
+        # Serialize admission across project aliases and monitor processes before
+        # checking out branches, writing plans or replacing a resumable record.
+        if startup.enter_context(codex_guard.lease(root, "stage1")) is None or codex_guard.busy(root):
+            return 409, {"error": "Codex is already running in this workspace. Wait for it to finish before retrying."}
         st = _load_project_state(orch_dir)
         st = _reconcile_state_locked(project_id, orch_dir, st)
         busy, busy_stage = _is_project_busy_locked(project_id, st)
@@ -3223,7 +3316,9 @@ def start_stage1(
         st["stage_overrides"].pop(STAGE1_ID, None)
         prev_s1 = st["stages"][STAGE1_ID]
         prev_attempt = int(prev_s1.get("attempt") or 0) if is_resume else 0
-        prior_session_id = str(prev_s1.get("session_id") or "") if is_resume else ""
+        prior_session_id = str(prev_s1.get("session_id") or "").strip() if is_resume else ""
+        if prior_session_id and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", prior_session_id):
+            return 400, {"error": "Invalid saved Codex session ID; refusing to resume a different session."}
         prior_pr_url = str(prev_s1.get("pr_url") or "") if is_resume else ""
         prior_pr_draft = bool(prev_s1.get("pr_draft")) if is_resume else False
         prior_version_bump = dict(prev_s1["version_bump"]) if (is_resume and isinstance(prev_s1.get("version_bump"), dict)) else None
@@ -3252,8 +3347,8 @@ def start_stage1(
         run_log_dir = _state_dir(orch_dir) / "runs" / run_id
         run_log_dir.mkdir(parents=True, exist_ok=True)
 
-        plan_file_path = run_log_dir / safe_plan_name
-        plan_file_path.write_text(plan_clean + "\n", encoding="utf-8")
+        plan_file_path = run_log_dir / ("plan.md" if safe_plan_name.lower() == "prompt.md" else safe_plan_name)
+        plan_file_path.write_text(plan_clean + "\n", encoding="utf-8", newline="\n")
 
         structured_prompt = build_codex_persistent_prompt(
             plan_clean,
@@ -3270,7 +3365,7 @@ def start_stage1(
         hard_timeout_arg = f"{prompt_budget_min + 5}m" if prompt_budget_min else "0"
 
         cmd = [
-            "bash",
+            _bash(),
             str(run_script),
             "--cd",
             str(project_dir),
@@ -3289,8 +3384,13 @@ def start_stage1(
             "--log-dir",
             str(run_log_dir),
         ]
-        if is_resume and prior_session_id and _script_supports_resume_session(run_script):
-            cmd.extend(["--resume-session", prior_session_id])
+        if prior_session_id:
+            if _script_supports_resume_session(run_script):
+                cmd.extend(["--resume-session", prior_session_id])
+            else:
+                # Original wrappers forward everything after -- to codex exec
+                # and append '-' for stdin. Never select a global --last session.
+                cmd.extend(["--", "resume", prior_session_id])
 
         rec = _default_stage_record(STAGE1_ID)
         rec.update(
@@ -3298,6 +3398,13 @@ def start_stage1(
                 "status": "running",
                 "attempt": prev_attempt + 1,
                 "run_id": run_id,
+                "workspace_root": str(root),
+                "monitor_pid": os.getpid(),
+                "monitor_starttime": _get_pid_starttime(os.getpid()),
+                "session_id": prior_session_id,
+                "pr_url": prior_pr_url,
+                "pr_draft": prior_pr_draft,
+                "version_bump": prior_version_bump,
                 "prompt": plan_clean,
                 "plan_filename": safe_plan_name,
                 "plan_size_bytes": plan_bytes,
@@ -3323,21 +3430,44 @@ def start_stage1(
             "stop_requested": False,
             "thread": None,
         }
-        worker = threading.Thread(
-            target=_stage1_worker,
-            args=(project_id, project_dir, orch_dir, run_id, run_script, next_ver_script, cmd, plan_clean, active_ctx),
-            kwargs={
-                "is_resume": is_resume,
-                "prior_pr_url": prior_pr_url,
-                "prior_pr_draft": prior_pr_draft,
-                "prior_version_bump": prior_version_bump,
-            },
-            name=f"persistence-stage1-{run_id}",
-            daemon=True,
-        )
+
+        def fail_worker(exc: Exception) -> None:
+            state = _load_project_state(orch_dir)
+            record = state["stages"][active_ctx["stage_id"]]
+            if active_ctx["stage_id"] == STAGE1_ID and record.get("run_id") != run_id:
+                return
+            record.update(status="failed", verdict="FAIL", pid=None, pid_starttime="", finished_utc=_utc_now(),
+                          error=f"Persistence worker failed: {exc}"[:2000])
+            if record.get("exit_code") is None:
+                record["exit_code"] = 1
+            state["runs"] = ([_archive_run_entry(record)] + state["runs"])[:MAX_HISTORY_RUNS]
+            _save_project_state(orch_dir, state)
+
+        def run() -> None:
+            try:
+                _stage1_worker(project_id, project_dir, orch_dir, run_id, next_ver_script, cmd, plan_clean, active_ctx,
+                               is_resume=is_resume, prior_pr_url=prior_pr_url, prior_pr_draft=prior_pr_draft,
+                               prior_version_bump=prior_version_bump)
+            except Exception as exc:
+                with _LOCK:
+                    fail_worker(exc)
+            finally:
+                with _LOCK:
+                    if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                        _ACTIVE_RUNS.pop(project_id, None)
+                    ownership.close()
+
+        worker = threading.Thread(target=run, name=f"persistence-stage1-{run_id}", daemon=True)
         active_ctx["thread"] = worker
         _ACTIVE_RUNS[project_id] = active_ctx
-        worker.start()
+        ownership = startup.pop_all()
+        try:
+            worker.start()
+        except Exception as exc:
+            ownership.close()
+            _ACTIVE_RUNS.pop(project_id, None)
+            fail_worker(exc)
+            return 500, {"error": f"Could not start Stage 1: {exc}"}
 
     return 200, {"ok": True, "state": get_persistence_state(project)}
 
@@ -3471,9 +3601,9 @@ def resume_stage(
             st = _load_project_state(orch_dir)
             s1 = st["stages"][STAGE1_ID]
             saved_plan_path = Path(s1["plan_path"]) if s1.get("plan_path") else None
-            plan_text = _safe_read_text(saved_plan_path, max_bytes=MAX_PLAN_BYTES) if saved_plan_path else ""
-            if not plan_text:
-                plan_text = str(s1.get("prompt") or "")
+            plan_text = str(s1.get("prompt") or "")
+            if not plan_text and saved_plan_path:
+                plan_text = _safe_read_text(saved_plan_path, max_bytes=MAX_PLAN_BYTES)
             plan_name = str(s1.get("plan_filename") or "plan.md")
             eff_threads = threads if threads not in (None, "") else int(s1.get("threads") or DEFAULT_THREADS)
         if not plan_text.strip():
@@ -3575,6 +3705,8 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
             active["stop_requested"] = True
             active_ref = active
             proc = active.get("proc")
+            if active.get("job") and active["job"].terminate():
+                proc = None
             worker_thread = active.get("thread")
         st = _load_project_state(orch_dir)
         for sid in STAGE_IDS:
