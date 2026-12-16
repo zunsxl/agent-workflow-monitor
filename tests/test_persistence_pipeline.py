@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the Persistence pipeline engine and HTTP endpoints (Stage 1: Codex Persistent Exec)."""
+"""Tests for the PR-driven Persistence pipeline engine and HTTP endpoints."""
 
 from __future__ import annotations
 
@@ -33,114 +33,47 @@ def _make_executable(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-class TestPersistencePipelineStage1(unittest.TestCase):
-    def test_structured_prompt_and_version_manifest_bumping(self) -> None:
-        prompt = persistence_pipeline.build_codex_persistent_prompt(
-            "Refactor auth middleware\nTime budget: 90m",
-            plan_filename="plan.md",
+def _install_fake_gh(bin_dir: Path, script_py: str) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py_path = bin_dir / "fake_gh.py"
+    py_path.write_text(script_py, encoding="utf-8", newline="\n")
+    _make_executable(bin_dir / "gh", f"#!/usr/bin/env bash\nexec {sys.executable!r} {str(py_path)!r} \"$@\"\n")
+    (bin_dir / "gh.cmd").write_text(f'@"{sys.executable}" "{py_path}" %*\r\n', encoding="utf-8")
+    return py_path
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+class TestPersistencePipeline(unittest.TestCase):
+    def test_pr_title_matching_and_removed_stage1_endpoints(self) -> None:
+        self.assertTrue(persistence_pipeline.is_persistence_pr_title("[PERSISTENCE] Add telemetry"))
+        self.assertTrue(persistence_pipeline.is_persistence_pr_title("feat: ship [persistence] pipeline"))
+        self.assertTrue(persistence_pipeline.is_persistence_pr_title("Fix bug [Persistence]"))
+        self.assertFalse(persistence_pipeline.is_persistence_pr_title("Regular feature PR"))
+        self.assertFalse(persistence_pipeline.is_persistence_pr_title("persistence without brackets"))
+        self.assertFalse(persistence_pipeline.is_persistence_pr_title(""))
+
+        self.assertEqual(
+            list(persistence_pipeline.STAGE_IDS),
+            ["orchestrator", "quality-gates", "art-reviewer", "code-review", "release"],
         )
-        self.assertIn("<goal>", prompt)
-        self.assertIn("Refactor auth middleware", prompt)
-        self.assertNotIn("You have a 60-minute time budget", prompt)
-        self.assertIn("Do NOT run `git commit`", prompt)
-        self.assertIn("<final_report>", prompt)
-        self.assertEqual(persistence_pipeline.parse_prompt_time_budget_minutes("Time budget: 90m"), 90)
-        self.assertEqual(persistence_pipeline.parse_prompt_time_budget_minutes("Duration: 2 hours"), 120)
-        self.assertIsNone(persistence_pipeline.parse_prompt_time_budget_minutes("Refactor auth middleware"))
+        self.assertEqual([s["index"] for s in persistence_pipeline.STAGE_SPECS], [1, 2, 3, 4, 5])
+        self.assertNotIn("codex-persistent-exec", persistence_pipeline.STAGE_SPEC_BY_ID)
+        self.assertFalse(hasattr(persistence_pipeline, "start_stage1"))
 
         with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
-            (repo / "package.json").write_text('{\n  "name": "demo",\n  "version": "1.2.3"\n}\n', encoding="utf-8")
-            (repo / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "1.2.3"\n', encoding="utf-8")
-            (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "9.9.9"\n', encoding="utf-8")
-            (repo / "VERSION").write_text("v1.2.3\n", encoding="utf-8")
-
-            bumped = persistence_pipeline.bump_matching_version_manifests(repo, "1.2.3", "1.2.4")
-            self.assertEqual(sorted(bumped), ["VERSION", "package.json", "pyproject.toml"])
-            self.assertIn('"version": "1.2.4"', (repo / "package.json").read_text(encoding="utf-8"))
-            self.assertIn('version = "1.2.4"', (repo / "pyproject.toml").read_text(encoding="utf-8"))
-            self.assertEqual((repo / "VERSION").read_text(encoding="utf-8"), "v1.2.4\n")
-            self.assertIn('version = "9.9.9"', (repo / "Cargo.toml").read_text(encoding="utf-8"))
-
-    def test_stage1_validation_execution_stop_and_reset_over_http(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            base_dir = Path(td)
-            repo = base_dir / "demo-repo"
+            repo = Path(td) / "demo-repo"
             repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            _git(repo, "init", "-q")
             (repo / ".orchestrator").mkdir()
 
-            skill_dir = base_dir / "fake-skill"
-            args_capture = base_dir / "captured-args.txt"
-            _make_executable(
-                skill_dir / "scripts" / "run-codex.sh",
-                f"""#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\\n' "$@" > "{args_capture}"
-LOG_DIR=""
-EFFORT=""
-THREADS=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --log-dir) LOG_DIR="$2"; shift 2 ;;
-    --effort) EFFORT="$2"; shift 2 ;;
-    --threads) THREADS="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-mkdir -p "$LOG_DIR"
-RAW_LOG="$LOG_DIR/run-test.log"
-LAST_MSG="$LOG_DIR/run-test.last.md"
-echo "session id: sess-abc123" > "$RAW_LOG"
-echo "running with effort=$EFFORT threads=$THREADS" >> "$RAW_LOG"
-echo "Completed task cleanly." > "$LAST_MSG"
-echo "STATUS=ok"
-echo "EXIT_CODE=0"
-echo "ELAPSED_SECONDS=2"
-echo "SESSION_ID=sess-abc123"
-echo "RAW_LOG_FILE=$RAW_LOG"
-echo "LAST_MESSAGE_FILE=$LAST_MSG"
-echo "--- LAST MESSAGE ---"
-cat "$LAST_MSG"
-""",
-            )
-            _make_executable(
-                skill_dir / "scripts" / "next-patch-version.sh",
-                """#!/usr/bin/env bash
-set -euo pipefail
-echo "IN_GIT_REPO=true"
-echo "HAS_GITHUB_REMOTE=false"
-echo "DEFAULT_BRANCH="
-echo "CURRENT_TAG="
-echo "CURRENT_VERSION="
-echo "NEXT_VERSION="
-echo "NEXT_TAG="
-echo "BRANCH_NAME="
-echo "SOURCE=none"
-""",
-            )
-
-            # Provide fast passing quality-gates, reviewers & release so Stage 1's mandatory auto-handoff to Orchestrator succeeds cleanly
-            _make_executable(repo / "tools" / "verify-all.sh", "#!/usr/bin/env bash\necho PASS\n")
-            fake_pi = base_dir / "fake-pi-stage1.sh"
-            _make_executable(
-                fake_pi,
-                """#!/usr/bin/env bash
-ROLE="$1"
-if [[ "$ROLE" == "orchestrator" ]]; then
-  echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Build & release complete.\\nRELEASE_TAG: v0.0.1\\nRELEASE_URL: https://github.com/zunsxl/demo-repo/releases/tag/v0.0.1\\nVERDICT: PASS"}]}}'
-  exit 0
-fi
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT: PASS"}]}}'
-exit 0
-""",
-            )
-            prev_pi = os.environ.get("PERSISTENCE_PI_PROFILE_BIN")
-            os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
-            prev_env = os.environ.get("CODEX_PERSISTENT_EXEC_SKILL_DIR")
-            os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
-            prev_lock = os.environ.get("CODEX_PERSISTENT_EXEC_LOCK_DIR")
-            os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
@@ -152,198 +85,305 @@ exit 0
                 proj, _ = server.WorkflowHandler.config.resolve_project(None)
                 proj_id = proj["id"]
 
-                # 1. GET state
                 with urllib.request.urlopen(f"{base}/api/persistence/state?project={proj_id}", timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     st = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(st["pipeline"]["id"], "persistence")
-                self.assertEqual(st["pipeline"]["name"], "Persistence")
-                self.assertEqual(st["config"]["default_thinking"], "persistent")
-                self.assertEqual(st["config"]["default_threads"], 6)
-                self.assertTrue(st["config"]["skill_available"])
-                self.assertEqual(st["stage1"]["status"], "idle")
-                self.assertNotIn("auto_orchestrate", st["settings"])
+                self.assertEqual(
+                    [s["id"] for s in st["pipeline"]["stages"]],
+                    ["orchestrator", "quality-gates", "art-reviewer", "code-review", "release"],
+                )
+                self.assertNotIn("stage1", st)
+                self.assertTrue(st["pr_watch"]["enabled"])
+                self.assertEqual(st["pr_watch"]["title_marker"], "[PERSISTENCE]")
 
-                def post_json(endpoint: str, payload: dict, csrf: str | None = server.CSRF_TOKEN) -> tuple[int, dict]:
-                    headers = {"Content-Type": "application/json", "Origin": base}
-                    if csrf is not None:
-                        headers["X-CSRF-Token"] = csrf
+                def post_raw(endpoint: str, payload: dict) -> int:
                     req = urllib.request.Request(
                         f"{base}{endpoint}",
                         data=json.dumps(payload).encode("utf-8"),
-                        headers=headers,
+                        headers={"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": server.CSRF_TOKEN},
                         method="POST",
                     )
                     try:
                         with urllib.request.urlopen(req, timeout=5) as r:
+                            return r.status
+                    except urllib.error.HTTPError as e:
+                        return e.code
+
+                # Legacy Stage 1 endpoints are removed (404)
+                self.assertEqual(post_raw("/api/persistence/stage1/start", {"project": proj_id}), 404)
+                self.assertEqual(post_raw("/api/persistence/stage1/stop", {"project": proj_id}), 404)
+                self.assertEqual(post_raw("/api/persistence/stage1/reset", {"project": proj_id}), 404)
+                # Unknown legacy stage_id rejected with 400
+                self.assertEqual(
+                    post_raw(
+                        "/api/persistence/stage/action",
+                        {"project": proj_id, "stage_id": "codex-persistent-exec", "action": "start"},
+                    ),
+                    400,
+                )
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
+    def test_pr_watch_automatically_grabs_persistence_pr_and_activates_over_http(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base_dir = Path(td)
+            bare = base_dir / "demo.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-q", "-b", "main")
+
+            # Seed remote with main + feature PR branch `feat/auto-pers`
+            seed = base_dir / "seed"
+            seed.mkdir()
+            _git(seed, "init", "-q", "-b", "main")
+            _git(seed, "config", "user.email", "dev@example.com")
+            _git(seed, "config", "user.name", "Dev")
+            _git(seed, "remote", "add", "origin", str(bare))
+            (seed / "app.txt").write_text("base\n", encoding="utf-8")
+            (seed / ".gitignore").write_text(".orchestrator/\n", encoding="utf-8")
+            _make_executable(
+                seed / "tools" / "verify-all.sh",
+                "#!/usr/bin/env bash\nset -euo pipefail\ngrep -q 'from-pr' app.txt\necho 'PASS'\n",
+            )
+            _git(seed, "add", ".")
+            _git(seed, "commit", "-q", "-m", "initial")
+            _git(seed, "tag", "v0.1.0")
+            _git(seed, "push", "-q", "-u", "origin", "main")
+            _git(seed, "push", "-q", "origin", "v0.1.0")
+
+            # Local monitor repo clone starts on `main` (does NOT have feat/auto-pers checked out!)
+            repo = base_dir / "demo-repo"
+            _git(base_dir, "clone", "-q", str(bare), str(repo))
+            _git(repo, "config", "user.email", "dev@example.com")
+            _git(repo, "config", "user.name", "Dev")
+            (repo / ".orchestrator").mkdir()
+
+            # Push a PR branch from seed
+            _git(seed, "checkout", "-q", "-b", "feat/auto-pers")
+            (seed / "app.txt").write_text("base\nfrom-pr\n", encoding="utf-8")
+            _git(seed, "add", "app.txt")
+            _git(seed, "commit", "-q", "-m", "feat: add pr change")
+            _git(seed, "push", "-q", "-u", "origin", "feat/auto-pers")
+            pr_sha_1 = _git(seed, "rev-parse", "HEAD").stdout.strip()
+
+            # Fake gh CLI backed by a mutable JSON file of open PRs
+            pr_fixture = base_dir / "prs.json"
+            gh_log = base_dir / "gh.log"
+            pr_url = "https://github.com/zunsxl/demo-repo/pull/42"
+            pr_fixture.write_text(
+                json.dumps(
+                    [
+                        {
+                            "number": 40,
+                            "title": "Regular non-persistence PR",
+                            "body": "ignored",
+                            "headRefName": "feat/other",
+                            "baseRefName": "main",
+                            "headRefOid": "deadbeef",
+                            "url": "https://github.com/zunsxl/demo-repo/pull/40",
+                            "updatedAt": "2026-12-16T10:00:00Z",
+                            "createdAt": "2026-12-16T10:00:00Z",
+                            "author": {"login": "alice"},
+                            "isDraft": False,
+                            "state": "OPEN",
+                        },
+                        {
+                            "number": 41,
+                            "title": "[PERSISTENCE] Draft WIP PR",
+                            "body": "not ready yet",
+                            "headRefName": "feat/wip",
+                            "baseRefName": "main",
+                            "headRefOid": "cafebabe",
+                            "url": "https://github.com/zunsxl/demo-repo/pull/41",
+                            "updatedAt": "2026-12-16T10:01:00Z",
+                            "createdAt": "2026-12-16T10:01:00Z",
+                            "author": {"login": "bob"},
+                            "isDraft": True,
+                            "state": "OPEN",
+                        },
+                        {
+                            "number": 42,
+                            "title": "[PERSISTENCE] Ship auto-grab feature",
+                            "body": "Automatically grabbed by Persistence Pipeline.",
+                            "headRefName": "feat/auto-pers",
+                            "baseRefName": "main",
+                            "headRefOid": pr_sha_1,
+                            "url": pr_url,
+                            "updatedAt": "2026-12-16T10:02:00Z",
+                            "createdAt": "2026-12-16T10:02:00Z",
+                            "author": {"login": "carol"},
+                            "isDraft": False,
+                            "state": "OPEN",
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            bin_dir = base_dir / "bin"
+            _install_fake_gh(
+                bin_dir,
+                f"""import json, sys
+from pathlib import Path
+Path({str(gh_log)!r}).open("a", encoding="utf-8").write(" ".join(sys.argv[1:]) + "\\n")
+args = sys.argv[1:]
+if args[:2] == ["pr", "list"]:
+    print(Path({str(pr_fixture)!r}).read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    print(json.dumps({{"state": "OPEN"}}))
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    print("Merged PR")
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+
+            fake_pi = base_dir / "fake-pi.sh"
+            _make_executable(
+                fake_pi,
+                """#!/usr/bin/env bash
+ROLE="$1"
+if [[ "$ROLE" == "orchestrator" ]]; then
+  echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Released.\\nRELEASE_TAG: v0.1.1\\nRELEASE_URL: https://github.com/zunsxl/demo-repo/releases/tag/v0.1.1\\nVERDICT: PASS"}]}}'
+  exit 0
+fi
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT: PASS"}]}}'
+exit 0
+""",
+            )
+            skill_dir = base_dir / "fake-skill"
+            _make_executable(skill_dir / "scripts" / "run-codex.sh", "#!/usr/bin/env bash\nexit 0\n")
+            _make_executable(
+                skill_dir / "scripts" / "next-patch-version.sh",
+                "#!/usr/bin/env bash\necho NEXT_TAG=v0.1.1\necho DEFAULT_BRANCH=main\n",
+            )
+
+            prev_env = {
+                k: os.environ.get(k)
+                for k in ("PATH", "PERSISTENCE_PI_PROFILE_BIN", "CODEX_PERSISTENT_EXEC_SKILL_DIR", "CODEX_PERSISTENT_EXEC_LOCK_DIR")
+            }
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
+            os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
+            os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
+
+            prev_cfg = server.WorkflowHandler.config
+            cfg = server.MonitorConfig([repo], [])
+            # Set github_slug directly on project discovery for local bare-remote test
+            orig_get_projects = cfg.get_projects
+
+            def patched_get_projects():
+                projs = orig_get_projects()
+                for p in projs:
+                    p["github_slug"] = "zunsxl/demo-repo"
+                return projs
+
+            cfg.get_projects = patched_get_projects  # type: ignore[method-assign]
+            server.WorkflowHandler.config = cfg
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                proj, _ = cfg.resolve_project(None)
+                proj_id = proj["id"]
+
+                def post_json(endpoint: str, payload: dict) -> tuple[int, dict]:
+                    req = urllib.request.Request(
+                        f"{base}{endpoint}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": server.CSRF_TOKEN},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=8) as r:
                             return r.status, json.loads(r.read().decode("utf-8"))
                     except urllib.error.HTTPError as e:
                         return e.code, json.loads(e.read().decode("utf-8"))
 
-                # 2. Missing CSRF rejected
-                code, _ = post_json("/api/persistence/stage1/start", {"project": proj_id, "plan_content": "# Plan"}, csrf=None)
-                self.assertEqual(code, 403)
-
-                # 3. Validation errors
-                code, body = post_json("/api/persistence/stage1/start", {"project": proj_id, "plan_content": "  ", "threads": 6})
-                self.assertEqual(code, 400)
-                self.assertIn("plan.md", body["error"].lower())
-
-                code, body = post_json("/api/persistence/stage1/start", {"project": proj_id, "plan_content": "# Plan", "threads": 99})
-                self.assertEqual(code, 400)
-                self.assertIn("thread", body["error"].lower())
-
-                # 4. Valid start with uploaded plan.md (time budget in plan: 45m -> hard timeout 50m)
-                code, body = post_json(
-                    "/api/persistence/stage1/start",
-                    {
-                        "project": proj_id,
-                        "plan_filename": "feature-plan.md",
-                        "plan_content": "# Feature Plan\nTime budget: 45m\nImplement health endpoint.\n",
-                        "threads": 4,
-                    },
-                )
+                # 1. Poll PRs -> automatically grabs PR #42 ([PERSISTENCE]), skips #40 (no marker) & #41 (draft), activates!
+                code, poll_resp = post_json("/api/persistence/pr-watch/poll", {"project": proj_id})
                 self.assertEqual(code, 200)
-                self.assertTrue(body["ok"])
+                self.assertTrue(poll_resp["ok"])
+                activated = poll_resp["poll"]["activated_pr"]
+                self.assertIsNotNone(activated)
+                self.assertEqual(activated["number"], 42)
+                self.assertEqual(activated["head_branch"], "feat/auto-pers")
+                self.assertEqual(activated["source"], "auto")
 
-                # Wait for Stage 1 AND its mandatory Orchestrator auto-handoff to complete
-                deadline = time.time() + 10.0
+                # Wait for full Orchestrator -> Gates -> Art -> Code -> Release completion
+                deadline = time.time() + 15.0
                 final_state = None
                 while time.time() < deadline:
-                    with urllib.request.urlopen(f"{base}/api/persistence/state?project={proj_id}", timeout=5) as resp:
-                        final_state = json.loads(resp.read().decode("utf-8"))
-                    if (
-                        final_state["stage1"]["status"] in ("completed", "failed", "timeout", "stopped")
-                        and final_state["stages"]["orchestrator"]["status"] in ("completed", "failed", "stopped")
-                    ):
+                    with urllib.request.urlopen(f"{base}/api/persistence/state?project={proj_id}", timeout=5) as r:
+                        final_state = json.loads(r.read().decode("utf-8"))
+                    if final_state["stages"]["orchestrator"]["status"] in ("completed", "failed", "stopped"):
                         break
                     time.sleep(0.08)
 
                 assert final_state is not None
-                s1 = final_state["stage1"]
-                self.assertEqual(s1["status"], "completed")
-                self.assertEqual(s1["attempt"], 1)
-                self.assertEqual(s1["plan_filename"], "feature-plan.md")
-                self.assertEqual(s1["thinking"], "persistent")
-                self.assertEqual(s1["threads"], 4)
-                self.assertEqual(s1["sandbox"], "danger-full-access")
-                self.assertEqual(s1["session_id"], "sess-abc123")
-                self.assertIn("running with effort=persistent threads=4", s1["raw_log_tail"])
-                self.assertIn("Completed task cleanly.", s1["last_message"])
-                self.assertIn("no GitHub remote", s1["pr_skipped_reason"])
-                # Mandatory auto-handoff ran Orchestrator -> Gates -> Art -> Code Review -> Release
+                self.assertEqual(final_state["active_pr"]["number"], 42)
                 self.assertEqual(final_state["stages"]["orchestrator"]["status"], "completed")
                 self.assertEqual(final_state["stages"]["quality-gates"]["verdict"], "PASS")
                 self.assertEqual(final_state["stages"]["art-reviewer"]["verdict"], "PASS")
                 self.assertEqual(final_state["stages"]["code-review"]["verdict"], "PASS")
                 self.assertEqual(final_state["stages"]["release"]["status"], "completed")
-                self.assertEqual(final_state["stages"]["release"]["verdict"], "PASS")
-                self.assertEqual(final_state["stages"]["release"]["release_tag"], "v0.0.1")
-                self.assertEqual(
-                    final_state["stages"]["release"]["release_url"],
-                    "https://github.com/zunsxl/demo-repo/releases/tag/v0.0.1",
-                )
+                self.assertTrue(final_state["stages"]["release"]["pr_merged"])
+                self.assertEqual(final_state["stages"]["release"]["pr_url"], pr_url)
+                self.assertIn("from-pr", _git(repo, "show", "feat/auto-pers:app.txt").stdout)
+                self.assertIn(f"pr merge {pr_url}", gh_log.read_text(encoding="utf-8"))
 
-                captured = args_capture.read_text(encoding="utf-8")
-                self.assertIn("--model\ngpt-6.3-astra\n", captured)
-                self.assertIn("--effort\npersistent\n", captured)
-                self.assertIn("--threads\n4\n", captured)
-                self.assertIn("--sandbox\ndanger-full-access\n", captured)
-                self.assertIn("--timeout\n50m\n", captured)
+                # 2. Polling again with the SAME head_sha does NOT re-trigger PR #42
+                code2, poll2 = post_json("/api/persistence/pr-watch/poll", {"project": proj_id})
+                self.assertEqual(code2, 200)
+                self.assertIsNone(poll2["poll"]["activated_pr"])
 
-                # Stage 1 Resume works from saved plan without re-uploading and increments attempt to 2
-                first_orch_run_id = final_state["stages"]["orchestrator"]["run_id"]
-                code_res, _ = post_json(
-                    "/api/persistence/stage/action",
-                    {"project": proj_id, "stage_id": "codex-persistent-exec", "action": "resume"},
-                )
-                self.assertEqual(code_res, 200)
-                deadline = time.time() + 10.0
-                resumed_state = None
+                # 3. Push a NEW commit to PR #42 (new head_sha) -> polling again automatically re-activates!
+                (seed / "app.txt").write_text("base\nfrom-pr\ncommit-2\n", encoding="utf-8")
+                _git(seed, "add", "app.txt")
+                _git(seed, "commit", "-q", "-m", "feat: follow-up commit")
+                _git(seed, "push", "-q", "origin", "feat/auto-pers")
+                pr_sha_2 = _git(seed, "rev-parse", "HEAD").stdout.strip()
+                prs = json.loads(pr_fixture.read_text(encoding="utf-8"))
+                prs[2]["headRefOid"] = pr_sha_2
+                pr_fixture.write_text(json.dumps(prs), encoding="utf-8")
+
+                # Dirty working tree blocks checkout cleanly without marking pr_sha_2 as processed
+                (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+                code_dirty, poll_dirty = post_json("/api/persistence/pr-watch/poll", {"project": proj_id})
+                self.assertEqual(code_dirty, 200)
+                self.assertIsNone(poll_dirty["poll"]["activated_pr"])
+                self.assertIn("uncommitted changes", poll_dirty["poll"]["error"])
+                (repo / "dirty.txt").unlink()
+
+                # Now clean -> poll grabs the new revision and activates immediately
+                code3, poll3 = post_json("/api/persistence/pr-watch/poll", {"project": proj_id})
+                self.assertEqual(code3, 200)
+                self.assertIsNotNone(poll3["poll"]["activated_pr"])
+                self.assertEqual(poll3["poll"]["activated_pr"]["head_sha"], pr_sha_2)
+
+                deadline = time.time() + 15.0
                 while time.time() < deadline:
-                    with urllib.request.urlopen(f"{base}/api/persistence/state?project={proj_id}", timeout=5) as resp:
-                        resumed_state = json.loads(resp.read().decode("utf-8"))
-                    if (
-                        resumed_state["stage1"]["attempt"] == 2
-                        and resumed_state["stage1"]["status"] == "completed"
-                        and resumed_state["stages"]["orchestrator"]["run_id"] != first_orch_run_id
-                        and resumed_state["stages"]["orchestrator"]["status"] == "completed"
-                    ):
+                    with urllib.request.urlopen(f"{base}/api/persistence/state?project={proj_id}", timeout=5) as r:
+                        st3 = json.loads(r.read().decode("utf-8"))
+                    if st3["stages"]["orchestrator"]["status"] in ("completed", "failed", "stopped"):
                         break
                     time.sleep(0.08)
-                assert resumed_state is not None
-                self.assertEqual(resumed_state["stage1"]["attempt"], 2)
-                self.assertEqual(resumed_state["stage1"]["plan_filename"], "feature-plan.md")
-
-                # Stage 1 override is rejected (Stage 1 is permanently fixed to gpt-6.3-astra / persistent)
-                code_s1_ov, _ = post_json(
-                    "/api/persistence/stage/override",
-                    {"project": proj_id, "stage_id": "codex-persistent-exec", "provider": "antigravity", "model": "gemini-4-neon"},
-                )
-                self.assertEqual(code_s1_ov, 400)
-
-                # Per-stage override endpoint works for Stages 2-5 and persists in state
-                code, ov_body = post_json(
-                    "/api/persistence/stage/override",
-                    {
-                        "project": proj_id,
-                        "stage_id": "code-review",
-                        "provider": "openai-codex",
-                        "model": "gpt-5.4",
-                        "thinking": "medium",
-                    },
-                )
-                self.assertEqual(code, 200)
-                self.assertEqual(ov_body["state"]["stages"]["code-review"]["provider"], "openai-codex")
-                self.assertEqual(ov_body["state"]["stages"]["code-review"]["model"], "gpt-5.4")
-                self.assertEqual(ov_body["state"]["stages"]["code-review"]["thinking"], "medium")
-                self.assertEqual(ov_body["state"]["stages"]["code-review"]["model_source"], "custom")
-
-                # 5. Reset returns to idle while preserving run history
-                code, body = post_json("/api/persistence/stage1/reset", {"project": proj_id})
-                self.assertEqual(code, 200)
-                self.assertEqual(body["state"]["stage1"]["status"], "idle")
-                self.assertGreaterEqual(len(body["state"]["stage1"]["runs"]), 2)
-
-                # 6. Stop terminates an active long-running Stage 1 worker cleanly
-                _make_executable(
-                    skill_dir / "scripts" / "run-codex.sh",
-                    """#!/usr/bin/env bash
-set -euo pipefail
-sleep 30
-""",
-                )
-                code, _ = post_json(
-                    "/api/persistence/stage1/start",
-                    {"project": proj_id, "plan_filename": "long.md", "plan_content": "# Long running task", "threads": 6},
-                )
-                self.assertEqual(code, 200)
-                # Duplicate start while running returns 409
-                code_dup, _ = post_json(
-                    "/api/persistence/stage1/start",
-                    {"project": proj_id, "plan_filename": "second.md", "plan_content": "# Second task", "threads": 6},
-                )
-                self.assertEqual(code_dup, 409)
-
-                code_stop, stop_body = post_json("/api/persistence/stage1/stop", {"project": proj_id})
-                self.assertEqual(code_stop, 200)
-                self.assertEqual(stop_body["state"]["stage1"]["status"], "stopped")
+                self.assertEqual(st3["stages"]["orchestrator"]["status"], "completed")
+                self.assertIn("commit-2", _git(repo, "show", "feat/auto-pers:app.txt").stdout)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
-                if prev_env is None:
-                    os.environ.pop("CODEX_PERSISTENT_EXEC_SKILL_DIR", None)
-                else:
-                    os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = prev_env
-                if prev_pi is None:
-                    os.environ.pop("PERSISTENCE_PI_PROFILE_BIN", None)
-                else:
-                    os.environ["PERSISTENCE_PI_PROFILE_BIN"] = prev_pi
-                if prev_lock is None:
-                    os.environ.pop("CODEX_PERSISTENT_EXEC_LOCK_DIR", None)
-                else:
-                    os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = prev_lock
+                for k, v in prev_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
     def test_orchestrator_supervises_gates_art_code_and_spawns_remediation_on_issues(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -367,7 +407,7 @@ echo "PASS: all deterministic quality gates green"
 """,
             )
 
-            # Fake pi-profile: art-reviewer always PASS; code-reviewer fails until `.code-fixed` exists; orchestrator runs Stage 6 Release
+            # Fake pi-profile: art-reviewer always PASS; code-reviewer fails until `.code-fixed` exists; orchestrator runs Stage 5 Release
             code_marker = repo / ".code-fixed"
             fake_pi = base_dir / "fake-pi-profile.sh"
             _make_executable(
@@ -477,7 +517,7 @@ cat "$LAST_MSG"
                 self.assertEqual(code_premature, 400)
                 self.assertIn("verification stages pass", err_premature["error"])
 
-                # Configure per-stage remediation pass counts on Stages 3, 4, 5 independently
+                # Configure per-stage remediation pass counts on Stages 2, 3, 4 independently
                 for sid, lim in (("quality-gates", 1), ("art-reviewer", 0), ("code-review", 3)):
                     c_set, set_body = post_json(
                         "/api/persistence/settings",
@@ -486,7 +526,7 @@ cat "$LAST_MSG"
                     self.assertEqual(c_set, 200)
                     self.assertEqual(set_body["state"]["settings"]["stage_remediation_passes"][sid], lim)
 
-                # Start Orchestrator (Stage 2) -> runs Gates (1 rem), Art (0 rem), Code (1 rem <= 3), then Stage 6 Release
+                # Start Orchestrator (Stage 1) -> runs Gates (1 rem), Art (0 rem), Code (1 rem <= 3), then Stage 5 Release
                 code, _ = post_json(
                     "/api/persistence/stage/action",
                     {"project": proj_id, "stage_id": "orchestrator", "action": "start"},
@@ -580,7 +620,7 @@ cat "$LAST_MSG"
                         headers={"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": server.CSRF_TOKEN},
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=5) as r:
+                    with urllib.request.urlopen(req, timeout=15) as r:
                         return r.status, json.loads(r.read().decode("utf-8"))
 
                 # Save Standard code-reviewer default
@@ -618,11 +658,11 @@ cat "$LAST_MSG"
                 self.assertTrue(std_file.is_file())
                 self.assertTrue(pers_file.is_file())
 
-                with urllib.request.urlopen(f"{base}/api/models?project={proj_id}&pipeline=standard", timeout=5) as r:
+                with urllib.request.urlopen(f"{base}/api/models?project={proj_id}&pipeline=standard", timeout=15) as r:
                     std_cat = json.loads(r.read().decode("utf-8"))
-                with urllib.request.urlopen(f"{base}/api/models?project={proj_id}&pipeline=persistence", timeout=5) as r:
+                with urllib.request.urlopen(f"{base}/api/models?project={proj_id}&pipeline=persistence", timeout=15) as r:
                     pers_cat = json.loads(r.read().decode("utf-8"))
-                with urllib.request.urlopen(f"{base}/api/persistence/state?project={proj_id}", timeout=5) as r:
+                with urllib.request.urlopen(f"{base}/api/persistence/state?project={proj_id}", timeout=15) as r:
                     pers_state = json.loads(r.read().decode("utf-8"))
 
                 self.assertEqual(std_cat["defaults"]["code-reviewer"]["model"], "gpt-5.4")
@@ -639,7 +679,7 @@ cat "$LAST_MSG"
                 self.assertEqual(code, 200)
                 self.assertEqual(reset_resp["saved_defaults"], {})
 
-                with urllib.request.urlopen(f"{base}/api/models?project={proj_id}&pipeline=standard", timeout=5) as r:
+                with urllib.request.urlopen(f"{base}/api/models?project={proj_id}&pipeline=standard", timeout=15) as r:
                     std_after = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(
                     std_after["defaults"]["code-reviewer"]["model"],

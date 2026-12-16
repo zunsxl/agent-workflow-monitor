@@ -42,9 +42,9 @@
 
   const PERSISTENCE_PIPELINE_ROLES = [
     { key: "remediation", label: "Remediation Worker" },
-    { key: "art-reviewer", label: "Art Reviewer (Stage 4)" },
-    { key: "code-reviewer", label: "Code Reviewer (Stage 5)" },
-    { key: "release", label: "Release Gate (Stage 6)" },
+    { key: "art-reviewer", label: "Art Reviewer (Stage 3)" },
+    { key: "code-reviewer", label: "Code Reviewer (Stage 4)" },
+    { key: "release", label: "Release Gate (Stage 5)" },
   ];
 
   const state = {
@@ -822,7 +822,7 @@
         subtitle: "Persistence pipeline defaults · isolated from Standard · persisted separately",
         defaultPath: "~/.config/agent-workflow-monitor/persistence-default-models.json",
         banner:
-          "Changes saved here apply <strong>only to the Persistence pipeline</strong> (Remediation, Art Reviewer, Code Review, Release Gate; Stage 1 is fixed to <code>gpt-6.3-astra</code> and Stage 2 Orchestrator is deterministic) and are stored separately from Standard defaults.",
+          "Changes saved here apply <strong>only to the Persistence pipeline</strong> (Remediation, Art Reviewer, Code Review, Release Gate; Stage 1 Orchestrator is deterministic and auto-activates on <code>[PERSISTENCE]</code> PRs) and are stored separately from Standard defaults.",
       };
     }
     return {
@@ -843,7 +843,7 @@
     const draft = {};
     for (const r of spec.roles) {
       const fallback =
-        spec.pipeline === "persistence" && (r.key === "codex-persistent-exec" || r.key === "remediation")
+        spec.pipeline === "persistence" && r.key === "remediation"
           ? { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "persistent" }
           : { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
       const cfg = defaults[r.key] || fallback;
@@ -890,16 +890,12 @@
       const rowsHtml = grp.roles
         .map((rk) => {
           const fallback =
-            spec.pipeline === "persistence" && (rk === "codex-persistent-exec" || rk === "remediation")
+            spec.pipeline === "persistence" && rk === "remediation"
               ? { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "persistent" }
               : { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
-          const isStage1Codex = spec.pipeline === "persistence" && rk === "codex-persistent-exec";
           const sel = state.defaultsDraft[rk] || fallback;
           const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
-          state.defaultsDraft[rk] = {
-            ...selected,
-            thinking: isStage1Codex ? "persistent" : selected.thinking,
-          };
+          state.defaultsDraft[rk] = { ...selected };
           const isSaved = Boolean(savedDefaults[rk]);
           const badgeText = isSaved ? "Saved Default" : `${spec.label} Built-in`;
           return `
@@ -911,20 +907,16 @@
                 </div>
                 <span class="defaults-badge ${isSaved ? "saved" : ""}">${esc(badgeText)}</span>
               </div>
-              <div class="defaults-select-grid ${isStage1Codex ? "defaults-select-grid-2col" : ""}">
+              <div class="defaults-select-grid">
                 <select class="pr-select def-sel-provider" data-role="${esc(rk)}" title="Default Provider">
                   ${providerNames.map((p) => `<option value="${esc(p)}" ${p === selected.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
                 </select>
                 <select class="pr-select def-sel-model" data-role="${esc(rk)}" title="Default Model">
                   ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === selected.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
                 </select>
-                ${
-                  isStage1Codex
-                    ? ""
-                    : `<select class="pr-select def-sel-thinking" data-role="${esc(rk)}" title="Default Thinking">
+                <select class="pr-select def-sel-thinking" data-role="${esc(rk)}" title="Default Thinking">
                   ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === selected.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
-                </select>`
-                }
+                </select>
               </div>
             </div>
           `;
@@ -956,17 +948,14 @@
         if (!provEl || !modEl) return;
         const prov = provEl.value;
         let mod = modEl.value;
-        const isStage1Codex = state.pipelineMode === "persistence" && rk === "codex-persistent-exec";
-        let think = isStage1Codex ? "persistent" : (thinkEl ? thinkEl.value : "high");
+        let think = thinkEl ? thinkEl.value : "high";
         if (selEl.classList.contains("def-sel-provider")) {
           const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
           if (provModels.length && !provModels.includes(mod)) {
             mod = provModels[0];
           }
         }
-        if (!isStage1Codex) {
-          think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
-        }
+        think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
         state.defaultsDraft[rk] = { provider: prov, model: mod, thinking: think };
         state.defaultsDirty = true;
         state.defaultsStatusText = "";

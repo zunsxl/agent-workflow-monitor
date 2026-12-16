@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Persistence Pipeline backend engine.
 
-Implements the Persistence pipeline (separate from the Standard Spec/Orchestrator
-pipeline):
-  Stage 1: Codex Persistent Exec (/skill:codex-persistent-exec, --sandbox danger-full-access)
-  Stage 2: Orchestrator (supervises Stages 3-5 and spawns Remediation on any issue)
-  Stage 3: Deterministic Quality Gates (quality-gates/run_gates.py, verify-all.sh, or repo tests)
-  Stage 4: Art Reviewer (pi-profile art-reviewer)
-  Stage 5: Code Review (pi-profile code-reviewer)
+Implements the PR-driven Persistence pipeline (separate from the Standard
+Spec/Orchestrator pipeline):
+  Auto PR Watcher: Automatically polls open GitHub pull requests; any open PR
+    whose title contains `[PERSISTENCE]` is grabbed (checked out) and
+    immediately activates the pipeline.
+  Stage 1: Orchestrator (supervises Stages 2-5 and spawns Remediation on any issue)
+  Stage 2: Deterministic Quality Gates (quality-gates/run_gates.py, verify-all.sh, or repo tests)
+  Stage 3: Art Reviewer (pi-profile art-reviewer)
+  Stage 4: Code Review (pi-profile code-reviewer)
+  Stage 5: Release (Merge PR, Build & GitHub Release)
   + Remediation tasks (REM-N) spawned automatically by Orchestrator or manually on failure.
 """
 
@@ -49,35 +52,35 @@ except Exception:  # pragma: no cover
 PIPELINE_ID = "persistence"
 PIPELINE_NAME = "Persistence"
 
-STAGE1_ID = "codex-persistent-exec"
-STAGE2_ID = "orchestrator"
-STAGE3_ID = "quality-gates"
-STAGE4_ID = "art-reviewer"
-STAGE5_ID = "code-review"
-STAGE6_ID = "release"
+ORCHESTRATOR_STAGE_ID = "orchestrator"
+QUALITY_GATES_STAGE_ID = "quality-gates"
+ART_REVIEWER_STAGE_ID = "art-reviewer"
+CODE_REVIEW_STAGE_ID = "code-review"
+RELEASE_STAGE_ID = "release"
+
+# Positional stage ID aliases (Stages 1..5)
+STAGE1_ID = ORCHESTRATOR_STAGE_ID
+STAGE2_ID = QUALITY_GATES_STAGE_ID
+STAGE3_ID = ART_REVIEWER_STAGE_ID
+STAGE4_ID = CODE_REVIEW_STAGE_ID
+STAGE5_ID = RELEASE_STAGE_ID
+
+PR_TITLE_MARKER = "[PERSISTENCE]"
+PR_POLL_INTERVAL_SECONDS = max(5.0, float(os.environ.get("PERSISTENCE_PR_POLL_SEC") or 30.0))
 
 STAGE_SPECS: tuple[dict[str, Any], ...] = (
     {
-        "id": STAGE1_ID,
+        "id": ORCHESTRATOR_STAGE_ID,
         "index": 1,
-        "name": "Codex Persistent Exec",
-        "short_name": "Codex Exec",
-        "skill": "/skill:codex-persistent-exec",
-        "role_key": None,
-        "kind": "codex",
-    },
-    {
-        "id": STAGE2_ID,
-        "index": 2,
         "name": "Orchestrator",
         "short_name": "Orchestrator",
-        "skill": "Supervises Gates, Art, Code, Remediation & Release",
+        "skill": "Auto-activates on [PERSISTENCE] PRs · Supervises Gates, Art, Code, Remediation & Release",
         "role_key": None,
         "kind": "orchestrator",
     },
     {
-        "id": STAGE3_ID,
-        "index": 3,
+        "id": QUALITY_GATES_STAGE_ID,
+        "index": 2,
         "name": "Deterministic Quality Gates",
         "short_name": "Quality Gates",
         "skill": "quality-gates/run_gates.py",
@@ -85,8 +88,8 @@ STAGE_SPECS: tuple[dict[str, Any], ...] = (
         "kind": "gates",
     },
     {
-        "id": STAGE4_ID,
-        "index": 4,
+        "id": ART_REVIEWER_STAGE_ID,
+        "index": 3,
         "name": "Art Reviewer",
         "short_name": "Art Reviewer",
         "skill": "pi-profile art-reviewer",
@@ -94,8 +97,8 @@ STAGE_SPECS: tuple[dict[str, Any], ...] = (
         "kind": "review",
     },
     {
-        "id": STAGE5_ID,
-        "index": 5,
+        "id": CODE_REVIEW_STAGE_ID,
+        "index": 4,
         "name": "Code Review",
         "short_name": "Code Review",
         "skill": "pi-profile code-reviewer",
@@ -103,8 +106,8 @@ STAGE_SPECS: tuple[dict[str, Any], ...] = (
         "kind": "review",
     },
     {
-        "id": STAGE6_ID,
-        "index": 6,
+        "id": RELEASE_STAGE_ID,
+        "index": 5,
         "name": "Release",
         "short_name": "Release",
         "skill": "Merge PR, Build & GitHub Release",
@@ -115,11 +118,8 @@ STAGE_SPECS: tuple[dict[str, Any], ...] = (
 
 STAGE_IDS: tuple[str, ...] = tuple(s["id"] for s in STAGE_SPECS)
 STAGE_SPEC_BY_ID: dict[str, dict[str, Any]] = {s["id"]: s for s in STAGE_SPECS}
-POST_EXEC_STAGE_IDS: tuple[str, ...] = (STAGE3_ID, STAGE4_ID, STAGE5_ID)
-RELEASE_PREREQ_STAGE_IDS: tuple[str, ...] = (STAGE3_ID, STAGE4_ID, STAGE5_ID)
-
-STAGE1_NAME = "Codex Persistent Exec"
-STAGE1_SKILL = "/skill:codex-persistent-exec"
+POST_EXEC_STAGE_IDS: tuple[str, ...] = (QUALITY_GATES_STAGE_ID, ART_REVIEWER_STAGE_ID, CODE_REVIEW_STAGE_ID)
+RELEASE_PREREQ_STAGE_IDS: tuple[str, ...] = (QUALITY_GATES_STAGE_ID, ART_REVIEWER_STAGE_ID, CODE_REVIEW_STAGE_ID)
 
 THINKING_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "persistent")
 DEFAULT_THINKING = "persistent"
@@ -127,7 +127,7 @@ DEFAULT_THREADS = 6
 MIN_THREADS = 1
 MAX_THREADS = 16
 DEFAULT_MODEL = "gpt-6.3-astra"
-# Permanently run Codex Persistent Exec with danger-full-access sandbox
+# Permanently run Codex Remediation with danger-full-access sandbox
 DEFAULT_SANDBOX = "danger-full-access"
 DEFAULT_REMEDIATION_SOFT_MINUTES = 25
 DEFAULT_REMEDIATION_HARD_MINUTES = 30
@@ -135,16 +135,15 @@ DEFAULT_MAX_REMEDIATION_PASSES = 2
 MIN_REMEDIATION_PASSES = 0
 MAX_REMEDIATION_PASSES = 5
 DEFAULT_STAGE_REMEDIATION_PASSES: dict[str, int] = {
-    STAGE3_ID: DEFAULT_MAX_REMEDIATION_PASSES,
-    STAGE4_ID: DEFAULT_MAX_REMEDIATION_PASSES,
-    STAGE5_ID: DEFAULT_MAX_REMEDIATION_PASSES,
+    QUALITY_GATES_STAGE_ID: DEFAULT_MAX_REMEDIATION_PASSES,
+    ART_REVIEWER_STAGE_ID: DEFAULT_MAX_REMEDIATION_PASSES,
+    CODE_REVIEW_STAGE_ID: DEFAULT_MAX_REMEDIATION_PASSES,
 }
 MAX_HISTORY_RUNS = 20
 MAX_REMEDIATION_RECORDS = 30
 GATE_TIMEOUT_SECONDS = 1800
 REVIEW_TIMEOUT_SECONDS = 1800
 RELEASE_TIMEOUT_SECONDS = 3600
-MAX_PLAN_BYTES = 1048576  # 1 MiB plan.md upload limit
 
 PERSISTENCE_VALID_THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent")
 
@@ -180,6 +179,7 @@ ART_ASSET_PATH_MARKERS: tuple[str, ...] = (
 
 _LOCK = threading.RLock()
 _ACTIVE_RUNS: dict[str, dict[str, Any]] = {}
+_PR_WATCH_STATUS: dict[str, dict[str, Any]] = {}
 
 
 def _utc_now() -> str:
@@ -354,15 +354,12 @@ def save_persistence_default_models(
                 if think not in PERSISTENCE_VALID_THINKING_LEVELS:
                     return 400, {"error": f"Invalid thinking level '{think}' for {rk}."}
                 cur["thinking"] = think
-            if cur.get("provider") and cur.get("model"):
-                if rk == STAGE1_ID:
-                    cur["thinking"] = DEFAULT_THINKING
-                if cur.get("thinking"):
-                    merged[rk] = {
-                        "provider": cur["provider"],
-                        "model": cur["model"],
-                        "thinking": cur["thinking"],
-                    }
+            if cur.get("provider") and cur.get("model") and cur.get("thinking"):
+                merged[rk] = {
+                    "provider": cur["provider"],
+                    "model": cur["model"],
+                    "thinking": cur["thinking"],
+                }
 
         updated_utc = _utc_now()
         payload = {
@@ -636,67 +633,26 @@ def _extract_session_id_from_log(log_path: Path | None) -> str:
     return codex_guard.extract_session_id(log_path)
 
 
-def parse_prompt_time_budget_minutes(plan_content: str) -> int | None:
-    """Extract an optional time budget in minutes from the uploaded plan text, if present."""
-    text = str(plan_content or "")
-    # Prefer explicit budget phrasing first (e.g. "time budget: 90m", "budget of 2 hours", "timeout: 45 minutes")
-    patterns = (
-        r"(?i)(?:time\s*budget|budget|duration|limit|timeout)\s*(?::|is|of|=)?\s*(\d+)\s*(hours?|hrs?|h)\b",
-        r"(?i)(?:time\s*budget|budget|duration|limit|timeout)\s*(?::|is|of|=)?\s*(\d+)\s*(minutes?|mins?|m)\b",
-        r"(?i)\b(\d+)\s*-\s*(minute|min)\s+(?:time\s+)?budget\b",
-        r"(?i)\b(\d+)\s*-\s*(hour|hr)\s+(?:time\s+)?budget\b",
-    )
-    for idx, pat in enumerate(patterns):
-        m = re.search(pat, text)
-        if not m:
-            continue
-        val = int(m.group(1))
-        unit = m.group(2).lower()
-        if val <= 0:
-            continue
-        mins = val * 60 if unit.startswith("h") else val
-        return max(1, min(mins, 1440))
-    return None
+def is_persistence_pr_title(title: str) -> bool:
+    """Return True if the pull request title contains the [PERSISTENCE] marker."""
+    return PR_TITLE_MARKER.lower() in str(title or "").lower()
 
 
-def build_codex_persistent_prompt(
-    plan_content: str,
-    *,
-    plan_filename: str = "plan.md",
-    is_resume: bool = False,
-    prior_session_id: str = "",
-) -> str:
-    goal = plan_content.strip()
-    resume_block = ""
-    if is_resume:
-        sess_note = f" (prior session `{prior_session_id}`)" if prior_session_id else ""
-        resume_block = (
-            f"RESUME MODE{sess_note}: Inspect `git status`, `git diff`, and recent commits first. "
-            "Preserve all valid partial work already completed in the repository, finish every remaining "
-            "item in the plan below, and re-run verification checks.\n\n"
-        )
-    return (
-        "<goal>\n"
-        f"{resume_block}"
-        f"Execute the uploaded plan (`{plan_filename}`):\n\n"
-        f"{goal}\n\n"
-        "Delegate independent tasks to subagents where helpful. Follow any time budget specified in the plan above.\n"
-        "</goal>\n\n"
-        "<constraints>\n"
-        "- Do NOT run `git commit`, `git push`, `git tag`, or switch branches. Leave all changes "
-        "uncommitted in the working tree for post-run PR automation.\n"
-        "- Run relevant tests/checks before finishing and record exact results.\n"
-        "- If you reach your time budget before everything is complete, stop cleanly at a safe "
-        "checkpoint and clearly list what is done vs. remaining.\n"
-        "</constraints>\n\n"
-        "<final_report>\n"
-        "Provide a concise summary covering:\n"
-        "1. What was accomplished\n"
-        "2. Files changed\n"
-        "3. Verification / tests run and their outcomes\n"
-        "4. Remaining work or follow-ups (if any)\n"
-        "</final_report>\n"
-    )
+def _format_active_pr_context(active_pr: dict[str, Any] | None) -> str:
+    if not isinstance(active_pr, dict) or not active_pr.get("number"):
+        return ""
+    lines = [f"Pull Request #{active_pr['number']}: {active_pr.get('title') or ''}"]
+    if active_pr.get("url"):
+        lines.append(f"URL: {active_pr['url']}")
+    hb = str(active_pr.get("head_branch") or "")
+    bb = str(active_pr.get("base_branch") or "")
+    if hb:
+        lines.append(f"Branch: {hb} -> {bb or 'main'}")
+    body = str(active_pr.get("body") or "").strip()
+    if body:
+        lines.append("")
+        lines.append(body[:8000])
+    return "\n".join(lines).strip()
 
 
 def build_remediation_prompt(
@@ -707,7 +663,7 @@ def build_remediation_prompt(
     pass_number: int = 1,
 ) -> str:
     stage_label = STAGE_SPEC_BY_ID.get(source_stage, {}).get("name", source_stage)
-    goal_block = f"Original Stage 1 Goal:\n{original_goal.strip()}\n\n" if original_goal.strip() else ""
+    goal_block = f"Pull Request Context:\n{original_goal.strip()}\n\n" if original_goal.strip() else ""
     return (
         "<goal>\n"
         f"Remediation Pass #{pass_number} for Persistence Pipeline stage `{source_stage}` ({stage_label}).\n\n"
@@ -744,7 +700,7 @@ def parse_kv_output(stdout_text: str) -> dict[str, str]:
         key = key.strip()
         if re.fullmatch(r"[A-Z0-9_]+", key):
             if key in ("STATUS", "EXIT_CODE") and key in parsed:
-                # Ambiguous or concatenated reports must not authorize a PR.
+                # Ambiguous or concatenated reports must not authorize git side effects.
                 parsed[key] = ""
             else:
                 parsed[key] = val.strip()
@@ -752,15 +708,14 @@ def parse_kv_output(stdout_text: str) -> dict[str, str]:
 
 
 def _invoke_codex(cmd: list[str], project_dir: Path, orch_dir: Path, active: dict[str, Any],
-                  *, run_id: str = "", rem_id: str = "") -> tuple[int, dict[str, str], str]:
+                  *, rem_id: str) -> tuple[int, dict[str, str], str]:
     """Require a complete wrapper result, not just a successful shell exit."""
     proc = None
     try:
         with _LOCK:
             st = _load_project_state(orch_dir)
-            rec = (next(r for r in st["remediations"] if r["id"] == rem_id) if rem_id
-                   else st["stages"][STAGE1_ID])
-            if active.get("stop_requested") or (run_id and rec.get("run_id") != run_id):
+            rec = next((r for r in st["remediations"] if isinstance(r, dict) and r.get("id") == rem_id), None)
+            if rec is None or active.get("stop_requested"):
                 return 1, {}, "Run cancelled before launch."
             # A descendant can keep inherited pipes open long after a wrapper
             # crash. Wait on the actual wrapper, and retain both streams on disk.
@@ -808,90 +763,6 @@ def _invoke_codex(cmd: list[str], project_dir: Path, orch_dir: Path, active: dic
     return rc, kv, (stderr or "").strip()
 
 
-def _concise_summary_from_prompt(prompt: str, max_len: int = 72) -> str:
-    first_line = ""
-    for line in prompt.splitlines():
-        cleaned = re.sub(r"^[#>*\-\s]+", "", line).strip()
-        if cleaned:
-            first_line = cleaned
-            break
-    if not first_line:
-        return "Codex persistent exec changes"
-    first_line = re.sub(r"\s+", " ", first_line).strip()
-    if len(first_line) > max_len:
-        return first_line[: max_len - 1].rstrip() + "…"
-    return first_line
-
-
-def bump_matching_version_manifests(
-    project_dir: Path,
-    current_version: str,
-    next_version: str,
-) -> list[str]:
-    """Update top-level version files whose declared version matches current_version."""
-    cur = (current_version or "").strip()
-    nxt = (next_version or "").strip()
-    if not cur or not nxt or cur == nxt:
-        return []
-
-    bumped: list[str] = []
-
-    for name in ("package.json", "composer.json"):
-        path = project_dir / name
-        if not path.is_file():
-            continue
-        try:
-            raw = path.read_text(encoding="utf-8")
-            obj = json.loads(raw)
-        except Exception:
-            continue
-        if isinstance(obj, dict) and obj.get("version") == cur:
-            updated, count = re.subn(
-                r'("version"\s*:\s*")' + re.escape(cur) + r'(")',
-                r"\g<1>" + nxt + r"\g<2>",
-                raw,
-                count=1,
-            )
-            if count == 1:
-                path.write_text(updated, encoding="utf-8")
-                bumped.append(name)
-
-    for name in ("pyproject.toml", "Cargo.toml"):
-        path = project_dir / name
-        if not path.is_file():
-            continue
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        updated, count = re.subn(
-            r'(?m)^(\s*version\s*=\s*["\'])' + re.escape(cur) + r'(["\']\s*)$',
-            r"\g<1>" + nxt + r"\g<2>",
-            raw,
-            count=1,
-        )
-        if count == 1:
-            path.write_text(updated, encoding="utf-8")
-            bumped.append(name)
-
-    for name in ("VERSION", "version.txt"):
-        path = project_dir / name
-        if not path.is_file():
-            continue
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        stripped = raw.strip()
-        if stripped == cur or stripped == f"v{cur}":
-            prefix = "v" if stripped.startswith("v") else ""
-            newline = "\n" if raw.endswith("\n") else ""
-            path.write_text(f"{prefix}{nxt}{newline}", encoding="utf-8")
-            bumped.append(name)
-
-    return bumped
-
-
 def _run_cmd(cmd: list[str], cwd: Path, timeout: int = 120) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
@@ -902,13 +773,12 @@ def _run_cmd(cmd: list[str], cwd: Path, timeout: int = 120) -> subprocess.Comple
     )
 
 
-def _git_branch_and_base(project_dir: Path, stage1_rec: dict[str, Any] | None = None) -> tuple[str, str]:
+def _git_branch_and_base(project_dir: Path, active_pr: dict[str, Any] | None = None) -> tuple[str, str]:
     branch = ""
     base = ""
-    if stage1_rec and isinstance(stage1_rec.get("version_bump"), dict):
-        vb = stage1_rec["version_bump"]
-        branch = str(vb.get("branch_name") or "")
-        base = str(vb.get("default_branch") or "")
+    if isinstance(active_pr, dict):
+        branch = str(active_pr.get("head_branch") or "")
+        base = str(active_pr.get("base_branch") or "")
     try:
         p = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=15)
         if p.returncode == 0 and p.stdout.strip() and p.stdout.strip() != "HEAD":
@@ -1124,13 +994,6 @@ def parse_review_verdict(text: str, returncode: int) -> tuple[str, str]:
     return "FAIL", msg
 
 
-def _script_supports_resume_session(run_script: Path) -> bool:
-    try:
-        return "--resume-session" in run_script.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-
-
 def _touches_art_or_ui_files(paths: list[str]) -> bool:
     for raw in paths:
         norm = str(raw or "").strip().replace("\\", "/").lower()
@@ -1218,289 +1081,251 @@ def _stage_all_changes(project_dir: Path) -> subprocess.CompletedProcess[str]:
     return proc
 
 
-def _create_github_pr(
-    project_dir: Path,
-    *,
-    default_branch: str,
-    branch_name: str,
-    pr_title: str,
-    body_text: str,
-    is_partial: bool,
-    run_log_dir: Path | None = None,
-) -> tuple[str, str]:
-    """Create a GitHub PR using --body-file so large PR bodies stay off CLI argv. Returns (pr_url, error)."""
-    cleanup_body = False
-    if run_log_dir is not None:
-        run_log_dir.mkdir(parents=True, exist_ok=True)
-        body_path = run_log_dir / "pr-body.md"
-        body_path.write_text(body_text, encoding="utf-8")
-    else:
-        fd, tmp_name = tempfile.mkstemp(prefix="pers-pr-body-", suffix=".md")
-        os.close(fd)
-        body_path = Path(tmp_name)
-        body_path.write_text(body_text, encoding="utf-8")
-        cleanup_body = True
+def _resolve_github_slug(project: dict[str, Any], project_dir: Path | None = None) -> str:
+    slug = str(project.get("github_slug") or "").strip()
+    if slug:
+        return slug
+    pdir = project_dir or (Path(project["path"]) if project.get("path") else None)
+    if pdir is None or not pdir.is_dir():
+        return ""
+    try:
+        p = _run_cmd(["git", "-C", str(pdir), "remote", "get-url", "origin"], cwd=pdir, timeout=10)
+        if p.returncode != 0:
+            return ""
+        url = (p.stdout or "").strip()
+        m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", url, re.IGNORECASE)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
 
-    pr_cmd = [
-        "gh",
+
+def list_open_persistence_prs(
+    project: dict[str, Any],
+    *,
+    timeout: int = 20,
+) -> tuple[list[dict[str, Any]], str]:
+    """Query GitHub via `gh pr list` for open pull requests containing [PERSISTENCE] in the title."""
+    project_dir = Path(project["path"]) if project.get("path") else None
+    slug = _resolve_github_slug(project, project_dir)
+    if not slug:
+        return [], ""
+
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return [], "gh CLI not found"
+
+    cmd = [
+        gh_bin,
         "pr",
-        "create",
-        "--base",
-        default_branch,
-        "--head",
-        branch_name,
-        "--title",
-        pr_title,
-        "--body-file",
-        str(body_path),
+        "list",
+        "--repo",
+        slug,
+        "--state",
+        "open",
+        "--limit",
+        "50",
+        "--json",
+        "number,title,body,headRefName,baseRefName,headRefOid,url,updatedAt,createdAt,author,isDraft,state",
     ]
-    if is_partial:
-        pr_cmd.append("--draft")
+    cwd = project_dir if (project_dir and project_dir.is_dir()) else Path.cwd()
+    try:
+        proc = _run_cmd(cmd, cwd=cwd, timeout=timeout)
+    except Exception as exc:
+        return [], f"gh pr list failed: {exc}"
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "gh pr list failed").strip()
+        return [], f"gh pr list failed: {err[:400]}"
+
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return [], ""
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return [], f"Failed to parse gh pr list output: {exc}"
+    if not isinstance(items, list):
+        return [], "Unexpected gh pr list payload"
+
+    matches: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("state") or "OPEN").upper() != "OPEN":
+            continue
+        title = str(item.get("title") or "").strip()
+        if not is_persistence_pr_title(title):
+            continue
+        number = int(item.get("number") or 0)
+        if number <= 0:
+            continue
+        author_obj = item.get("author")
+        author = (
+            str(author_obj.get("login") or "").strip()
+            if isinstance(author_obj, dict)
+            else str(author_obj or "").strip()
+        )
+        matches.append(
+            {
+                "number": number,
+                "title": title,
+                "body": str(item.get("body") or "")[:32000],
+                "url": str(item.get("url") or "").strip(),
+                "head_branch": str(item.get("headRefName") or "").strip(),
+                "base_branch": str(item.get("baseRefName") or "main").strip() or "main",
+                "head_sha": str(item.get("headRefOid") or "").strip(),
+                "author": author,
+                "is_draft": bool(item.get("isDraft")),
+                "created_at": str(item.get("createdAt") or ""),
+                "updated_at": str(item.get("updatedAt") or ""),
+            }
+        )
+
+    matches.sort(key=lambda pr: (pr.get("created_at") or "", int(pr.get("number") or 0)))
+    return matches, ""
+
+
+def _checkout_pr_branch(project_dir: Path, pr: dict[str, Any]) -> tuple[bool, str, str]:
+    """Fetch and check out the PR head branch in `project_dir`.
+    Returns (ok, checked_out_branch, error_message).
+    """
+    pr_num = int(pr.get("number") or 0)
+    head_branch = str(pr.get("head_branch") or "").strip()
+    base_branch = str(pr.get("base_branch") or "main").strip() or "main"
 
     try:
-        pr_proc = _run_cmd(pr_cmd, cwd=project_dir, timeout=90)
-    finally:
-        if cleanup_body:
-            body_path.unlink(missing_ok=True)
+        in_git = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--is-inside-work-tree"], cwd=project_dir, timeout=15)
+        if in_git.returncode != 0:
+            return False, "", f"Project directory is not a Git repository: {project_dir}"
 
-    if pr_proc.returncode != 0:
-        return "", f"gh pr create failed: {(pr_proc.stderr or pr_proc.stdout).strip()}"
+        porcelain = _run_cmd(
+            ["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"],
+            cwd=project_dir,
+            timeout=20,
+        )
+        if porcelain.returncode != 0:
+            return False, "", f"git status failed: {(porcelain.stderr or porcelain.stdout).strip()}"
+        if porcelain.stdout.strip():
+            return (
+                False,
+                "",
+                f"Cannot grab PR #{pr_num}: working tree has uncommitted changes. Commit, stash, or clean them first.",
+            )
 
-    url_match = re.search(r"https?://\S+", pr_proc.stdout or "")
-    return (url_match.group(0) if url_match else (pr_proc.stdout or "").strip()), ""
+        # Best-effort refresh of base branch ref so diffs against base are accurate
+        if base_branch:
+            _run_cmd(
+                ["git", "-C", str(project_dir), "fetch", "origin", f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"],
+                cwd=project_dir,
+                timeout=60,
+            )
 
+        checked_out = False
+        last_err = ""
 
-def _build_pr_body(
-    *,
-    codex_status: str,
-    current_tag: str,
-    next_tag: str,
-    bumped_files: list[str],
-    branch_name: str,
-    default_branch: str,
-    session_id: str,
-    is_partial: bool,
-    raw_log_path: str,
-    last_message: str,
-) -> str:
-    bump_line = f"{current_tag or 'none'} -> {next_tag}"
-    if bumped_files:
-        bump_line += f" (updated: {', '.join(bumped_files)})"
-    body_parts = [
-        f"## Persistence Pipeline — Stage 1 ({STAGE1_NAME})",
-        "",
-        f"- **Status:** `{codex_status}`",
-        f"- **Version bump:** `{bump_line}`",
-        f"- **Branch:** `{branch_name}` → `{default_branch}`",
-    ]
-    if session_id:
-        body_parts.append(f"- **Codex Session ID:** `{session_id}`")
-    if is_partial:
-        if session_id:
-            body_parts.append(f"- **Resume hint:** `codex exec resume {session_id}`")
-        if raw_log_path:
-            body_parts.append(f"- **Raw log:** `{raw_log_path}`")
-    if last_message.strip():
-        body_parts.extend(["", "## Final Report", "", last_message.strip()[:12000]])
-    return "\n".join(body_parts) + "\n"
+        def _is_worktree_branch_conflict(err_text: str) -> bool:
+            low = (err_text or "").lower()
+            return "already used by worktree" in low or "already checked out at" in low
 
+        def _checkout_ref(start_ref: str, *, track_remote_head: str = "") -> tuple[bool, str]:
+            """Try checking out `head_branch` at `start_ref`; if another worktree owns `head_branch`,
+            fall back to a dedicated local branch `persistence/pr-<num>` so checkout succeeds cleanly."""
+            candidates: list[str] = []
+            if head_branch:
+                candidates.append(head_branch)
+            fallback_base = f"persistence/pr-{pr_num}" if pr_num > 0 else f"persistence/{head_branch or 'pr'}"
+            if fallback_base not in candidates:
+                candidates.append(fallback_base)
+            candidates.append(f"{fallback_base}-{uuid.uuid4().hex[:6]}")
 
-def run_post_codex_pr_automation(
-    project_dir: Path,
-    next_version_script: Path,
-    *,
-    prompt: str,
-    codex_status: str,
-    session_id: str,
-    last_message: str,
-    raw_log_path: str,
-    is_resume: bool = False,
-    prior_pr_url: str = "",
-    prior_pr_draft: bool = False,
-    prior_version_bump: dict[str, Any] | None = None,
-    run_log_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Run Sections 4 & 5 of /skill:codex-persistent-exec (patch bump + PR).
-    On resume when already on the prior feature branch, updates that branch & existing PR
-    (and recovers a missing PR if the initial `gh pr create` failed transiently).
-    """
-    result: dict[str, Any] = {
-        "version_bump": prior_version_bump if is_resume and prior_version_bump else None,
-        "pr_url": prior_pr_url if is_resume and prior_pr_url else "",
-        "pr_draft": bool(prior_pr_draft) if is_resume else False,
-        "pr_skipped_reason": "",
-        "pr_error": "",
-    }
-
-    # If resuming on the existing feature branch created by the prior attempt, push updates to it
-    if is_resume and isinstance(prior_version_bump, dict) and prior_version_bump.get("branch_name"):
-        prior_branch = str(prior_version_bump["branch_name"])
-        prior_default = str(prior_version_bump.get("default_branch") or "main")
-        cur_p = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=15)
-        cur_branch = cur_p.stdout.strip() if cur_p.returncode == 0 else ""
-        if cur_branch == prior_branch and cur_branch != prior_default:
-            summary = _concise_summary_from_prompt(prompt)
-            next_tag = str(prior_version_bump.get("next_tag") or prior_branch)
-            is_partial = codex_status != "ok"
-            porcelain = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"], cwd=project_dir, timeout=30)
-            if porcelain.returncode == 0 and porcelain.stdout.strip():
-                commit_msg = (
-                    f"WIP {next_tag}: {summary} (resume)"
-                    if is_partial
-                    else f"{next_tag}: {summary} (resume)"
+            err_msg = ""
+            for idx, target_br in enumerate(candidates):
+                co_p = _run_cmd(
+                    ["git", "-C", str(project_dir), "checkout", "-B", target_br, start_ref],
+                    cwd=project_dir,
+                    timeout=60,
                 )
-                add_proc = _stage_all_changes(project_dir)
-                if add_proc.returncode != 0:
-                    result["pr_error"] = f"git add failed on resume: {(add_proc.stderr or add_proc.stdout).strip()}"
-                    return result
-                ci_proc = _run_cmd(["git", "-C", str(project_dir), "commit", "-m", commit_msg], cwd=project_dir, timeout=60)
-                if ci_proc.returncode != 0:
-                    result["pr_error"] = f"git commit failed on resume: {(ci_proc.stderr or ci_proc.stdout).strip()}"
-                    return result
-                push_proc = _run_cmd(["git", "-C", str(project_dir), "push", "origin", prior_branch], cwd=project_dir, timeout=120)
-                if push_proc.returncode != 0:
-                    result["pr_error"] = f"git push failed on resume: {(push_proc.stderr or push_proc.stdout).strip()}"
-                    return result
-            if prior_pr_url:
-                if prior_pr_draft and not is_partial:
-                    ready_proc = _run_cmd(["gh", "pr", "ready", prior_pr_url], cwd=project_dir, timeout=60)
-                    if ready_proc.returncode == 0:
-                        result["pr_draft"] = False
-                elif not is_partial:
-                    result["pr_draft"] = False
+                if co_p.returncode == 0:
+                    if track_remote_head:
+                        _run_cmd(
+                            ["git", "-C", str(project_dir), "branch", "--set-upstream-to", f"origin/{track_remote_head}", target_br],
+                            cwd=project_dir,
+                            timeout=15,
+                        )
+                    return True, ""
+                err_msg = (co_p.stderr or co_p.stdout).strip()
+                # Only continue to alternate local branch names when the branch name is locked by another worktree
+                if idx == 0 and head_branch and not _is_worktree_branch_conflict(err_msg):
+                    return False, err_msg
+                if not _is_worktree_branch_conflict(err_msg):
+                    return False, err_msg
+            return False, err_msg
+
+        if head_branch:
+            fetch_p = _run_cmd(
+                ["git", "-C", str(project_dir), "fetch", "origin", f"+refs/heads/{head_branch}:refs/remotes/origin/{head_branch}"],
+                cwd=project_dir,
+                timeout=90,
+            )
+            if fetch_p.returncode == 0:
+                checked_out, last_err = _checkout_ref(f"refs/remotes/origin/{head_branch}", track_remote_head=head_branch)
             else:
-                # Recover missing PR if prior attempt pushed the branch but gh pr create failed
-                origin_p = _run_cmd(["git", "-C", str(project_dir), "remote", "get-url", "origin"], cwd=project_dir, timeout=15)
-                if origin_p.returncode == 0 and origin_p.stdout.strip():
-                    pr_title = f"[WIP] {next_tag}: {summary}" if is_partial else f"{next_tag}: {summary}"
-                    body_text = _build_pr_body(
-                        codex_status=codex_status,
-                        current_tag=str(prior_version_bump.get("current_tag") or ""),
-                        next_tag=next_tag,
-                        bumped_files=list(prior_version_bump.get("bumped_files") or []),
-                        branch_name=prior_branch,
-                        default_branch=prior_default,
-                        session_id=session_id,
-                        is_partial=is_partial,
-                        raw_log_path=raw_log_path,
-                        last_message=last_message,
-                    )
-                    pr_url, pr_err = _create_github_pr(
-                        project_dir,
-                        default_branch=prior_default,
-                        branch_name=prior_branch,
-                        pr_title=pr_title,
-                        body_text=body_text,
-                        is_partial=is_partial,
-                        run_log_dir=run_log_dir,
-                    )
-                    if pr_err:
-                        result["pr_error"] = pr_err
-                    else:
-                        result["pr_url"] = pr_url
-                        result["pr_draft"] = is_partial
-            return result
+                last_err = (fetch_p.stderr or fetch_p.stdout).strip()
 
-    if not next_version_script.is_file():
-        result["pr_skipped_reason"] = f"Version helper script missing: {next_version_script}"
-        return result
+        if not checked_out and pr_num > 0:
+            gh_bin = shutil.which("gh")
+            if gh_bin:
+                gh_co = _run_cmd([gh_bin, "pr", "checkout", str(pr_num), "--force"], cwd=project_dir, timeout=90)
+                if gh_co.returncode == 0:
+                    checked_out = True
+                else:
+                    last_err = (gh_co.stderr or gh_co.stdout or last_err).strip()
 
-    ver_proc = _run_cmd([_bash(), str(next_version_script), "-C", str(project_dir)], cwd=project_dir, timeout=60)
-    if ver_proc.returncode != 0:
-        result["pr_error"] = (ver_proc.stderr or ver_proc.stdout or "next-patch-version.sh failed").strip()
-        return result
+        if not checked_out and pr_num > 0:
+            pr_fetch = _run_cmd(
+                ["git", "-C", str(project_dir), "fetch", "origin", f"pull/{pr_num}/head"],
+                cwd=project_dir,
+                timeout=90,
+            )
+            if pr_fetch.returncode == 0:
+                checked_out, last_err = _checkout_ref("FETCH_HEAD")
+            else:
+                last_err = (pr_fetch.stderr or pr_fetch.stdout or last_err).strip()
 
-    vinfo = parse_kv_output(ver_proc.stdout)
-    if vinfo.get("IN_GIT_REPO") != "true":
-        result["pr_skipped_reason"] = "Target directory is not a Git repository."
-        return result
-    if vinfo.get("HAS_GITHUB_REMOTE") != "true":
-        result["pr_skipped_reason"] = "Repository has no GitHub remote."
-        return result
+        if not checked_out:
+            return False, "", f"Failed to checkout PR #{pr_num} ({head_branch or 'unknown branch'}): {last_err or 'git checkout failed'}"
 
-    porcelain = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"], cwd=project_dir, timeout=30)
-    if porcelain.returncode != 0:
-        result["pr_error"] = (porcelain.stderr or "git status failed").strip()
-        return result
-    if not porcelain.stdout.strip():
-        result["pr_skipped_reason"] = "No file changes were produced; skipped branch and PR creation."
-        return result
+        cur_p = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=15)
+        actual_branch = cur_p.stdout.strip() if cur_p.returncode == 0 else head_branch
+        return True, (actual_branch or head_branch), ""
+    except Exception as exc:
+        return False, "", f"Failed to checkout PR #{pr_num}: {exc}"
 
-    current_tag = vinfo.get("CURRENT_TAG", "")
-    current_version = vinfo.get("CURRENT_VERSION", "")
-    next_version = vinfo.get("NEXT_VERSION", "")
-    next_tag = vinfo.get("NEXT_TAG", "")
-    branch_name = vinfo.get("BRANCH_NAME", "")
-    default_branch = vinfo.get("DEFAULT_BRANCH", "") or "main"
 
-    bumped_files = bump_matching_version_manifests(project_dir, current_version, next_version)
-    result["version_bump"] = {
-        "current_tag": current_tag,
-        "current_version": current_version,
-        "next_version": next_version,
-        "next_tag": next_tag,
-        "branch_name": branch_name,
-        "default_branch": default_branch,
-        "source": vinfo.get("SOURCE", ""),
-        "bumped_files": bumped_files,
+def _pr_already_processed(st: dict[str, Any], pr: dict[str, Any]) -> bool:
+    processed = st.get("processed_prs") if isinstance(st.get("processed_prs"), dict) else {}
+    entry = processed.get(str(pr.get("number") or ""))
+    if not isinstance(entry, dict):
+        return False
+    pr_sha = str(pr.get("head_sha") or "").strip()
+    if not pr_sha:
+        return True
+    known_shas = {
+        str(entry.get("head_sha") or "").strip(),
+        str(entry.get("final_head_sha") or "").strip(),
     }
-
-    summary = _concise_summary_from_prompt(prompt)
-    is_partial = codex_status != "ok"
-    commit_msg = f"WIP {next_tag}: {summary}" if is_partial else f"{next_tag}: {summary}"
-    pr_title = f"[WIP] {next_tag}: {summary}" if is_partial else f"{next_tag}: {summary}"
-
-    co_proc = _run_cmd(["git", "-C", str(project_dir), "checkout", "-b", branch_name], cwd=project_dir, timeout=60)
-    if co_proc.returncode != 0:
-        result["pr_error"] = f"git checkout -b {branch_name} failed: {(co_proc.stderr or co_proc.stdout).strip()}"
-        return result
-
-    add_proc = _stage_all_changes(project_dir)
-    if add_proc.returncode != 0:
-        result["pr_error"] = f"git add -A failed: {(add_proc.stderr or add_proc.stdout).strip()}"
-        return result
-
-    ci_proc = _run_cmd(["git", "-C", str(project_dir), "commit", "-m", commit_msg], cwd=project_dir, timeout=60)
-    if ci_proc.returncode != 0:
-        result["pr_error"] = f"git commit failed: {(ci_proc.stderr or ci_proc.stdout).strip()}"
-        return result
-
-    push_proc = _run_cmd(["git", "-C", str(project_dir), "push", "-u", "origin", branch_name], cwd=project_dir, timeout=120)
-    if push_proc.returncode != 0:
-        result["pr_error"] = f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}"
-        return result
-
-    body_text = _build_pr_body(
-        codex_status=codex_status,
-        current_tag=current_tag,
-        next_tag=next_tag,
-        bumped_files=bumped_files,
-        branch_name=branch_name,
-        default_branch=default_branch,
-        session_id=session_id,
-        is_partial=is_partial,
-        raw_log_path=raw_log_path,
-        last_message=last_message,
-    )
-    pr_url, pr_err = _create_github_pr(
-        project_dir,
-        default_branch=default_branch,
-        branch_name=branch_name,
-        pr_title=pr_title,
-        body_text=body_text,
-        is_partial=is_partial,
-        run_log_dir=run_log_dir,
-    )
-    if pr_err:
-        result["pr_error"] = pr_err
-        return result
-
-    result["pr_url"] = pr_url
-    result["pr_draft"] = is_partial
-    return result
+    known_shas.discard("")
+    return pr_sha in known_shas
 
 
-def _commit_and_push_remediation(project_dir: Path, source_stage: str, pass_number: int, default_branch: str) -> tuple[str, bool, str]:
+def _commit_and_push_remediation(
+    project_dir: Path,
+    source_stage: str,
+    pass_number: int,
+    default_branch: str,
+    *,
+    active_pr: dict[str, Any] | None = None,
+) -> tuple[str, bool, str]:
     """Commit remediation changes if working tree is dirty and push if on a feature branch."""
     try:
         in_git = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--is-inside-work-tree"], cwd=project_dir, timeout=15)
@@ -1525,7 +1350,18 @@ def _commit_and_push_remediation(project_dir: Path, source_stage: str, pass_numb
         pushed = False
         has_origin = _run_cmd(["git", "-C", str(project_dir), "remote", "get-url", "origin"], cwd=project_dir, timeout=10)
         if has_origin.returncode == 0 and has_origin.stdout.strip():
-            push = _run_cmd(["git", "-C", str(project_dir), "push", "origin", cur_branch], cwd=project_dir, timeout=120)
+            push_refspec = cur_branch
+            if isinstance(active_pr, dict):
+                pr_head = str(active_pr.get("head_branch") or "").strip()
+                pr_local = str(active_pr.get("local_branch") or "").strip()
+                if (
+                    pr_head
+                    and pr_head != default_branch
+                    and pr_head != cur_branch
+                    and (cur_branch == pr_local or cur_branch.startswith("persistence/pr-"))
+                ):
+                    push_refspec = f"{cur_branch}:refs/heads/{pr_head}"
+            push = _run_cmd(["git", "-C", str(project_dir), "push", "origin", push_refspec], cwd=project_dir, timeout=120)
             pushed = push.returncode == 0
         return sha, pushed, ""
     except Exception as exc:
@@ -1557,29 +1393,7 @@ def _default_stage_record(stage_id: str) -> dict[str, Any]:
         "command_label": "",
         "error": "",
     }
-    if stage_id == STAGE1_ID:
-        base.update(
-            {
-                "prompt": "",
-                "plan_filename": "",
-                "plan_size_bytes": 0,
-                "plan_path": "",
-                "thinking": DEFAULT_THINKING,
-                "threads": DEFAULT_THREADS,
-                "model": DEFAULT_MODEL,
-                "sandbox": DEFAULT_SANDBOX,
-                "codex_status": "",
-                "session_id": "",
-                "run_log_dir": "",
-                "prompt_path": "",
-                "version_bump": None,
-                "pr_url": "",
-                "pr_draft": False,
-                "pr_skipped_reason": "",
-                "pr_error": "",
-            }
-        )
-    elif stage_id == STAGE2_ID:
+    if stage_id == ORCHESTRATOR_STAGE_ID:
         base.update(
             {
                 "current_step": "",
@@ -1597,7 +1411,7 @@ def _default_stage_record(stage_id: str) -> dict[str, Any]:
         )
         if spec["role_key"]:
             base.update(_resolve_role_model(spec["role_key"]))
-    elif stage_id == STAGE6_ID:
+    elif stage_id == RELEASE_STAGE_ID:
         base.update(_resolve_role_model("release"))
         base.update(
             {
@@ -1616,35 +1430,22 @@ def _default_stage_record(stage_id: str) -> dict[str, Any]:
     return base
 
 
-def _default_stage1_record() -> dict[str, Any]:
-    return _default_stage_record(STAGE1_ID)
-
-
 def _default_role_for_stage(stage_id: str) -> str:
-    if stage_id == STAGE1_ID:
-        return "codex-persistent-exec"
-    if stage_id == STAGE2_ID:
+    if stage_id == ORCHESTRATOR_STAGE_ID:
         return ""
-    if stage_id == STAGE3_ID:
+    if stage_id == QUALITY_GATES_STAGE_ID:
         return "remediation"
-    if stage_id == STAGE4_ID:
+    if stage_id == ART_REVIEWER_STAGE_ID:
         return "art-reviewer"
-    if stage_id == STAGE5_ID:
+    if stage_id == CODE_REVIEW_STAGE_ID:
         return "code-reviewer"
-    if stage_id == STAGE6_ID:
+    if stage_id == RELEASE_STAGE_ID:
         return "release"
     return ""
 
 
 def _resolve_stage_routing(stage_id: str, stage_overrides: dict[str, dict[str, str]] | None = None) -> dict[str, str]:
-    if stage_id == STAGE1_ID:
-        return {
-            "provider": "openai-codex",
-            "model": DEFAULT_MODEL,
-            "thinking": DEFAULT_THINKING,
-            "model_source": "fixed",
-        }
-    if stage_id == STAGE2_ID:
+    if stage_id == ORCHESTRATOR_STAGE_ID:
         return {
             "provider": "",
             "model": "",
@@ -1673,7 +1474,7 @@ def _load_project_state(orch_dir: Path | None) -> dict[str, Any]:
     raw_overrides = raw.get("stage_overrides") if isinstance(raw.get("stage_overrides"), dict) else {}
     stage_overrides: dict[str, dict[str, str]] = {}
     for sid in STAGE_IDS:
-        if sid in (STAGE1_ID, STAGE2_ID):
+        if sid == ORCHESTRATOR_STAGE_ID:
             continue
         ov = raw_overrides.get(sid)
         if isinstance(ov, dict):
@@ -1691,15 +1492,14 @@ def _load_project_state(orch_dir: Path | None) -> dict[str, Any]:
     for sid in STAGE_IDS:
         rec = _default_stage_record(sid)
         src = raw_stages.get(sid)
-        if not isinstance(src, dict) and sid == STAGE1_ID and isinstance(raw.get("stage1"), dict):
-            # Migrate legacy single-stage state cleanly
-            src = raw["stage1"]
         if isinstance(src, dict):
             rec.update(src)
-        if sid == STAGE1_ID:
-            rec["sandbox"] = DEFAULT_SANDBOX
-            rec["thinking"] = DEFAULT_THINKING
-        elif sid == STAGE2_ID:
+        # Always enforce current canonical stage index & metadata after migrations
+        spec = STAGE_SPEC_BY_ID[sid]
+        rec["index"] = spec["index"]
+        rec["name"] = spec["name"]
+        rec["skill"] = spec["skill"]
+        if sid == ORCHESTRATOR_STAGE_ID:
             rec["role_key"] = None
             rec.pop("provider", None)
             rec.pop("model", None)
@@ -1737,47 +1537,48 @@ def _load_project_state(orch_dir: Path | None) -> dict[str, Any]:
             stage_remediation_passes[sid] = DEFAULT_STAGE_REMEDIATION_PASSES[sid]
         stages[sid]["remediation_passes_limit"] = stage_remediation_passes[sid]
 
+    active_pr = raw.get("active_pr") if isinstance(raw.get("active_pr"), dict) else None
+    raw_processed = raw.get("processed_prs") if isinstance(raw.get("processed_prs"), dict) else {}
+    processed_prs = {str(k): dict(v) for k, v in raw_processed.items() if isinstance(v, dict)}
+    workspace_root = str(raw.get("workspace_root") or "")
+
     return {
         "remediation_seq": remediation_seq,
         "stage_remediation_passes": stage_remediation_passes,
         "stage_overrides": stage_overrides,
         "stages": stages,
-        "stage1": stages[STAGE1_ID],
+        "active_pr": active_pr,
+        "processed_prs": processed_prs,
+        "workspace_root": workspace_root,
         "remediations": remediations,
         "runs": runs,
     }
 
 
 def _save_project_state(orch_dir: Path, payload: dict[str, Any]) -> None:
-    payload["stage1"] = payload["stages"][STAGE1_ID]
     _write_json_atomic(_state_file(orch_dir), payload)
 
 
 def _archive_run_entry(rec: dict[str, Any]) -> dict[str, Any]:
     return {
         "run_id": rec.get("run_id") or "",
-        "stage_id": rec.get("stage_id") or STAGE1_ID,
+        "stage_id": rec.get("stage_id") or ORCHESTRATOR_STAGE_ID,
         "status": rec.get("status") or "idle",
         "verdict": rec.get("verdict") or "",
         "prompt": (rec.get("prompt") or rec.get("findings_summary") or "")[:300],
-        "thinking": rec.get("thinking") or DEFAULT_THINKING,
-        "threads": rec.get("threads") or DEFAULT_THREADS,
-        "model": rec.get("model") or DEFAULT_MODEL,
+        "thinking": rec.get("thinking") or "",
+        "model": rec.get("model") or "",
         "started_utc": rec.get("started_utc") or "",
         "finished_utc": rec.get("finished_utc") or "",
         "elapsed_seconds": rec.get("elapsed_seconds") or 0,
         "exit_code": rec.get("exit_code"),
-        "session_id": rec.get("session_id") or "",
         "pr_url": rec.get("pr_url") or "",
-        "pr_draft": bool(rec.get("pr_draft")),
-        "pr_skipped_reason": rec.get("pr_skipped_reason") or "",
-        "pr_error": rec.get("pr_error") or "",
         "error": rec.get("error") or "",
     }
 
 
 def _resolve_workspace_root(st: dict[str, Any], project_dir: Path | None = None) -> Path | None:
-    saved = st["stages"][STAGE1_ID].get("workspace_root")
+    saved = st.get("workspace_root")
     if saved:
         return Path(saved)
     if project_dir is not None and project_dir.is_dir():
@@ -1793,14 +1594,17 @@ def _is_project_busy_locked(
     check_pipeline_lease: bool = True,
 ) -> tuple[bool, str]:
     active = _ACTIVE_RUNS.get(project_id)
-    if active and active.get("thread") and active["thread"].is_alive():
-        return True, str(active.get("stage_id") or "stage")
+    if active:
+        if active.get("starting"):
+            return True, str(active.get("stage_id") or ORCHESTRATOR_STAGE_ID)
+        if active.get("thread") and active["thread"].is_alive():
+            return True, str(active.get("stage_id") or "stage")
     root = _resolve_workspace_root(st, project_dir)
     if root is not None:
         if codex_guard.busy(root):
-            return True, STAGE1_ID
-        if check_pipeline_lease and codex_guard.busy(root, "stage1"):
-            return True, STAGE1_ID
+            return True, "remediation"
+        if check_pipeline_lease and codex_guard.busy(root, "pipeline"):
+            return True, ORCHESTRATOR_STAGE_ID
     for sid in STAGE_IDS:
         if st["stages"][sid].get("status") in ("running", "post_processing"):
             return True, sid
@@ -1818,7 +1622,9 @@ def _reconcile_state_locked(
     project_dir: Path | None = None,
 ) -> dict[str, Any]:
     active = _ACTIVE_RUNS.get(project_id)
-    is_running_in_mem = bool(active and active.get("thread") and active["thread"].is_alive())
+    is_running_in_mem = bool(
+        active and (active.get("starting") or (active.get("thread") and active["thread"].is_alive()))
+    )
     workspace_root = _resolve_workspace_root(st, project_dir)
     codex_active: bool | None = None
     dirty = False
@@ -1832,13 +1638,10 @@ def _reconcile_state_locked(
     for sid in STAGE_IDS:
         rec = st["stages"][sid]
         if rec.get("status") in ("running", "post_processing") and not is_running_in_mem:
-            # Another monitor may still be starting the shell or creating the PR,
-            # or a surviving Codex child may still hold the workspace OS lock after a wrapper crash.
             owner = rec.get("monitor_pid")
             supervised = owner and owner != os.getpid() and _pid_is_same_process(owner, rec.get("monitor_starttime", ""))
             pid_alive = _pid_is_same_process(rec.get("pid"), str(rec.get("pid_starttime") or ""))
-            child_busy = sid == STAGE1_ID and rec.get("status") == "running" and _is_codex_active()
-            if not supervised and not pid_alive and not child_busy:
+            if not supervised and not pid_alive:
                 rec["status"] = "failed"
                 if not rec.get("verdict"):
                     rec["verdict"] = "FAIL"
@@ -1852,26 +1655,6 @@ def _reconcile_state_locked(
 
         if rec.get("status") in ("running", "post_processing") and rec.get("started_epoch"):
             rec["elapsed_seconds"] = max(0, int(time.time() - float(rec["started_epoch"])))
-
-        if sid == STAGE1_ID:
-            run_log_dir = Path(rec["run_log_dir"]) if rec.get("run_log_dir") else None
-            raw_log = Path(rec["raw_log_path"]) if rec.get("raw_log_path") else None
-            last_msg = Path(rec["last_message_path"]) if rec.get("last_message_path") else None
-            if (raw_log is None or not raw_log.is_file()) or (last_msg is None or not last_msg.is_file()):
-                found_raw, found_last = _discover_run_files(run_log_dir)
-                if found_raw and (raw_log is None or not raw_log.is_file()):
-                    raw_log = found_raw
-                    rec["raw_log_path"] = str(found_raw)
-                    dirty = True
-                if found_last and (last_msg is None or not last_msg.is_file()):
-                    last_msg = found_last
-                    rec["last_message_path"] = str(found_last)
-                    dirty = True
-            if not rec.get("session_id") and raw_log is not None:
-                sid_val = _extract_session_id_from_log(raw_log)
-                if sid_val:
-                    rec["session_id"] = sid_val
-                    dirty = True
 
     for rem in st.get("remediations") or []:
         if not isinstance(rem, dict):
@@ -1942,6 +1725,12 @@ def get_persistence_state(
         remediations_copy = [dict(r) for r in st["remediations"] if isinstance(r, dict)]
         runs_copy = list(st["runs"])
         stage_rem_copy = dict(st["stage_remediation_passes"])
+        active_pr_copy = dict(st["active_pr"]) if isinstance(st.get("active_pr"), dict) else None
+        processed_prs_copy = {k: dict(v) for k, v in (st.get("processed_prs") or {}).items() if isinstance(v, dict)}
+        watch_snapshot = dict(_PR_WATCH_STATUS.get(project_id) or {})
+        any_running_now = any(
+            stages_copy[s].get("status") in ("running", "post_processing") for s in STAGE_IDS
+        ) or any(r.get("status") == "running" for r in remediations_copy)
 
     for sid in STAGE_IDS:
         rec = stages_copy[sid]
@@ -1958,7 +1747,7 @@ def get_persistence_state(
             rec["last_message"] = ""
         resolved = _resolve_stage_routing(sid, stage_overrides_copy)
         rec["model_source"] = resolved["model_source"]
-        if sid == STAGE2_ID:
+        if sid == ORCHESTRATOR_STAGE_ID:
             rec.pop("provider", None)
             rec.pop("model", None)
             rec.pop("thinking", None)
@@ -1966,15 +1755,7 @@ def get_persistence_state(
             rec["provider"] = resolved["provider"]
             rec["model"] = resolved["model"]
             rec["thinking"] = resolved["thinking"]
-        if sid == STAGE1_ID:
-            rec["thinking"] = DEFAULT_THINKING
-            rec["runs"] = [r for r in runs_copy if r.get("stage_id", STAGE1_ID) == STAGE1_ID]
-            if hydrate_stage:
-                plan_path = Path(rec["plan_path"]) if rec.get("plan_path") else None
-                rec["plan_content"] = _safe_read_text(plan_path, max_bytes=65536) if plan_path else str(rec.get("prompt") or "")[:65536]
-            else:
-                rec["plan_content"] = ""
-        elif sid == STAGE3_ID and not rec.get("command_label") and project_dir and project_dir.is_dir():
+        if sid == QUALITY_GATES_STAGE_ID and not rec.get("command_label") and project_dir and project_dir.is_dir():
             _, label = detect_quality_gate_command(project_dir)
             rec["command_label"] = label
 
@@ -2001,8 +1782,30 @@ def get_persistence_state(
         "release": _resolve_role_model("release"),
         "remediation": _resolve_role_model("remediation"),
     }
-    s1_default_model = DEFAULT_MODEL
-    s1_default_thinking = DEFAULT_THINKING
+
+    open_prs_annotated: list[dict[str, Any]] = []
+    for raw_pr in watch_snapshot.get("open_matching_prs") or []:
+        if not isinstance(raw_pr, dict):
+            continue
+        item = dict(raw_pr)
+        pr_num = int(item.get("number") or 0)
+        is_this_active = bool(
+            any_running_now
+            and active_pr_copy
+            and int(active_pr_copy.get("number") or 0) == pr_num
+        )
+        proc_entry = processed_prs_copy.get(str(pr_num))
+        if is_this_active:
+            item["watch_status"] = "active"
+        elif item.get("is_draft"):
+            item["watch_status"] = "draft"
+        elif _pr_already_processed({"processed_prs": processed_prs_copy}, item):
+            item["watch_status"] = "processed"
+            if isinstance(proc_entry, dict):
+                item["processed_status"] = str(proc_entry.get("status") or "")
+        else:
+            item["watch_status"] = "queued"
+        open_prs_annotated.append(item)
 
     return {
         "pipeline": {
@@ -2032,12 +1835,14 @@ def get_persistence_state(
         },
         "config": {
             "thinking_levels": list(THINKING_LEVELS),
-            "default_thinking": s1_default_thinking,
+            "default_thinking": DEFAULT_THINKING,
             "default_threads": DEFAULT_THREADS,
             "min_threads": MIN_THREADS,
             "max_threads": MAX_THREADS,
-            "model": s1_default_model,
+            "model": DEFAULT_MODEL,
             "sandbox": DEFAULT_SANDBOX,
+            "pr_title_marker": PR_TITLE_MARKER,
+            "pr_poll_interval_seconds": PR_POLL_INTERVAL_SECONDS,
             "min_remediation_passes": MIN_REMEDIATION_PASSES,
             "max_remediation_passes_limit": MAX_REMEDIATION_PASSES,
             "skill_available": run_script.is_file() and next_ver_script.is_file(),
@@ -2049,7 +1854,16 @@ def get_persistence_state(
             "stage_remediation_passes": stage_rem_copy,
         },
         "stage_overrides": stage_overrides_copy,
-        "stage1": stages_copy[STAGE1_ID],
+        "active_pr": active_pr_copy,
+        "pr_watch": {
+            "enabled": True,
+            "title_marker": PR_TITLE_MARKER,
+            "poll_interval_seconds": PR_POLL_INTERVAL_SECONDS,
+            "last_checked_utc": str(watch_snapshot.get("last_checked_utc") or ""),
+            "last_error": str(watch_snapshot.get("last_error") or ""),
+            "open_matching_prs": open_prs_annotated,
+            "processed_prs": processed_prs_copy,
+        },
         "stages": stages_copy,
         "remediations": remediations_copy,
         "runs": runs_copy,
@@ -2073,7 +1887,7 @@ def _execute_quality_gates_sync(
     orch_dir: Path,
     active_ctx: dict[str, Any],
 ) -> tuple[str, str]:
-    """Execute Stage 3 (Deterministic Quality Gates). Returns (verdict, findings_summary)."""
+    """Execute Stage 2 (Deterministic Quality Gates). Returns (verdict, findings_summary)."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = f"gates-{stamp}-{uuid.uuid4().hex[:6]}"
     run_dir = _state_dir(orch_dir) / "runs" / run_id
@@ -2083,10 +1897,10 @@ def _execute_quality_gates_sync(
 
     with _LOCK:
         st = _load_project_state(orch_dir)
-        prev_attempt = int(st["stages"][STAGE3_ID].get("attempt") or 0)
-        _, base_branch = _git_branch_and_base(project_dir, st["stages"][STAGE1_ID])
+        prev_attempt = int(st["stages"][QUALITY_GATES_STAGE_ID].get("attempt") or 0)
+        _, base_branch = _git_branch_and_base(project_dir, st.get("active_pr"))
         gate_cmd, label = detect_quality_gate_command(project_dir, base_branch=base_branch)
-        rec = _default_stage_record(STAGE3_ID)
+        rec = _default_stage_record(QUALITY_GATES_STAGE_ID)
         rec.update(
             {
                 "status": "running",
@@ -2099,7 +1913,7 @@ def _execute_quality_gates_sync(
                 "command_label": label,
             }
         )
-        st["stages"][STAGE3_ID] = rec
+        st["stages"][QUALITY_GATES_STAGE_ID] = rec
         _save_project_state(orch_dir, st)
 
     if gate_cmd is None:
@@ -2108,7 +1922,7 @@ def _execute_quality_gates_sync(
         report_path.write_text(f"VERDICT: PASS\n\n{msg}\n", encoding="utf-8")
         with _LOCK:
             st = _load_project_state(orch_dir)
-            r = st["stages"][STAGE3_ID]
+            r = st["stages"][QUALITY_GATES_STAGE_ID]
             r["status"] = "completed"
             r["verdict"] = "PASS"
             r["exit_code"] = 0
@@ -2138,14 +1952,21 @@ def _execute_quality_gates_sync(
             )
             with _LOCK:
                 active_ctx["proc"] = proc
+                if os.name == "nt":
+                    active_ctx["job"] = _WindowsJob(proc)
                 st = _load_project_state(orch_dir)
-                st["stages"][STAGE3_ID]["pid"] = proc.pid
-                st["stages"][STAGE3_ID]["pid_starttime"] = _get_pid_starttime(proc.pid)
+                st["stages"][QUALITY_GATES_STAGE_ID]["pid"] = proc.pid
+                st["stages"][QUALITY_GATES_STAGE_ID]["pid_starttime"] = _get_pid_starttime(proc.pid)
                 _save_project_state(orch_dir, st)
             try:
                 rc = proc.wait(timeout=GATE_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
-                _terminate_pid(proc.pid)
+                job = active_ctx.get("job")
+                if job:
+                    job.terminate()
+                    job.wait_empty(timeout=2.0)
+                else:
+                    _terminate_pid(proc.pid)
                 rc = 124
                 fh.write(f"\nERROR: Deterministic quality gates timed out after {GATE_TIMEOUT_SECONDS}s.\n")
     except Exception as exc:
@@ -2155,6 +1976,9 @@ def _execute_quality_gates_sync(
     finally:
         with _LOCK:
             active_ctx["proc"] = None
+            job = active_ctx.pop("job", None)
+            if job:
+                job.close()
 
     stopped = bool(active_ctx.get("stop_requested"))
     tail = _safe_read_tail(log_path, max_lines=120)
@@ -2168,7 +1992,7 @@ def _execute_quality_gates_sync(
 
     with _LOCK:
         st = _load_project_state(orch_dir)
-        r = st["stages"][STAGE3_ID]
+        r = st["stages"][QUALITY_GATES_STAGE_ID]
         r["pid"] = None
         r["pid_starttime"] = ""
         r["exit_code"] = rc
@@ -2187,10 +2011,10 @@ def _execute_quality_gates_sync(
 
 def _build_reviewer_prompt(stage_id: str, project_dir: Path, base_branch: str, original_goal: str) -> str:
     git_ctx = _collect_git_change_context(project_dir, base_branch)
-    goal_section = f"\nOriginal Stage 1 Goal:\n{original_goal.strip()}\n" if original_goal.strip() else ""
-    if stage_id == STAGE4_ID:
+    goal_section = f"\nPull Request Context:\n{original_goal.strip()}\n" if original_goal.strip() else ""
+    if stage_id == ART_REVIEWER_STAGE_ID:
         return (
-            "You are running as Stage 4 (Art Reviewer) in the Persistence Pipeline.\n"
+            "You are running as Stage 3 (Art Reviewer) in the Persistence Pipeline.\n"
             f"{goal_section}\n"
             f"Repository context:\n{git_ctx}\n\n"
             "Instructions:\n"
@@ -2201,7 +2025,7 @@ def _build_reviewer_prompt(stage_id: str, project_dir: Path, base_branch: str, o
             "5. End your report with an explicit final line: `VERDICT: PASS`, `VERDICT: SKIP`, or `VERDICT: FAIL`.\n"
         )
     return (
-        "You are running as Stage 5 (Code Reviewer) in the Persistence Pipeline.\n"
+        "You are running as Stage 4 (Code Reviewer) in the Persistence Pipeline.\n"
         f"{goal_section}\n"
         f"Repository context:\n{git_ctx}\n\n"
         "Instructions:\n"
@@ -2219,7 +2043,7 @@ def _execute_review_stage_sync(
     orch_dir: Path,
     active_ctx: dict[str, Any],
 ) -> tuple[str, str]:
-    """Execute Stage 4 (Art Reviewer) or Stage 5 (Code Review) via pi-profile."""
+    """Execute Stage 3 (Art Reviewer) or Stage 4 (Code Review) via pi-profile."""
     spec = STAGE_SPEC_BY_ID[stage_id]
     role_key = str(spec["role_key"])
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -2233,9 +2057,9 @@ def _execute_review_stage_sync(
         st = _load_project_state(orch_dir)
         prev_attempt = int(st["stages"][stage_id].get("attempt") or 0)
         routing = _resolve_stage_routing(stage_id, st["stage_overrides"])
-        s1 = st["stages"][STAGE1_ID]
-        _, base_branch = _git_branch_and_base(project_dir, s1)
-        original_goal = str(s1.get("prompt") or "")
+        active_pr = st.get("active_pr")
+        _, base_branch = _git_branch_and_base(project_dir, active_pr)
+        original_goal = _format_active_pr_context(active_pr)
         rec = _default_stage_record(stage_id)
         rec.update(
             {
@@ -2304,6 +2128,8 @@ def _execute_review_stage_sync(
             )
             with _LOCK:
                 active_ctx["proc"] = proc
+                if os.name == "nt":
+                    active_ctx["job"] = _WindowsJob(proc)
                 st = _load_project_state(orch_dir)
                 st["stages"][stage_id]["pid"] = proc.pid
                 st["stages"][stage_id]["pid_starttime"] = _get_pid_starttime(proc.pid)
@@ -2311,7 +2137,12 @@ def _execute_review_stage_sync(
             try:
                 rc = proc.wait(timeout=REVIEW_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
-                _terminate_pid(proc.pid)
+                job = active_ctx.get("job")
+                if job:
+                    job.terminate()
+                    job.wait_empty(timeout=2.0)
+                else:
+                    _terminate_pid(proc.pid)
                 rc = 124
                 fh.write(f"\nERROR: {spec['name']} timed out after {REVIEW_TIMEOUT_SECONDS}s.\n")
     except Exception as exc:
@@ -2321,6 +2152,9 @@ def _execute_review_stage_sync(
     finally:
         with _LOCK:
             active_ctx["proc"] = None
+            job = active_ctx.pop("job", None)
+            if job:
+                job.close()
 
     stopped = bool(active_ctx.get("stop_requested"))
     assistant_text = extract_pi_assistant_text_from_file(log_path)
@@ -2368,10 +2202,10 @@ def _execute_remediation_sync(
 
     with _LOCK:
         st = _load_project_state(orch_dir)
-        s1 = st["stages"][STAGE1_ID]
+        active_pr = st.get("active_pr")
         rem_default = (
-            _resolve_stage_routing(STAGE3_ID, st["stage_overrides"])
-            if source_stage == STAGE3_ID and STAGE3_ID in st["stage_overrides"]
+            _resolve_stage_routing(QUALITY_GATES_STAGE_ID, st["stage_overrides"])
+            if source_stage == QUALITY_GATES_STAGE_ID and QUALITY_GATES_STAGE_ID in st["stage_overrides"]
             else _resolve_role_model("remediation")
         )
         rem_provider = str(rem_default.get("provider") or "openai-codex").strip()
@@ -2381,9 +2215,9 @@ def _execute_remediation_sync(
         if use_codex and rem_thinking not in THINKING_LEVELS:
             rem_thinking = DEFAULT_THINKING
         thinking = rem_thinking
-        threads = int(s1.get("threads") or DEFAULT_THREADS)
-        original_goal = str(s1.get("prompt") or "")
-        _, default_branch = _git_branch_and_base(project_dir, s1)
+        threads = DEFAULT_THREADS
+        original_goal = _format_active_pr_context(active_pr)
+        _, default_branch = _git_branch_and_base(project_dir, active_pr)
         st["remediation_seq"] = int(st.get("remediation_seq") or 0) + 1
         rem_num = st["remediation_seq"]
         rem_id = f"REM-{rem_num}"
@@ -2428,7 +2262,7 @@ def _execute_remediation_sync(
             "error": "",
         }
         st["remediations"] = ([rem_rec] + st["remediations"])[:MAX_REMEDIATION_RECORDS]
-        st["stages"][STAGE2_ID]["active_remediation_id"] = rem_id
+        st["stages"][ORCHESTRATOR_STAGE_ID]["active_remediation_id"] = rem_id
         _save_project_state(orch_dir, st)
 
     if use_codex and not run_script.is_file():
@@ -2442,7 +2276,7 @@ def _execute_remediation_sync(
                     r["finished_utc"] = _utc_now()
                     rem_rec = dict(r)
                     break
-            st["stages"][STAGE2_ID]["active_remediation_id"] = ""
+            st["stages"][ORCHESTRATOR_STAGE_ID]["active_remediation_id"] = ""
             _save_project_state(orch_dir, st)
         return False, rem_rec
 
@@ -2530,6 +2364,8 @@ def _execute_remediation_sync(
                 )
                 with _LOCK:
                     active_ctx["proc"] = proc
+                    if os.name == "nt":
+                        active_ctx["job"] = _WindowsJob(proc)
                     st = _load_project_state(orch_dir)
                     for r in st["remediations"]:
                         if r.get("id") == rem_id:
@@ -2542,7 +2378,12 @@ def _execute_remediation_sync(
                 try:
                     rc = proc.wait(timeout=DEFAULT_REMEDIATION_HARD_MINUTES * 60)
                 except subprocess.TimeoutExpired:
-                    _terminate_pid(proc.pid)
+                    job = active_ctx.get("job")
+                    if job:
+                        job.terminate()
+                        job.wait_empty(timeout=2.0)
+                    else:
+                        _terminate_pid(proc.pid)
                     rc = 124
                     fh.write("\nERROR: Remediation timed out.\n")
         except Exception as exc:
@@ -2551,6 +2392,9 @@ def _execute_remediation_sync(
         finally:
             with _LOCK:
                 active_ctx["proc"] = None
+                job = active_ctx.pop("job", None)
+                if job:
+                    job.close()
         pi_report.write_text(extract_pi_assistant_text_from_file(pi_log), encoding="utf-8")
 
     stopped = bool(active_ctx.get("stop_requested"))
@@ -2562,7 +2406,13 @@ def _execute_remediation_sync(
     pushed = False
     git_note = ""
     if not stopped and rc == 0:
-        commit_sha, pushed, git_note = _commit_and_push_remediation(project_dir, source_stage, pass_number, default_branch)
+        commit_sha, pushed, git_note = _commit_and_push_remediation(
+            project_dir,
+            source_stage,
+            pass_number,
+            default_branch,
+            active_pr=active_pr,
+        )
 
     ok = (not stopped) and (rc == 0)
     with _LOCK:
@@ -2588,7 +2438,7 @@ def _execute_remediation_sync(
                     r["git_note"] = git_note
                 rem_rec = dict(r)
                 break
-        st["stages"][STAGE2_ID]["active_remediation_id"] = ""
+        st["stages"][ORCHESTRATOR_STAGE_ID]["active_remediation_id"] = ""
         _save_project_state(orch_dir, st)
 
     return ok, rem_rec
@@ -2611,7 +2461,7 @@ def _build_release_prompt(
     branch_name: str,
     default_branch: str,
     pr_url: str,
-    plan_filename: str,
+    pr_title: str = "",
     is_resume: bool = False,
     pr_already_merged: bool = False,
 ) -> str:
@@ -2623,16 +2473,16 @@ def _build_release_prompt(
         else ""
     )
     pr_line = f"- Active PR: `{pr_url}`\n" if pr_url else ""
-    plan_line = f"- Source Plan: `{plan_filename}`\n" if plan_filename else ""
+    title_line = f"- PR Title: `{pr_title}`\n" if pr_title else ""
     tag_hint = release_tag or "vX.Y.Z (next patch tag)"
     if pr_already_merged:
         pr_merge_step = (
-            f"2. Stage 1's PR/branch has already been merged deterministically into `{default_branch}`. "
+            f"2. The active PR/branch has already been merged deterministically into `{default_branch}`. "
             f"Confirm you are on `{default_branch}` with the latest merged commits."
         )
     elif pr_url:
         pr_merge_step = (
-            f"2. Merge the Stage 1 PR (`{pr_url}`) into `{default_branch}` using "
+            f"2. Merge the active PR (`{pr_url}`) into `{default_branch}` using "
             f"`gh pr merge {pr_url} --merge --delete-branch` (or `--merge` if branch deletion is managed by GitHub), "
             f"then run `git checkout {default_branch} && git pull origin {default_branch}`."
         )
@@ -2642,7 +2492,7 @@ def _build_release_prompt(
             f"(merge any open PR via `gh pr merge` or merge locally and push `{default_branch}`)."
         )
     return (
-        "You are running as Stage 6 (Release Gate — PR Merge, Build & GitHub Release) in the Persistence Pipeline.\n"
+        "You are running as Stage 5 (Release Gate — PR Merge, Build & GitHub Release) in the Persistence Pipeline.\n"
         "All upstream verification stages (Deterministic Quality Gates, Art Reviewer, and Code Review) have PASSED.\n\n"
         f"{resume_note}"
         "RELEASE CONTEXT:\n"
@@ -2650,9 +2500,9 @@ def _build_release_prompt(
         f"- Active Branch: `{branch_name or 'HEAD'}`\n"
         f"- Default Branch: `{default_branch}`\n"
         f"{pr_line}"
-        f"{plan_line}\n"
+        f"{title_line}\n"
         f"Repository context:\n{git_ctx}\n\n"
-        "STAGE 6 RELEASE INSTRUCTIONS:\n"
+        "STAGE 5 RELEASE INSTRUCTIONS:\n"
         "1. Verify clean git status and run the repository's final verification and release build "
         "(e.g., `tools/verify-all.sh`, Shipping/release build + notices verification if applicable to this repo, or project build/package script).\n"
         f"{pr_merge_step}\n"
@@ -2665,7 +2515,7 @@ def _build_release_prompt(
     )
 
 
-def _ensure_stage1_pr_merged(
+def _ensure_pr_merged(
     project_dir: Path,
     *,
     pr_url: str,
@@ -2673,9 +2523,8 @@ def _ensure_stage1_pr_merged(
     default_branch: str,
     log_path: Path,
 ) -> tuple[bool, bool, str]:
-    """Deterministically verify that Stage 1's PR / feature branch is merged into default_branch.
-    If still open after Stage 6's release agent finishes, merge it automatically via `gh pr merge`
-    (or local git merge when no GitHub PR URL is present).
+    """Deterministically verify that the active PR / feature branch is merged into default_branch.
+    If still open, merge it automatically via `gh pr merge` (or local git merge when no GitHub PR URL is present).
     Returns (ok, merged_verified, note_or_error).
     """
     def _log(msg: str) -> None:
@@ -2686,33 +2535,54 @@ def _ensure_stage1_pr_merged(
             pass
 
     if pr_url:
-        # 1. Check current PR state via gh
-        view_proc = _run_cmd(["gh", "pr", "view", pr_url, "--json", "state"], cwd=project_dir, timeout=45)
-        if view_proc.returncode == 0:
+        gh_bin = shutil.which("gh") or "gh"
+
+        def _gh_pr_is_merged() -> bool:
+            vp = _run_cmd([gh_bin, "pr", "view", pr_url, "--json", "state"], cwd=project_dir, timeout=45)
+            if vp.returncode != 0:
+                return False
             try:
-                info = json.loads(view_proc.stdout or "{}")
-                if str(info.get("state") or "").upper() == "MERGED":
-                    _log(f"Verified PR already MERGED: {pr_url}")
-                    return True, True, "PR already merged."
+                info = json.loads(vp.stdout or "{}")
+                return str(info.get("state") or "").upper() == "MERGED"
             except Exception:
-                pass
+                return False
+
+        # 1. Check current PR state via gh
+        if _gh_pr_is_merged():
+            _log(f"Verified PR already MERGED: {pr_url}")
+            return True, True, "PR already merged."
 
         # 2. PR is still open (or view returned non-merged) -> merge deterministically
-        _log(f"Merging Stage 1 PR into {default_branch}: {pr_url}")
-        merge_proc = _run_cmd(["gh", "pr", "merge", pr_url, "--merge", "--delete-branch"], cwd=project_dir, timeout=90)
-        if merge_proc.returncode != 0:
-            # Retry without --delete-branch in case local checkout blocks branch deletion
-            merge_proc = _run_cmd(["gh", "pr", "merge", pr_url, "--merge"], cwd=project_dir, timeout=90)
-        if merge_proc.returncode != 0:
+        cur_before_p = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=15)
+        cur_before = cur_before_p.stdout.strip() if cur_before_p.returncode == 0 else ""
+        temp_branch = (
+            cur_before
+            if cur_before.startswith("persistence/pr-")
+            else (branch_name if branch_name.startswith("persistence/pr-") else "")
+        )
+        _log(f"Merging active PR into {default_branch}: {pr_url}")
+        merge_proc = _run_cmd([gh_bin, "pr", "merge", pr_url, "--merge", "--delete-branch"], cwd=project_dir, timeout=90)
+        merged_ok = merge_proc.returncode == 0
+        if not merged_ok:
+            # `gh pr merge --delete-branch` can succeed on GitHub and fail locally if another worktree holds the branch
+            if _gh_pr_is_merged():
+                merged_ok = True
+            else:
+                # Retry without --delete-branch in case local checkout/worktree blocks branch deletion
+                merge_proc = _run_cmd([gh_bin, "pr", "merge", pr_url, "--merge"], cwd=project_dir, timeout=90)
+                merged_ok = merge_proc.returncode == 0 or _gh_pr_is_merged()
+        if not merged_ok:
             err = (merge_proc.stderr or merge_proc.stdout or "gh pr merge failed").strip()
             _log(f"ERROR: Failed to merge PR {pr_url}: {err}")
-            return False, False, f"Failed to merge Stage 1 PR ({pr_url}): {err}"
+            return False, False, f"Failed to merge PR ({pr_url}): {err}"
 
         _log(f"Merged PR successfully: {pr_url}")
-        # Best-effort sync local default branch
+        # Best-effort sync local default branch and clean up any temporary persistence/pr-* branch
         try:
-            _run_cmd(["git", "-C", str(project_dir), "checkout", default_branch], cwd=project_dir, timeout=30)
+            co_def = _run_cmd(["git", "-C", str(project_dir), "checkout", default_branch], cwd=project_dir, timeout=30)
             _run_cmd(["git", "-C", str(project_dir), "pull", "--ff-only", "origin", default_branch], cwd=project_dir, timeout=60)
+            if co_def.returncode == 0 and temp_branch:
+                _run_cmd(["git", "-C", str(project_dir), "branch", "-D", temp_branch], cwd=project_dir, timeout=15)
         except Exception:
             pass
         return True, True, f"Merged PR {pr_url} into {default_branch}."
@@ -2772,7 +2642,7 @@ def _execute_release_stage_sync(
     *,
     is_resume: bool = False,
 ) -> tuple[str, str]:
-    """Execute Stage 6 (Release — Build & GitHub Release) via pi-profile orchestrator."""
+    """Execute Stage 5 (Release — PR Merge, Build & GitHub Release) via pi-profile orchestrator."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = f"release-{stamp}-{uuid.uuid4().hex[:6]}"
     run_dir = _state_dir(orch_dir) / "runs" / run_id
@@ -2782,32 +2652,30 @@ def _execute_release_stage_sync(
 
     with _LOCK:
         st = _load_project_state(orch_dir)
-        prev_attempt = int(st["stages"][STAGE6_ID].get("attempt") or 0)
-        routing = _resolve_stage_routing(STAGE6_ID, st["stage_overrides"])
-        s1 = st["stages"][STAGE1_ID]
-        branch_name, default_branch = _git_branch_and_base(project_dir, s1)
-        vb = s1.get("version_bump") if isinstance(s1.get("version_bump"), dict) else {}
-        release_tag = str(vb.get("next_tag") or "")
-        pr_url = str(s1.get("pr_url") or "")
-        plan_filename = str(s1.get("plan_filename") or "")
+        prev_attempt = int(st["stages"][RELEASE_STAGE_ID].get("attempt") or 0)
+        routing = _resolve_stage_routing(RELEASE_STAGE_ID, st["stage_overrides"])
+        active_pr = st.get("active_pr") if isinstance(st.get("active_pr"), dict) else {}
+        branch_name, default_branch = _git_branch_and_base(project_dir, active_pr)
+        pr_url = str(active_pr.get("url") or "")
+        pr_title = str(active_pr.get("title") or "")
+        release_tag = ""
 
-    # If Stage 1 didn't capture a next_tag (e.g. standalone Release run), inspect next-patch-version.sh
-    if not release_tag:
-        _, next_ver_script = get_skill_scripts()
-        if next_ver_script.is_file():
-            try:
-                vp = _run_cmd([_bash(), str(next_ver_script), "-C", str(project_dir)], cwd=project_dir, timeout=30)
-                if vp.returncode == 0:
-                    vinfo = parse_kv_output(vp.stdout)
-                    release_tag = vinfo.get("NEXT_TAG") or ""
-                    if not default_branch and vinfo.get("DEFAULT_BRANCH"):
-                        default_branch = vinfo["DEFAULT_BRANCH"]
-            except Exception:
-                pass
+    # Determine next patch release tag from repo tags/version via next-patch-version.sh
+    _, next_ver_script = get_skill_scripts()
+    if next_ver_script.is_file():
+        try:
+            vp = _run_cmd([_bash(), str(next_ver_script), "-C", str(project_dir)], cwd=project_dir, timeout=30)
+            if vp.returncode == 0:
+                vinfo = parse_kv_output(vp.stdout)
+                release_tag = vinfo.get("NEXT_TAG") or ""
+                if not default_branch and vinfo.get("DEFAULT_BRANCH"):
+                    default_branch = vinfo["DEFAULT_BRANCH"]
+        except Exception:
+            pass
 
     with _LOCK:
         st = _load_project_state(orch_dir)
-        rec = _default_stage_record(STAGE6_ID)
+        rec = _default_stage_record(RELEASE_STAGE_ID)
         rec.update(
             {
                 "status": "running",
@@ -2828,7 +2696,7 @@ def _execute_release_stage_sync(
                 "command_label": f"pi-profile orchestrator ({routing['provider']}/{routing['model']} {routing['thinking']})",
             }
         )
-        st["stages"][STAGE6_ID] = rec
+        st["stages"][RELEASE_STAGE_ID] = rec
         _save_project_state(orch_dir, st)
 
     log_path.write_text(
@@ -2839,11 +2707,11 @@ def _execute_release_stage_sync(
         encoding="utf-8",
     )
 
-    # Step 1: Deterministically merge Stage 1 PR / feature branch into default_branch BEFORE running
+    # Step 1: Deterministically merge the active PR / feature branch into default_branch BEFORE running
     # build, tagging, and GitHub Release so tags/releases are never created on an unmerged branch.
     pr_merged = False
     if pr_url or (branch_name and default_branch and branch_name != default_branch):
-        merge_ok, pr_merged, merge_note = _ensure_stage1_pr_merged(
+        merge_ok, pr_merged, merge_note = _ensure_pr_merged(
             project_dir,
             pr_url=pr_url,
             branch_name=branch_name,
@@ -2854,7 +2722,7 @@ def _execute_release_stage_sync(
             report_path.write_text(f"VERDICT: FAIL\n\n{merge_note}\n", encoding="utf-8")
             with _LOCK:
                 st = _load_project_state(orch_dir)
-                r = st["stages"][STAGE6_ID]
+                r = st["stages"][RELEASE_STAGE_ID]
                 r["pid"] = None
                 r["pid_starttime"] = ""
                 r["exit_code"] = 1
@@ -2873,7 +2741,7 @@ def _execute_release_stage_sync(
             return "FAIL", merge_note
         with _LOCK:
             st = _load_project_state(orch_dir)
-            st["stages"][STAGE6_ID]["pr_merged"] = pr_merged
+            st["stages"][RELEASE_STAGE_ID]["pr_merged"] = pr_merged
             _save_project_state(orch_dir, st)
 
     prompt_text = _build_release_prompt(
@@ -2882,7 +2750,7 @@ def _execute_release_stage_sync(
         branch_name=branch_name,
         default_branch=default_branch,
         pr_url=pr_url,
-        plan_filename=plan_filename,
+        pr_title=pr_title,
         is_resume=is_resume,
         pr_already_merged=pr_merged,
     )
@@ -2928,14 +2796,21 @@ def _execute_release_stage_sync(
             )
             with _LOCK:
                 active_ctx["proc"] = proc
+                if os.name == "nt":
+                    active_ctx["job"] = _WindowsJob(proc)
                 st = _load_project_state(orch_dir)
-                st["stages"][STAGE6_ID]["pid"] = proc.pid
-                st["stages"][STAGE6_ID]["pid_starttime"] = _get_pid_starttime(proc.pid)
+                st["stages"][RELEASE_STAGE_ID]["pid"] = proc.pid
+                st["stages"][RELEASE_STAGE_ID]["pid_starttime"] = _get_pid_starttime(proc.pid)
                 _save_project_state(orch_dir, st)
             try:
                 rc = proc.wait(timeout=RELEASE_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
-                _terminate_pid(proc.pid)
+                job = active_ctx.get("job")
+                if job:
+                    job.terminate()
+                    job.wait_empty(timeout=2.0)
+                else:
+                    _terminate_pid(proc.pid)
                 rc = 124
                 fh.write(f"\nERROR: Release stage timed out after {RELEASE_TIMEOUT_SECONDS}s.\n")
     except Exception as exc:
@@ -2945,6 +2820,9 @@ def _execute_release_stage_sync(
     finally:
         with _LOCK:
             active_ctx["proc"] = None
+            job = active_ctx.pop("job", None)
+            if job:
+                job.close()
 
     stopped = bool(active_ctx.get("stop_requested"))
     assistant_text = extract_pi_assistant_text_from_file(log_path)
@@ -2960,7 +2838,7 @@ def _execute_release_stage_sync(
     parsed_tag, parsed_url = _extract_release_metadata(assistant_text or tail_fallback, fallback_tag=release_tag)
     merge_err = ""
     if not stopped and verdict == "PASS" and not pr_merged and (pr_url or (branch_name and default_branch and branch_name != default_branch)):
-        merge_ok, pr_merged, merge_note = _ensure_stage1_pr_merged(
+        merge_ok, pr_merged, merge_note = _ensure_pr_merged(
             project_dir,
             pr_url=pr_url,
             branch_name=branch_name,
@@ -2984,7 +2862,7 @@ def _execute_release_stage_sync(
 
     with _LOCK:
         st = _load_project_state(orch_dir)
-        r = st["stages"][STAGE6_ID]
+        r = st["stages"][RELEASE_STAGE_ID]
         r["pid"] = None
         r["pid_starttime"] = ""
         r["exit_code"] = rc
@@ -3015,8 +2893,8 @@ def _run_orchestrator_loop_sync(
     *,
     resume: bool = False,
 ) -> None:
-    """Supervise Stage 3 (Quality Gates) -> Stage 4 (Art Reviewer) -> Stage 5 (Code Review),
-    spawning Remediation tasks on any failure, then automatically run Stage 6 (Release)
+    """Supervise Stage 2 (Quality Gates) -> Stage 3 (Art Reviewer) -> Stage 4 (Code Review),
+    spawning Remediation tasks on any failure, then automatically run Stage 5 (Release)
     once all verification stages pass."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = f"orch-{stamp}-{uuid.uuid4().hex[:6]}"
@@ -3027,10 +2905,12 @@ def _run_orchestrator_loop_sync(
 
     start_idx = 0
     resume_directly_to_release = False
+    active_pr_snapshot: dict[str, Any] | None = None
     with _LOCK:
         st = _load_project_state(orch_dir)
-        prev_attempt = int(st["stages"][STAGE2_ID].get("attempt") or 0)
+        prev_attempt = int(st["stages"][ORCHESTRATOR_STAGE_ID].get("attempt") or 0)
         stage_rem_limits = dict(st["stage_remediation_passes"])
+        active_pr_snapshot = dict(st["active_pr"]) if isinstance(st.get("active_pr"), dict) else None
         if resume:
             for idx, sid in enumerate(POST_EXEC_STAGE_IDS):
                 srec = st["stages"][sid]
@@ -3040,12 +2920,12 @@ def _run_orchestrator_loop_sync(
             else:
                 resume_directly_to_release = True
                 start_idx = len(POST_EXEC_STAGE_IDS)
-        first_step = STAGE6_ID if resume_directly_to_release else POST_EXEC_STAGE_IDS[start_idx]
+        first_step = RELEASE_STAGE_ID if resume_directly_to_release else POST_EXEC_STAGE_IDS[start_idx]
         passes_by_stage: dict[str, int] = {sid: 0 for sid in POST_EXEC_STAGE_IDS}
         for sid in POST_EXEC_STAGE_IDS:
             st["stages"][sid]["remediation_passes_used"] = 0
             st["stages"][sid]["remediation_passes_limit"] = stage_rem_limits[sid]
-        rec = _default_stage_record(STAGE2_ID)
+        rec = _default_stage_record(ORCHESTRATOR_STAGE_ID)
         rec.update(
             {
                 "status": "running",
@@ -3061,12 +2941,17 @@ def _run_orchestrator_loop_sync(
                 "active_remediation_id": "",
             }
         )
-        st["stages"][STAGE2_ID] = rec
+        st["stages"][ORCHESTRATOR_STAGE_ID] = rec
         _save_project_state(orch_dir, st)
 
+    pr_banner = (
+        f" for PR #{active_pr_snapshot['number']} ({active_pr_snapshot.get('title') or ''})"
+        if active_pr_snapshot and active_pr_snapshot.get("number")
+        else ""
+    )
     _append_orch_log(
         orch_log,
-        f"Orchestrator {'resumed' if resume else 'started'} at {first_step} "
+        f"Orchestrator {'resumed' if resume else 'started'}{pr_banner} at {first_step} "
         f"(run_id={run_id}, remediation_limits={stage_rem_limits}).",
     )
     stage_idx = start_idx
@@ -3087,7 +2972,7 @@ def _run_orchestrator_loop_sync(
 
         # Optimization: after a non-art remediation (e.g. Code Review fix), skip redundant Art Reviewer
         # LLM re-run if Art Reviewer already passed/skipped in this run and no art/UI files changed since.
-        if sid == STAGE4_ID and art_passed_head:
+        if sid == ART_REVIEWER_STAGE_ID and art_passed_head:
             changed_since_art = _git_changed_files_since(project_dir, art_passed_head)
             if changed_since_art is not None and not _touches_art_or_ui_files(changed_since_art):
                 _append_orch_log(
@@ -3101,13 +2986,13 @@ def _run_orchestrator_loop_sync(
         with _LOCK:
             st = _load_project_state(orch_dir)
             stage_rem_limits = dict(st["stage_remediation_passes"])
-            st["stages"][STAGE2_ID]["current_step"] = sid
-            st["stages"][STAGE2_ID]["remediation_passes_used"] = sum(passes_by_stage.values())
-            st["stages"][STAGE2_ID]["remediation_passes_by_stage"] = dict(passes_by_stage)
+            st["stages"][ORCHESTRATOR_STAGE_ID]["current_step"] = sid
+            st["stages"][ORCHESTRATOR_STAGE_ID]["remediation_passes_used"] = sum(passes_by_stage.values())
+            st["stages"][ORCHESTRATOR_STAGE_ID]["remediation_passes_by_stage"] = dict(passes_by_stage)
             _save_project_state(orch_dir, st)
 
         _append_orch_log(orch_log, f"Running {STAGE_SPEC_BY_ID[sid]['name']} ({sid})...")
-        if sid == STAGE3_ID:
+        if sid == QUALITY_GATES_STAGE_ID:
             verdict, findings = _execute_quality_gates_sync(project_id, project_dir, orch_dir, active_ctx)
         else:
             verdict, findings = _execute_review_stage_sync(sid, project_id, project_dir, orch_dir, active_ctx)
@@ -3119,7 +3004,7 @@ def _run_orchestrator_loop_sync(
             break
 
         if _verdict_passed(verdict):
-            if sid == STAGE4_ID:
+            if sid == ART_REVIEWER_STAGE_ID:
                 art_passed_head = _git_head_sha(project_dir)
                 art_passed_verdict = verdict
             stage_idx += 1
@@ -3140,9 +3025,9 @@ def _run_orchestrator_loop_sync(
         with _LOCK:
             st = _load_project_state(orch_dir)
             st["stages"][sid]["remediation_passes_used"] = stage_pass_num
-            st["stages"][STAGE2_ID]["current_step"] = f"remediation:{sid}"
-            st["stages"][STAGE2_ID]["remediation_passes_used"] = sum(passes_by_stage.values())
-            st["stages"][STAGE2_ID]["remediation_passes_by_stage"] = dict(passes_by_stage)
+            st["stages"][ORCHESTRATOR_STAGE_ID]["current_step"] = f"remediation:{sid}"
+            st["stages"][ORCHESTRATOR_STAGE_ID]["remediation_passes_used"] = sum(passes_by_stage.values())
+            st["stages"][ORCHESTRATOR_STAGE_ID]["remediation_passes_by_stage"] = dict(passes_by_stage)
             _save_project_state(orch_dir, st)
 
         rem_ok, rem_rec = _execute_remediation_sync(
@@ -3182,13 +3067,13 @@ def _run_orchestrator_loop_sync(
         _append_orch_log(orch_log, "Remediation succeeded -> re-verifying from Deterministic Quality Gates.")
         stage_idx = 0
 
-    # Once Quality Gates, Art Reviewer, and Code Review ALL check out -> run Stage 6 (Release)
+    # Once Quality Gates, Art Reviewer, and Code Review ALL check out -> run Stage 5 (Release)
     if final_status == "completed" and not active_ctx.get("stop_requested"):
         with _LOCK:
             st = _load_project_state(orch_dir)
-            st["stages"][STAGE2_ID]["current_step"] = STAGE6_ID
+            st["stages"][ORCHESTRATOR_STAGE_ID]["current_step"] = RELEASE_STAGE_ID
             _save_project_state(orch_dir, st)
-        _append_orch_log(orch_log, "All verification stages passed -> running Stage 6 (Release: Build & GitHub Release)...")
+        _append_orch_log(orch_log, "All verification stages passed -> running Stage 5 (Release: PR Merge, Build & GitHub Release)...")
         rel_verdict, rel_summary = _execute_release_stage_sync(
             project_id,
             project_dir,
@@ -3196,7 +3081,7 @@ def _run_orchestrator_loop_sync(
             active_ctx,
             is_resume=resume_directly_to_release,
         )
-        _append_orch_log(orch_log, f"Stage {STAGE6_ID} finished with verdict={rel_verdict}.")
+        _append_orch_log(orch_log, f"Stage {RELEASE_STAGE_ID} finished with verdict={rel_verdict}.")
         if active_ctx.get("stop_requested") or rel_verdict == "STOPPED":
             final_status = "stopped"
             final_verdict = "STOPPED"
@@ -3206,7 +3091,7 @@ def _run_orchestrator_loop_sync(
             final_error = f"Release stage failed: {rel_summary[:400]}"
 
     summary_msg = (
-        "All verification stages passed and Release (build & GitHub Release) completed."
+        "All verification stages passed and Release (PR merge, build & GitHub Release) completed."
         if final_status == "completed"
         else (final_error or "Orchestrator stopped by user.")
     )
@@ -3221,9 +3106,10 @@ def _run_orchestrator_loop_sync(
         encoding="utf-8",
     )
 
+    final_sha = _git_head_sha(project_dir)
     with _LOCK:
         st = _load_project_state(orch_dir)
-        r = st["stages"][STAGE2_ID]
+        r = st["stages"][ORCHESTRATOR_STAGE_ID]
         r["status"] = final_status
         r["verdict"] = final_verdict
         r["exit_code"] = 0 if final_status == "completed" else 1
@@ -3235,364 +3121,272 @@ def _run_orchestrator_loop_sync(
         r["finished_utc"] = _utc_now()
         if r.get("started_epoch"):
             r["elapsed_seconds"] = max(0, int(time.time() - float(r["started_epoch"])))
+        if active_pr_snapshot and active_pr_snapshot.get("number"):
+            pr_key = str(active_pr_snapshot["number"])
+            proc_entry = dict(st["processed_prs"].get(pr_key) or {})
+            proc_entry.update(
+                {
+                    "number": int(active_pr_snapshot["number"]),
+                    "title": str(active_pr_snapshot.get("title") or ""),
+                    "url": str(active_pr_snapshot.get("url") or ""),
+                    "head_sha": str(proc_entry.get("head_sha") or active_pr_snapshot.get("head_sha") or ""),
+                    "final_head_sha": final_sha or str(active_pr_snapshot.get("head_sha") or ""),
+                    "status": final_status,
+                    "verdict": final_verdict,
+                    "finished_utc": _utc_now(),
+                }
+            )
+            st["processed_prs"][pr_key] = proc_entry
         st["runs"] = ([_archive_run_entry(r)] + st["runs"])[:MAX_HISTORY_RUNS]
         _save_project_state(orch_dir, st)
 
 
-def _stage1_worker(
-    project_id: str,
-    project_dir: Path,
-    orch_dir: Path,
-    run_id: str,
-    next_ver_script: Path,
-    cmd: list[str],
-    prompt_text: str,
-    active_ctx: dict[str, Any],
-    *,
-    is_resume: bool = False,
-    prior_pr_url: str = "",
-    prior_pr_draft: bool = False,
-    prior_version_bump: dict[str, Any] | None = None,
-) -> None:
-    returncode, kv, stderr_text = _invoke_codex(cmd, project_dir, orch_dir, active_ctx, run_id=run_id)
-
-    run_log_dir: Path | None = None
-    with _LOCK:
-        st = _load_project_state(orch_dir)
-        rec = st["stages"][STAGE1_ID]
-        if rec.get("run_id") != run_id:
-            return
-
-        rec["pid"] = None
-        rec["pid_starttime"] = ""
-        rec["exit_code"] = returncode
-        run_log_dir = Path(rec["run_log_dir"]) if rec.get("run_log_dir") else None
-        found_raw, found_last = _discover_run_files(run_log_dir)
-
-        raw_log_path = kv.get("RAW_LOG_FILE") or (str(found_raw) if found_raw else rec.get("raw_log_path") or "")
-        last_msg_path = kv.get("LAST_MESSAGE_FILE") or (str(found_last) if found_last else rec.get("last_message_path") or "")
-        rec["raw_log_path"] = raw_log_path
-        rec["last_message_path"] = last_msg_path
-
-        reported_session = kv.get("SESSION_ID") or _extract_session_id_from_log(Path(raw_log_path) if raw_log_path else None)
-        session_id = reported_session or rec.get("session_id") or ""
-        if is_resume and rec.get("session_id") and rec.get("session_id") != session_id:
-            kv.pop("STATUS", None)
-            stderr_text = "Native resume returned a different Codex session; no changes published."
-        else:
-            rec["session_id"] = session_id
-
-        if re.fullmatch(r"[0-9]{1,12}", kv.get("ELAPSED_SECONDS", "")):
-            rec["elapsed_seconds"] = int(kv["ELAPSED_SECONDS"])
-        elif rec.get("started_epoch"):
-            rec["elapsed_seconds"] = max(0, int(time.time() - float(rec["started_epoch"])))
-
-        stopped = active_ctx.get("stop_requested")
-        # A CLI launch/configuration error is not evidence of partial work.
-        # Never scoop up unrelated dirty files into a draft PR on that path.
-        if kv.get("STATUS") == "error" and not reported_session:
-            kv.pop("STATUS", None)
-            stderr_text = stderr_text or "Codex exited without starting a session. Check the raw log."
-        if stopped or not kv.get("STATUS"):
-            rec.update(status="stopped" if stopped else "failed", verdict="STOPPED" if stopped else "FAIL",
-                       codex_status="stopped" if stopped else "error", finished_utc=_utc_now(),
-                       error="" if stopped else stderr_text[:2000],
-                       pr_skipped_reason="Run stopped by user." if stopped else "No verified Codex result; skipped PR creation.")
-            st["runs"] = ([_archive_run_entry(rec)] + st["runs"])[:MAX_HISTORY_RUNS]
-            _save_project_state(orch_dir, st)
-            return
-
-        codex_status = kv["STATUS"]
-        rec["codex_status"] = codex_status
-        if codex_status == "error" and stderr_text.strip() and not rec.get("error"):
-            rec["error"] = stderr_text.strip()[:2000]
-
-        rec["status"] = "post_processing"
-        _save_project_state(orch_dir, st)
-
-    last_message_text = _safe_read_text(Path(last_msg_path) if last_msg_path else None)
-    pr_outcome = run_post_codex_pr_automation(
-        project_dir=project_dir,
-        next_version_script=next_ver_script,
-        prompt=prompt_text,
-        codex_status=codex_status,
-        session_id=session_id,
-        last_message=last_message_text,
-        raw_log_path=raw_log_path,
-        is_resume=is_resume,
-        prior_pr_url=prior_pr_url,
-        prior_pr_draft=prior_pr_draft,
-        prior_version_bump=prior_version_bump,
-        run_log_dir=run_log_dir,
-    )
-
-    should_auto_orchestrate = False
-    with _LOCK:
-        st = _load_project_state(orch_dir)
-        rec = st["stages"][STAGE1_ID]
-        if rec.get("run_id") == run_id:
-            rec["version_bump"] = pr_outcome.get("version_bump")
-            rec["pr_url"] = pr_outcome.get("pr_url") or ""
-            rec["pr_draft"] = bool(pr_outcome.get("pr_draft"))
-            rec["pr_skipped_reason"] = pr_outcome.get("pr_skipped_reason") or ""
-            rec["pr_error"] = pr_outcome.get("pr_error") or ""
-            if active_ctx.get("stop_requested"):
-                rec.update(status="stopped", verdict="STOPPED")
-            elif codex_status == "ok":
-                rec["status"] = "completed"
-                rec["verdict"] = "PASS"
-                # Auto-handoff to Orchestrator is the only mode (always runs after Stage 1 completes)
-                should_auto_orchestrate = not bool(active_ctx.get("stop_requested"))
-            elif codex_status == "timeout":
-                rec["status"] = "timeout"
-                rec["verdict"] = "FAIL"
-            else:
-                rec["status"] = "failed"
-                rec["verdict"] = "FAIL"
-            rec["finished_utc"] = _utc_now()
-            if rec.get("started_epoch"):
-                rec["elapsed_seconds"] = max(rec.get("elapsed_seconds") or 0, int(time.time() - float(rec["started_epoch"])))
-            st["runs"] = ([_archive_run_entry(rec)] + st["runs"])[:MAX_HISTORY_RUNS]
-            _save_project_state(orch_dir, st)
-
-    if should_auto_orchestrate and not active_ctx.get("stop_requested"):
-        active_ctx["stage_id"] = STAGE2_ID
-        _run_orchestrator_loop_sync(project_id, project_dir, orch_dir, active_ctx)
-
-
-def _sanitize_plan_filename(raw_name: str) -> str:
-    base = Path(str(raw_name or "plan.md")).name.strip()
-    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base)
-    if not cleaned or cleaned in (".", ".."):
-        return "plan.md"
-    return cleaned[:120]
-
-
-def start_stage1(
+def activate_pr(
     project: dict[str, Any],
+    pr: dict[str, Any],
     *,
-    prompt: str = "",
-    plan_filename: str = "",
-    plan_content: str = "",
-    thinking: str = DEFAULT_THINKING,
-    threads: int | str = DEFAULT_THREADS,
-    provider: str = "",
-    model: str = "",
-    is_resume: bool = False,
+    source: str = "auto",
+    force: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    """Grab an open [PERSISTENCE] pull request, check out its branch, and immediately activate Orchestrator."""
     project_id = str(project.get("id") or "")
     if not project.get("local_cloned", True) or not project.get("path"):
-        return 400, {"error": "Project is not cloned locally. Clone it first before running Persistence Stage 1."}
+        return 400, {"error": "Project is not cloned locally. Clone it first before activating a PR."}
 
     project_dir = Path(project["path"])
     orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else (project_dir / ".orchestrator")
     if not project_dir.is_dir():
         return 400, {"error": f"Project directory does not exist: {project_dir}"}
 
-    raw_plan = str(plan_content if plan_content else prompt or "").lstrip("\ufeff")
-    plan_clean = raw_plan.strip()
-    if not plan_clean:
-        return 400, {"error": "Upload a plan.md file before starting Stage 1."}
-    plan_bytes = len(raw_plan.encode("utf-8"))
-    if plan_bytes > MAX_PLAN_BYTES:
-        return 400, {"error": f"Uploaded plan exceeds 1 MB limit ({plan_bytes} bytes)."}
-    safe_plan_name = _sanitize_plan_filename(plan_filename or "plan.md")
-
-    # Stage 1 thinking is permanently pinned to persistent
-    thinking_clean = DEFAULT_THINKING
-
-    try:
-        threads_int = int(threads)
-    except (TypeError, ValueError):
-        return 400, {"error": f"Invalid thread count: {threads}. Expected integer between {MIN_THREADS} and {MAX_THREADS}."}
-    if threads_int < MIN_THREADS or threads_int > MAX_THREADS:
-        return 400, {"error": f"Thread count must be between {MIN_THREADS} and {MAX_THREADS}."}
-
-    run_script, next_ver_script = get_skill_scripts()
-    if not run_script.is_file():
-        return 500, {"error": f"Skill runner script not found: {run_script}"}
+    pr_num = int(pr.get("number") or 0)
+    pr_title = str(pr.get("title") or "").strip()
+    if pr_num <= 0:
+        return 400, {"error": "Invalid pull request number."}
+    if not force and not is_persistence_pr_title(pr_title):
+        return 400, {"error": f"PR #{pr_num} title does not contain {PR_TITLE_MARKER}."}
 
     root = codex_guard.workspace_root(project_dir).resolve()
+    active_ctx: dict[str, Any] = {
+        "stage_id": ORCHESTRATOR_STAGE_ID,
+        "run_id": f"pr-{pr_num}-{uuid.uuid4().hex[:6]}",
+        "proc": None,
+        "stop_requested": False,
+        "starting": True,
+        "thread": None,
+    }
+
+    ownership: ExitStack | None = None
     with _LOCK, ExitStack() as startup:
-        # Serialize admission across project aliases and monitor processes before
-        # checking out branches, writing plans or replacing a resumable record.
-        if startup.enter_context(codex_guard.lease(root, "stage1")) is None or codex_guard.busy(root):
-            return 409, {"error": "Codex is already running in this workspace. Wait for it to finish before retrying."}
+        if startup.enter_context(codex_guard.lease(root, "pipeline")) is None or codex_guard.busy(root):
+            return 409, {"error": "Codex or Persistence pipeline is already running in this workspace."}
         st = _load_project_state(orch_dir)
         st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
         busy, busy_stage = _is_project_busy_locked(project_id, st, project_dir=project_dir, check_pipeline_lease=False)
         if busy:
-            return 409, {"error": f"Persistence pipeline is already running ({busy_stage}). Stop it first before starting a new run."}
+            return 409, {"error": f"Persistence pipeline is already running ({busy_stage})."}
+        if not force and _pr_already_processed(st, pr):
+            return 200, {"ok": True, "skipped": True, "reason": f"PR #{pr_num} revision already processed."}
+        _ACTIVE_RUNS[project_id] = active_ctx
+        ownership = startup.pop_all()
 
-        # Stage 1 is permanently pinned to openai-codex / gpt-6.3-astra / persistent
-        st["stage_overrides"].pop(STAGE1_ID, None)
-        prev_s1 = st["stages"][STAGE1_ID]
-        prev_attempt = int(prev_s1.get("attempt") or 0) if is_resume else 0
-        prior_session_id = str(prev_s1.get("session_id") or "").strip() if is_resume else ""
-        if prior_session_id and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", prior_session_id):
-            return 400, {"error": "Invalid saved Codex session ID; refusing to resume a different session."}
-        prior_pr_url = str(prev_s1.get("pr_url") or "") if is_resume else ""
-        prior_pr_draft = bool(prev_s1.get("pr_draft")) if is_resume else False
-        prior_version_bump = dict(prev_s1["version_bump"]) if (is_resume and isinstance(prev_s1.get("version_bump"), dict)) else None
+    # Fetch and check out the PR branch outside _LOCK while holding the pipeline lease + _ACTIVE_RUNS slot
+    co_ok, checked_out_branch, co_err = _checkout_pr_branch(project_dir, pr)
+    if not co_ok:
+        with _LOCK:
+            if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                _ACTIVE_RUNS.pop(project_id, None)
+            watch_entry = dict(_PR_WATCH_STATUS.get(project_id) or {})
+            watch_entry["last_error"] = co_err
+            _PR_WATCH_STATUS[project_id] = watch_entry
+            if ownership is not None:
+                ownership.close()
+        return 400, {"error": co_err}
 
-        # On fresh Stage 1 start (not resume), if repo is cleanly sitting on a stale feature branch,
-        # switch back to default_branch so we never branch new work off an unrelated prior branch.
-        if not is_resume:
-            cur_br, def_br = _git_branch_and_base(project_dir)
-            if cur_br and def_br and cur_br != def_br:
-                porcelain_pre = _run_cmd(
-                    ["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"],
-                    cwd=project_dir,
-                    timeout=15,
-                )
-                if porcelain_pre.returncode == 0 and not porcelain_pre.stdout.strip():
-                    has_def = _run_cmd(
-                        ["git", "-C", str(project_dir), "rev-parse", "--verify", f"refs/heads/{def_br}"],
-                        cwd=project_dir,
-                        timeout=10,
-                    )
-                    if has_def.returncode == 0:
-                        _run_cmd(["git", "-C", str(project_dir), "checkout", def_br], cwd=project_dir, timeout=30)
+    grabbed_utc = _utc_now()
+    remote_head_branch = str(pr.get("head_branch") or "").strip()
+    active_pr_record: dict[str, Any] = {
+        "number": pr_num,
+        "title": pr_title,
+        "body": str(pr.get("body") or "")[:32000],
+        "url": str(pr.get("url") or "").strip(),
+        "head_branch": remote_head_branch or checked_out_branch,
+        "local_branch": checked_out_branch or remote_head_branch,
+        "base_branch": str(pr.get("base_branch") or "main").strip() or "main",
+        "head_sha": str(pr.get("head_sha") or "").strip() or _git_head_sha(project_dir),
+        "author": str(pr.get("author") or "").strip(),
+        "is_draft": bool(pr.get("is_draft")),
+        "grabbed_utc": grabbed_utc,
+        "source": source,
+    }
 
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        run_id = f"pers-{stamp}-{uuid.uuid4().hex[:6]}"
-        run_log_dir = _state_dir(orch_dir) / "runs" / run_id
-        run_log_dir.mkdir(parents=True, exist_ok=True)
-
-        plan_file_path = run_log_dir / ("plan.md" if safe_plan_name.lower() == "prompt.md" else safe_plan_name)
-        plan_file_path.write_text(plan_clean + "\n", encoding="utf-8", newline="\n")
-
-        structured_prompt = build_codex_persistent_prompt(
-            plan_clean,
-            plan_filename=safe_plan_name,
-            is_resume=is_resume,
-            prior_session_id=prior_session_id,
-        )
-        prompt_path = run_log_dir / "prompt.md"
-        prompt_path.write_text(structured_prompt, encoding="utf-8", newline="\n")
-
-        s1_provider = "openai-codex"
-        s1_model = DEFAULT_MODEL
-        prompt_budget_min = parse_prompt_time_budget_minutes(plan_clean)
-        hard_timeout_arg = f"{prompt_budget_min + 5}m" if prompt_budget_min else "0"
-
-        cmd = [
-            _bash(),
-            str(run_script),
-            "--cd",
-            str(project_dir),
-            "--model",
-            s1_model,
-            "--effort",
-            thinking_clean,
-            "--threads",
-            str(threads_int),
-            "--sandbox",
-            DEFAULT_SANDBOX,
-            "--timeout",
-            hard_timeout_arg,
-            "--prompt-file",
-            str(prompt_path),
-            "--log-dir",
-            str(run_log_dir),
-        ]
-        if prior_session_id:
-            if _script_supports_resume_session(run_script):
-                cmd.extend(["--resume-session", prior_session_id])
-            else:
-                # Original wrappers forward everything after -- to codex exec
-                # and append '-' for stdin. Never select a global --last session.
-                cmd.extend(["--", "resume", prior_session_id])
-
-        rec = _default_stage_record(STAGE1_ID)
-        rec.update(
-            {
-                "status": "running",
-                "attempt": prev_attempt + 1,
-                "run_id": run_id,
-                "workspace_root": str(root),
-                "monitor_pid": os.getpid(),
-                "monitor_starttime": _get_pid_starttime(os.getpid()),
-                "session_id": prior_session_id,
-                "pr_url": prior_pr_url,
-                "pr_draft": prior_pr_draft,
-                "version_bump": prior_version_bump,
-                "prompt": plan_clean,
-                "plan_filename": safe_plan_name,
-                "plan_size_bytes": plan_bytes,
-                "plan_path": str(plan_file_path),
-                "provider": s1_provider,
-                "model": s1_model,
-                "thinking": thinking_clean,
-                "threads": threads_int,
-                "sandbox": DEFAULT_SANDBOX,
-                "started_utc": _utc_now(),
-                "started_epoch": time.time(),
-                "run_log_dir": str(run_log_dir),
-                "prompt_path": str(prompt_path),
-            }
-        )
-        st["stages"][STAGE1_ID] = rec
+    with _LOCK:
+        st = _load_project_state(orch_dir)
+        st["workspace_root"] = str(root)
+        st["active_pr"] = active_pr_record
+        # Reset pipeline stages cleanly for the newly grabbed PR while preserving settings & model overrides
+        for sid in STAGE_IDS:
+            fresh = _default_stage_record(sid)
+            if sid in POST_EXEC_STAGE_IDS:
+                fresh["remediation_passes_limit"] = st["stage_remediation_passes"][sid]
+            st["stages"][sid] = fresh
+        st["processed_prs"][str(pr_num)] = {
+            "number": pr_num,
+            "title": pr_title,
+            "url": active_pr_record["url"],
+            "head_sha": active_pr_record["head_sha"],
+            "final_head_sha": active_pr_record["head_sha"],
+            "status": "running",
+            "verdict": "",
+            "grabbed_utc": grabbed_utc,
+        }
         _save_project_state(orch_dir, st)
 
-        active_ctx: dict[str, Any] = {
-            "stage_id": STAGE1_ID,
-            "run_id": run_id,
-            "proc": None,
-            "stop_requested": False,
-            "thread": None,
-        }
+        watch_entry = dict(_PR_WATCH_STATUS.get(project_id) or {})
+        watch_entry["last_error"] = ""
+        _PR_WATCH_STATUS[project_id] = watch_entry
 
-        def fail_worker(exc: Exception) -> None:
-            state = _load_project_state(orch_dir)
-            record = state["stages"][active_ctx["stage_id"]]
-            if active_ctx["stage_id"] == STAGE1_ID and record.get("run_id") != run_id:
-                return
-            record.update(status="failed", verdict="FAIL", pid=None, pid_starttime="", finished_utc=_utc_now(),
-                          error=f"Persistence worker failed: {exc}"[:2000])
-            if record.get("exit_code") is None:
-                record["exit_code"] = 1
-            state["runs"] = ([_archive_run_entry(record)] + state["runs"])[:MAX_HISTORY_RUNS]
-            _save_project_state(orch_dir, state)
-
-        def run() -> None:
+        def _runner() -> None:
             try:
-                _stage1_worker(project_id, project_dir, orch_dir, run_id, next_ver_script, cmd, plan_clean, active_ctx,
-                               is_resume=is_resume, prior_pr_url=prior_pr_url, prior_pr_draft=prior_pr_draft,
-                               prior_version_bump=prior_version_bump)
-            except Exception as exc:
-                with _LOCK:
-                    fail_worker(exc)
+                _run_orchestrator_loop_sync(project_id, project_dir, orch_dir, active_ctx, resume=False)
             finally:
                 with _LOCK:
                     if _ACTIVE_RUNS.get(project_id) is active_ctx:
                         _ACTIVE_RUNS.pop(project_id, None)
-                    ownership.close()
+                    if ownership is not None:
+                        ownership.close()
 
-        worker = threading.Thread(target=run, name=f"persistence-stage1-{run_id}", daemon=True)
+        worker = threading.Thread(target=_runner, name=f"persistence-pr-{pr_num}", daemon=True)
         active_ctx["thread"] = worker
-        _ACTIVE_RUNS[project_id] = active_ctx
-        ownership = startup.pop_all()
+        active_ctx["starting"] = False
         try:
             worker.start()
         except Exception as exc:
-            ownership.close()
-            _ACTIVE_RUNS.pop(project_id, None)
-            fail_worker(exc)
-            return 500, {"error": f"Could not start Stage 1: {exc}"}
+            if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                _ACTIVE_RUNS.pop(project_id, None)
+            if ownership is not None:
+                ownership.close()
+            return 500, {"error": f"Could not activate PR #{pr_num}: {exc}"}
 
-    return 200, {"ok": True, "state": get_persistence_state(project)}
+    return 200, {
+        "ok": True,
+        "activated_pr": active_pr_record,
+        "state": get_persistence_state(project),
+    }
+
+
+def poll_project_prs(
+    project: dict[str, Any],
+    *,
+    auto_activate: bool = True,
+) -> dict[str, Any]:
+    """Poll open pull requests for a single project; auto-grab and activate the first matching [PERSISTENCE] PR."""
+    project_id = str(project.get("id") or "")
+    checked_utc = _utc_now()
+    if not project.get("local_cloned", True) or not project.get("path"):
+        return {
+            "project": project_id,
+            "checked_utc": checked_utc,
+            "open_matching_prs": [],
+            "activated_pr": None,
+            "error": "",
+        }
+    project_dir = Path(project["path"])
+    if not project_dir.is_dir():
+        return {
+            "project": project_id,
+            "checked_utc": checked_utc,
+            "open_matching_prs": [],
+            "activated_pr": None,
+            "error": "",
+        }
+    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else (project_dir / ".orchestrator")
+
+    matches, err = list_open_persistence_prs(project)
+    with _LOCK:
+        _PR_WATCH_STATUS[project_id] = {
+            "last_checked_utc": checked_utc,
+            "last_error": err,
+            "open_matching_prs": [dict(m) for m in matches],
+        }
+
+    activated_pr: dict[str, Any] | None = None
+    activation_err = err
+    if auto_activate and not err and matches:
+        with _LOCK:
+            st = _load_project_state(orch_dir)
+            st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
+            busy, _ = _is_project_busy_locked(project_id, st, project_dir=project_dir)
+        if not busy:
+            for candidate in matches:
+                if candidate.get("is_draft"):
+                    continue
+                with _LOCK:
+                    st_check = _load_project_state(orch_dir)
+                    already_done = _pr_already_processed(st_check, candidate)
+                if already_done:
+                    continue
+                code, resp = activate_pr(project, candidate, source="auto", force=False)
+                if code == 200 and resp.get("activated_pr"):
+                    activated_pr = resp["activated_pr"]
+                    break
+                if code == 409:
+                    break
+                if code >= 400 and resp.get("error"):
+                    activation_err = str(resp["error"])
+                    break
+
+    return {
+        "project": project_id,
+        "checked_utc": checked_utc,
+        "open_matching_prs": matches,
+        "activated_pr": activated_pr,
+        "error": activation_err,
+    }
+
+
+def poll_and_activate_projects(projects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Poll all locally cloned projects for open [PERSISTENCE] PRs and immediately activate matching PRs."""
+    events: list[dict[str, Any]] = []
+    for proj in projects:
+        if not proj.get("local_cloned", True) or not proj.get("path"):
+            continue
+        res = poll_project_prs(proj, auto_activate=True)
+        if res.get("activated_pr"):
+            events.append(res)
+    return events
+
+
+def activate_pr_by_number(
+    project: dict[str, Any],
+    pr_number: int,
+    *,
+    force: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    """Find an open PR by number (from cache or fresh gh poll) and immediately activate it."""
+    if pr_number <= 0:
+        return 400, {"error": f"Invalid pr_number: {pr_number}"}
+    matches, err = list_open_persistence_prs(project)
+    project_id = str(project.get("id") or "")
+    if not err:
+        with _LOCK:
+            _PR_WATCH_STATUS[project_id] = {
+                "last_checked_utc": _utc_now(),
+                "last_error": "",
+                "open_matching_prs": [dict(m) for m in matches],
+            }
+    target = next((m for m in matches if int(m.get("number") or 0) == pr_number), None)
+    if target is None:
+        if err:
+            return 502, {"error": err}
+        return 404, {"error": f"No open {PR_TITLE_MARKER} pull request #{pr_number} found."}
+    return activate_pr(project, target, source="manual", force=force)
 
 
 def start_stage(
     project: dict[str, Any],
     *,
     stage_id: str,
-    prompt: str = "",
-    plan_filename: str = "",
-    plan_content: str = "",
     thinking: str = "",
-    threads: int | str = DEFAULT_THREADS,
     provider: str = "",
     model: str = "",
     resume: bool = False,
@@ -3600,18 +3394,6 @@ def start_stage(
     sid = str(stage_id or "").strip().lower()
     if sid not in STAGE_SPEC_BY_ID:
         return 400, {"error": f"Unknown Persistence stage: {stage_id}"}
-    if sid == STAGE1_ID:
-        if resume:
-            return resume_stage(project, stage_id=STAGE1_ID, threads=threads)
-        return start_stage1(
-            project,
-            prompt=prompt,
-            plan_filename=plan_filename,
-            plan_content=plan_content,
-            threads=threads,
-            provider=provider,
-            model=model,
-        )
 
     project_id = str(project.get("id") or "")
     if not project.get("local_cloned", True) or not project.get("path"):
@@ -3623,7 +3405,7 @@ def start_stage(
 
     root = codex_guard.workspace_root(project_dir).resolve()
     with _LOCK, ExitStack() as startup:
-        if startup.enter_context(codex_guard.lease(root, "stage1")) is None or codex_guard.busy(root):
+        if startup.enter_context(codex_guard.lease(root, "pipeline")) is None or codex_guard.busy(root):
             return 409, {"error": "Codex or Persistence pipeline is already running in this workspace. Wait for it to finish before retrying."}
         st = _load_project_state(orch_dir)
         st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
@@ -3631,17 +3413,18 @@ def start_stage(
         if busy:
             return 409, {"error": f"Persistence pipeline is already running ({busy_stage}). Stop it first."}
 
-        if sid == STAGE6_ID:
+        if sid == RELEASE_STAGE_ID:
             prereq_ok, missing = _check_release_prerequisites(st)
             if not prereq_ok:
                 return 400, {
                     "error": f"Cannot start Release stage until all verification stages pass. Pending/failed: {', '.join(missing)}."
                 }
 
+        st["workspace_root"] = str(root)
         prov_clean = str(provider or "").strip()
         mod_clean = str(model or "").strip()
         think_clean = str(thinking or "").strip().lower()
-        if sid != STAGE2_ID and (prov_clean or mod_clean or think_clean):
+        if sid != ORCHESTRATOR_STAGE_ID and (prov_clean or mod_clean or think_clean):
             if think_clean and think_clean not in PERSISTENCE_VALID_THINKING_LEVELS:
                 return 400, {"error": f"Invalid thinking level '{think_clean}' for {sid}."}
             base = _resolve_role_model(_default_role_for_stage(sid))
@@ -3659,10 +3442,9 @@ def start_stage(
             ):
                 if sid in st["stage_overrides"]:
                     st["stage_overrides"].pop(sid, None)
-                    _save_project_state(orch_dir, st)
             else:
                 st["stage_overrides"][sid] = cur_ov
-                _save_project_state(orch_dir, st)
+        _save_project_state(orch_dir, st)
 
         active_ctx: dict[str, Any] = {
             "stage_id": sid,
@@ -3674,11 +3456,11 @@ def start_stage(
 
         def _runner() -> None:
             try:
-                if sid == STAGE2_ID:
+                if sid == ORCHESTRATOR_STAGE_ID:
                     _run_orchestrator_loop_sync(project_id, project_dir, orch_dir, active_ctx, resume=resume)
-                elif sid == STAGE3_ID:
+                elif sid == QUALITY_GATES_STAGE_ID:
                     _execute_quality_gates_sync(project_id, project_dir, orch_dir, active_ctx)
-                elif sid == STAGE6_ID:
+                elif sid == RELEASE_STAGE_ID:
                     _execute_release_stage_sync(project_id, project_dir, orch_dir, active_ctx, is_resume=resume)
                 else:
                     _execute_review_stage_sync(sid, project_id, project_dir, orch_dir, active_ctx)
@@ -3709,34 +3491,10 @@ def resume_stage(
     provider: str = "",
     model: str = "",
     thinking: str = "",
-    threads: int | str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     sid = str(stage_id or "").strip().lower()
     if sid not in STAGE_SPEC_BY_ID:
         return 400, {"error": f"Unknown Persistence stage: {stage_id}"}
-
-    if sid == STAGE1_ID:
-        orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
-        if orch_dir is None:
-            return 400, {"error": "Project is not cloned locally."}
-        with _LOCK:
-            st = _load_project_state(orch_dir)
-            s1 = st["stages"][STAGE1_ID]
-            saved_plan_path = Path(s1["plan_path"]) if s1.get("plan_path") else None
-            plan_text = str(s1.get("prompt") or "")
-            if not plan_text and saved_plan_path:
-                plan_text = _safe_read_text(saved_plan_path, max_bytes=MAX_PLAN_BYTES)
-            plan_name = str(s1.get("plan_filename") or "plan.md")
-            eff_threads = threads if threads not in (None, "") else int(s1.get("threads") or DEFAULT_THREADS)
-        if not plan_text.strip():
-            return 400, {"error": "No previous Stage 1 plan found to resume. Upload a plan.md and click Start."}
-        return start_stage1(
-            project,
-            plan_filename=plan_name,
-            plan_content=plan_text,
-            threads=eff_threads,
-            is_resume=True,
-        )
 
     return start_stage(
         project,
@@ -3768,13 +3526,15 @@ def spawn_remediation(
 
     root = codex_guard.workspace_root(project_dir).resolve()
     with _LOCK, ExitStack() as startup:
-        if startup.enter_context(codex_guard.lease(root, "stage1")) is None or codex_guard.busy(root):
+        if startup.enter_context(codex_guard.lease(root, "pipeline")) is None or codex_guard.busy(root):
             return 409, {"error": "Codex or Persistence pipeline is already running in this workspace. Wait for it to finish before retrying."}
         st = _load_project_state(orch_dir)
         st = _reconcile_state_locked(project_id, orch_dir, st, project_dir=project_dir)
         busy, busy_stage = _is_project_busy_locked(project_id, st, project_dir=project_dir, check_pipeline_lease=False)
         if busy:
             return 409, {"error": f"Persistence pipeline is already running ({busy_stage}). Stop it first."}
+        st["workspace_root"] = str(root)
+        _save_project_state(orch_dir, st)
 
         stage_rec = st["stages"][sid]
         findings_clean = str(findings or "").strip() or str(stage_rec.get("findings_summary") or "").strip()
@@ -3877,8 +3637,6 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
                     r["pid"] = None
                     r["pid_starttime"] = ""
                     r["finished_utc"] = _utc_now()
-                    if sid == STAGE1_ID:
-                        r["pr_skipped_reason"] = "Run was stopped by user; skipped PR creation."
             for rem in st["remediations"]:
                 if isinstance(rem, dict) and rem.get("status") == "running":
                     rem["status"] = "stopped"
@@ -3888,10 +3646,6 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
             _save_project_state(orch_dir, st)
 
     return 200, {"ok": True, "state": get_persistence_state(project)}
-
-
-def stop_stage1(project: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    return stop_active(project, stage_id=STAGE1_ID)
 
 
 def reset_stage(project: dict[str, Any], stage_id: str) -> tuple[int, dict[str, Any]]:
@@ -3929,10 +3683,8 @@ def set_stage_override(
     sid = str(stage_id or "").strip().lower()
     if sid not in STAGE_SPEC_BY_ID:
         return 400, {"error": f"Unknown Persistence stage: {stage_id}"}
-    if sid == STAGE1_ID:
-        return 400, {"error": "Stage 1 model is fixed to gpt-6.3-astra (persistent) and cannot be overridden."}
-    if sid == STAGE2_ID:
-        return 400, {"error": "Stage 2 (Orchestrator) is deterministic supervision and does not use a model."}
+    if sid == ORCHESTRATOR_STAGE_ID:
+        return 400, {"error": "Stage 1 (Orchestrator) is deterministic supervision and does not use a model."}
     orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
     if orch_dir is None:
         return 400, {"error": "Project is not cloned locally."}
@@ -3946,21 +3698,21 @@ def set_stage_override(
 
         prov_clean = str(provider or "").strip()
         mod_clean = str(model or "").strip()
-        think_clean = DEFAULT_THINKING if sid == STAGE1_ID else str(thinking or "").strip().lower()
-        if sid != STAGE1_ID and think_clean and think_clean not in PERSISTENCE_VALID_THINKING_LEVELS:
+        think_clean = str(thinking or "").strip().lower()
+        if think_clean and think_clean not in PERSISTENCE_VALID_THINKING_LEVELS:
             return 400, {"error": f"Invalid thinking level '{think_clean}' for {sid}."}
 
         base = _resolve_role_model(_default_role_for_stage(sid))
         next_ov = {
             "provider": prov_clean or base["provider"],
             "model": mod_clean or base["model"],
-            "thinking": DEFAULT_THINKING if sid == STAGE1_ID else (think_clean or base["thinking"]),
+            "thinking": think_clean or base["thinking"],
         }
         # If matches Persistence default exactly, drop override cleanly
         if (
             next_ov["provider"] == base["provider"]
             and next_ov["model"] == base["model"]
-            and next_ov["thinking"] == (DEFAULT_THINKING if sid == STAGE1_ID else base["thinking"])
+            and next_ov["thinking"] == base["thinking"]
         ):
             st["stage_overrides"].pop(sid, None)
         else:
@@ -3968,10 +3720,6 @@ def set_stage_override(
         _save_project_state(orch_dir, st)
 
     return 200, {"ok": True, "state": get_persistence_state(project)}
-
-
-def reset_stage1(project: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    return reset_stage(project, STAGE1_ID)
 
 
 def update_settings(

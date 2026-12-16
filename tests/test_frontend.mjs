@@ -860,7 +860,13 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, r
           pipeline: {
             id: "persistence",
             name: "Persistence",
-            stages: [{ id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", skill: "/skill:codex-persistent-exec", status: "idle" }],
+            stages: [
+              { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", kind: "orchestrator", status: "idle", verdict: "" },
+              { id: "quality-gates", index: 2, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates", status: "idle", verdict: "" },
+              { id: "art-reviewer", index: 3, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "idle", verdict: "" },
+              { id: "code-review", index: 4, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: "idle", verdict: "" },
+              { id: "release", index: 5, name: "Release", short_name: "Release", skill: "Merge PR, Build & GitHub Release", kind: "release", status: "idle", verdict: "" },
+            ],
           },
           project: {
             id: "the-winds-of-murim",
@@ -875,22 +881,34 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, r
             min_threads: 1,
             max_threads: 16,
             model: "gpt-6.3-astra",
-            soft_budget_minutes: 60,
-            hard_timeout_minutes: 65,
+            pr_title_marker: "[PERSISTENCE]",
+            pr_poll_interval_seconds: 30,
             skill_available: true,
           },
-          stage1: {
-            stage_id: "codex-persistent-exec",
-            status: "idle",
-            prompt: "",
-            thinking: "persistent",
-            threads: 6,
-            elapsed_seconds: 0,
-            session_id: "",
-            raw_log_tail: "",
-            last_message: "",
-            runs: [],
+          active_pr: null,
+          pr_watch: {
+            enabled: true,
+            title_marker: "[PERSISTENCE]",
+            poll_interval_seconds: 30,
+            last_checked_utc: "",
+            last_error: "",
+            open_matching_prs: [],
+            processed_prs: {},
           },
+          stages: {
+            orchestrator: {
+              stage_id: "orchestrator",
+              index: 1,
+              name: "Orchestrator",
+              status: "idle",
+              verdict: "",
+              elapsed_seconds: 0,
+              raw_log_tail: "",
+              last_message: "",
+            },
+          },
+          remediations: [],
+          runs: [],
         }),
       };
     }
@@ -3195,7 +3213,9 @@ test("Topbar pipeline switch flips cleanly between Standard and isolated Persist
   assert.equal(windowObj.PersistencePipeline.isActive(), true);
   assert.ok(doc.getElementById("plan-upload-drawer").classList.contains("collapsed"), "standard-only drawer closes when switching to persistence");
   assert.match(persWorkspace.innerHTML, /PERSISTENCE/);
-  assert.match(persWorkspace.innerHTML, /Codex Persistent Exec/);
+  assert.match(persWorkspace.innerHTML, /Orchestrator/);
+  assert.match(persWorkspace.innerHTML, /Auto PR Watch/);
+  assert.doesNotMatch(persWorkspace.innerHTML, /Codex Persistent Exec/);
   assert.match(persWorkspace.innerHTML, /zunsxl\/the-winds-of-murim/);
 
   // Clicking Persistence's Back to Standard button flips cleanly back
@@ -3211,32 +3231,47 @@ test("Topbar pipeline switch flips cleanly between Standard and isolated Persist
   assert.equal(windowObj.PersistencePipeline.isActive(), false);
 });
 
-test("Persistence Stage 1 uploads plan.md with thread count, omits auto-handoff toggle, supports Start/Stop/Resume/Reset, and renders output tabs", async () => {
+test("Persistence Auto PR Watch checks [PERSISTENCE] PRs, activates a matching PR, omits removed Stage 1 plan upload, and renders output tabs", async () => {
   const posted = [];
-  let stage1State = {
-    stage_id: "codex-persistent-exec",
+  let activePr = null;
+  let orchState = {
+    stage_id: "orchestrator",
+    index: 1,
+    name: "Orchestrator",
     status: "idle",
+    verdict: "",
     attempt: 0,
-    plan_filename: "",
-    plan_size_bytes: 0,
-    prompt: "",
-    thinking: "persistent",
-    threads: 6,
     elapsed_seconds: 0,
-    session_id: "",
+    current_step: "",
     raw_log_tail: "",
     last_message: "",
-    pr_url: "",
-    pr_draft: false,
-    version_bump: null,
-    runs: [],
+    remediation_passes_used: 0,
+    remediation_passes_by_stage: { "quality-gates": 0, "art-reviewer": 0, "code-review": 0 },
   };
+  let openMatching = [
+    {
+      number: 99,
+      title: "[PERSISTENCE] Add caching layer",
+      head_branch: "feat/cache",
+      base_branch: "main",
+      head_sha: "abc1234",
+      url: "https://github.com/zunsxl/the-winds-of-murim/pull/99",
+      is_draft: false,
+      watch_status: "queued",
+    },
+  ];
 
   const makePayload = () => ({
     pipeline: {
       id: "persistence",
       name: "Persistence",
-      stages: [{ id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", skill: "/skill:codex-persistent-exec", status: stage1State.status }],
+      stages: [
+        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", kind: "orchestrator", status: orchState.status, verdict: orchState.verdict },
+        { id: "quality-gates", index: 2, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates", status: "idle", verdict: "" },
+        { id: "art-reviewer", index: 3, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "idle", verdict: "" },
+        { id: "code-review", index: 4, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: "idle", verdict: "" },
+        { id: "release", index: 5, name: "Release", short_name: "Release", skill: "Merge PR, Build & GitHub Release", kind: "release", status: "idle", verdict: "" },
+      ],
     },
     project: {
       id: "the-winds-of-murim",
@@ -3251,11 +3286,30 @@ test("Persistence Stage 1 uploads plan.md with thread count, omits auto-handoff 
       min_threads: 1,
       max_threads: 16,
       model: "gpt-6.3-astra",
-      soft_budget_minutes: 60,
-      hard_timeout_minutes: 65,
+      pr_title_marker: "[PERSISTENCE]",
+      pr_poll_interval_seconds: 30,
       skill_available: true,
     },
-    stage1: stage1State,
+    settings: { stage_remediation_passes: { "quality-gates": 2, "art-reviewer": 2, "code-review": 2 } },
+    active_pr: activePr,
+    pr_watch: {
+      enabled: true,
+      title_marker: "[PERSISTENCE]",
+      poll_interval_seconds: 30,
+      last_checked_utc: "2026-12-16T18:00:00Z",
+      last_error: "",
+      open_matching_prs: openMatching,
+      processed_prs: {},
+    },
+    stages: {
+      orchestrator: orchState,
+      "quality-gates": { stage_id: "quality-gates", index: 2, name: "Deterministic Quality Gates", status: "idle", verdict: "" },
+      "art-reviewer": { stage_id: "art-reviewer", index: 3, name: "Art Reviewer", status: "idle", verdict: "" },
+      "code-review": { stage_id: "code-review", index: 4, name: "Code Review", status: "idle", verdict: "" },
+      release: { stage_id: "release", index: 5, name: "Release", status: "idle", verdict: "" },
+    },
+    remediations: [],
+    runs: [],
   });
 
   const { doc, flush } = createMockRuntime(
@@ -3264,35 +3318,37 @@ test("Persistence Stage 1 uploads plan.md with thread count, omits auto-handoff 
       if (url.startsWith("/api/persistence/state")) {
         return { ok: true, status: 200, json: async () => makePayload() };
       }
-      if (url === "/api/persistence/stage1/start") {
+      if (url === "/api/persistence/pr-watch/poll") {
         posted.push({ url, body, csrf: opts.headers && opts.headers["X-CSRF-Token"] });
-        stage1State = {
-          ...stage1State,
-          status: "completed",
-          attempt: 1,
-          plan_filename: body.plan_filename,
-          plan_size_bytes: body.plan_content.length,
-          prompt: body.plan_content,
-          thinking: "persistent",
-          threads: body.threads,
-          elapsed_seconds: 42,
-          exit_code: 0,
-          session_id: "sess-xyz",
-          raw_log_tail: "session id: sess-xyz\nrunning codex...",
-          last_message: "All tests green.",
-          version_bump: { current_tag: "v0.2.1", next_tag: "v0.2.2", branch_name: "v0.2.2", bumped_files: ["package.json"] },
-          pr_url: "https://github.com/zunsxl/the-winds-of-murim/pull/99",
-          runs: [{ run_id: "r1", status: "completed", prompt: body.plan_content, thinking: "persistent", threads: body.threads, elapsed_seconds: 42, pr_url: "https://github.com/zunsxl/the-winds-of-murim/pull/99" }],
+        activePr = {
+          number: 99,
+          title: "[PERSISTENCE] Add caching layer",
+          head_branch: "feat/cache",
+          base_branch: "main",
+          head_sha: "abc1234",
+          url: "https://github.com/zunsxl/the-winds-of-murim/pull/99",
         };
-        return { ok: true, status: 200, json: async () => ({ ok: true, state: makePayload() }) };
+        openMatching = [{ ...openMatching[0], watch_status: "processed", processed_status: "completed" }];
+        orchState = {
+          ...orchState,
+          status: "completed",
+          verdict: "PASS",
+          attempt: 1,
+          elapsed_seconds: 42,
+          raw_log_tail: "Orchestrator started for PR #99...",
+          last_message: "All verification stages passed and Release completed.",
+        };
+        return { ok: true, status: 200, json: async () => ({ ok: true, poll: { activated_pr: activePr, open_matching_prs: openMatching }, state: makePayload() }) };
+      }
+      if (url === "/api/persistence/pr-watch/activate") {
+        posted.push({ url, body });
+        return { ok: true, status: 200, json: async () => ({ ok: true, activated_pr: activePr, state: makePayload() }) };
       }
       if (url === "/api/persistence/stage/action") {
         posted.push({ url, body });
-        return { ok: true, status: 200, json: async () => ({ ok: true, state: makePayload() }) };
-      }
-      if (url === "/api/persistence/stage1/reset") {
-        posted.push({ url, body });
-        stage1State = { ...stage1State, status: "idle", attempt: 0, plan_filename: "", pr_url: "", raw_log_tail: "", last_message: "" };
+        if (body.action === "reset") {
+          orchState = { ...orchState, status: "idle", verdict: "", attempt: 0, raw_log_tail: "", last_message: "" };
+        }
         return { ok: true, status: 200, json: async () => ({ ok: true, state: makePayload() }) };
       }
       return undefined;
@@ -3301,71 +3357,51 @@ test("Persistence Stage 1 uploads plan.md with thread count, omits auto-handoff 
   );
   await flush();
 
-  const fileInput = doc.getElementById("pers-plan-file");
-  const threadsEl = doc.getElementById("pers-threads");
-  assert.ok(fileInput && threadsEl, "Stage 1 renders plan.md file upload and thread count");
-  assert.equal(doc.getElementById("pers-prompt"), null, "Stage 1 uses plan.md file upload instead of prompt textarea");
-  assert.equal(doc.getElementById("pers-auto-orchestrate"), null, "Auto-handoff selector must be removed (always auto-handoff)");
-  assert.equal(doc.querySelector('[data-stage-model-picker="codex-persistent-exec"]'), null, "Stage 1 must not render a Stage Model picker (always gpt-6.3-astra)");
-  assert.equal(doc.getElementById("pers-thinking"), null, "Stage 1 must not render standalone thinking selector");
-  assert.doesNotMatch(doc.getElementById("persistence-workspace").innerHTML, /danger-full-access/, "Stage 1 must not display --sandbox danger-full-access visual");
-  assert.ok(doc.getElementById("btn-pers-start") && doc.getElementById("btn-pers-stop") && doc.getElementById("btn-pers-resume"), "Stage 1 renders Start, Stop, and Resume");
-  assert.equal(doc.getElementById("btn-pers-start").disabled, true, "Stage 1 Start is disabled until plan.md is uploaded");
-  assert.equal(threadsEl.value, "6");
+  const ws = doc.getElementById("persistence-workspace");
+  assert.equal(doc.getElementById("pers-plan-file"), null, "Removed Stage 1 plan.md upload must not render");
+  assert.equal(doc.getElementById("pers-threads"), null, "Removed Stage 1 thread count must not render");
+  assert.equal(ws.querySelector('[data-stage-select="codex-persistent-exec"]'), null, "Removed Stage 1 node must not render");
+  assert.ok(doc.getElementById("pers-pr-watch-bar"), "Auto PR Watch bar renders");
+  assert.ok(doc.getElementById("btn-pers-check-prs"), "Check PRs Now button renders");
+  assert.match(ws.innerHTML, /\[PERSISTENCE\]/);
+  assert.match(ws.innerHTML, /#99/);
 
-  // Upload plan.md
-  fileInput.files = [
-    {
-      name: "plan.md",
-      size: 38,
-      text: async () => "# Plan\nAdd caching layer and tests.\n",
-    },
-  ];
-  fileInput.dispatchEvent({ type: "change" });
+  // Click Check PRs Now -> posts to /api/persistence/pr-watch/poll with CSRF
+  doc.getElementById("btn-pers-check-prs").click();
   await flush();
 
-  doc.getElementById("pers-threads").value = "8";
-  doc.getElementById("pers-threads").dispatchEvent({ type: "input" });
-  assert.equal(doc.getElementById("btn-pers-start").disabled, false, "Stage 1 Start enables after plan.md upload");
-
-  doc.getElementById("btn-pers-start").click();
-  await flush();
-
-  assert.equal(posted.length, 1);
-  assert.equal(posted[0].url, "/api/persistence/stage1/start");
+  assert.equal(posted[0].url, "/api/persistence/pr-watch/poll");
   assert.equal(posted[0].csrf, "test-csrf-token");
-  assert.deepEqual(posted[0].body, {
-    project: "the-winds-of-murim",
-    plan_filename: "plan.md",
-    plan_content: "# Plan\nAdd caching layer and tests.",
-    threads: 8,
-  });
+  assert.deepEqual(posted[0].body, { project: "the-winds-of-murim", auto_activate: true });
 
-  const wsHtml = doc.getElementById("persistence-workspace").innerHTML;
+  const wsHtml = ws.innerHTML;
   assert.match(wsHtml, /Passed/);
-  assert.match(wsHtml, /plan\.md/);
-  assert.match(wsHtml, /sess-xyz/);
-  assert.match(wsHtml, /v0\.2\.1 → v0\.2\.2/);
+  assert.match(wsHtml, /Grabbed PR #99/);
+  assert.match(wsHtml, /feat\/cache → main/);
   assert.match(wsHtml, /https:\/\/github\.com\/zunsxl\/the-winds-of-murim\/pull\/99/);
-  assert.match(wsHtml, /running codex/);
+  assert.match(wsHtml, /Orchestrator started for PR #99/);
 
-  // Stage 1 Resume is now enabled and posts action=resume
-  assert.equal(doc.getElementById("btn-pers-resume").disabled, false);
-  doc.getElementById("btn-pers-resume").click();
+  // Manual Activate button posts /api/persistence/pr-watch/activate
+  const activateBtn = ws.querySelector('[data-pr-activate="99"]');
+  assert.ok(activateBtn, "Matching PR row renders manual Activate button");
+  activateBtn.click();
   await flush();
-  assert.equal(posted[1].url, "/api/persistence/stage/action");
-  assert.equal(posted[1].body.stage_id, "codex-persistent-exec");
-  assert.equal(posted[1].body.action, "resume");
+  assert.deepEqual(posted[1], {
+    url: "/api/persistence/pr-watch/activate",
+    body: { project: "the-winds-of-murim", pr_number: 99, force: true },
+  });
 
   // Switch output tab to Final Report
   doc.querySelector('[data-pers-tab="report"]').click();
   await flush();
-  assert.match(doc.getElementById("pers-output-body").innerHTML, /All tests green\./);
+  assert.match(doc.getElementById("pers-output-body").innerHTML, /All verification stages passed/);
 
-  // Reset returns to idle
-  doc.getElementById("btn-pers-reset").click();
+  // Reset returns Stage 1 Orchestrator to idle
+  doc.getElementById("btn-pers-stage-reset").click();
   await flush();
-  assert.equal(posted[2].url, "/api/persistence/stage1/reset");
+  assert.equal(posted[2].url, "/api/persistence/stage/action");
+  assert.equal(posted[2].body.stage_id, "orchestrator");
+  assert.equal(posted[2].body.action, "reset");
   assert.match(doc.getElementById("pers-stage1-head-status").innerHTML, /Idle/);
 });
 
@@ -3374,7 +3410,7 @@ test("Pipeline mode boots directly into Persistence from URL query param (?pipel
   await fromQuery.flush();
   assert.equal(fromQuery.doc.querySelector(".app-shell").dataset.pipelineMode, "persistence");
   assert.equal(fromQuery.windowObj.PersistencePipeline.isActive(), true);
-  assert.match(fromQuery.doc.getElementById("persistence-workspace").innerHTML, /Codex Persistent Exec/);
+  assert.match(fromQuery.doc.getElementById("persistence-workspace").innerHTML, /STAGE 1 · PERSISTENCE ORCHESTRATOR/);
   assert.equal(
     fromQuery.apiCalls.some((c) => c.url.startsWith("/api/github/prs")),
     false,
@@ -3429,7 +3465,7 @@ test("Persistence pipeline loads cleanly when a repo has zero open PRs and never
             pipeline: {
               id: "persistence",
               name: "Persistence",
-              stages: [{ id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", skill: "/skill:codex-persistent-exec", status: "idle" }],
+              stages: [{ id: "orchestrator", index: 1, name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", status: "idle" }],
             },
             project: {
               id: "no-pr-repo",
@@ -3440,26 +3476,18 @@ test("Persistence pipeline loads cleanly when a repo has zero open PRs and never
             config: {
               thinking_levels: ["low", "medium", "high", "xhigh", "persistent"],
               default_thinking: "persistent",
-              default_threads: 6,
-              min_threads: 1,
-              max_threads: 16,
               model: "gpt-6.3-astra",
-              soft_budget_minutes: 60,
-              hard_timeout_minutes: 65,
+              pr_title_marker: "[PERSISTENCE]",
+              pr_poll_interval_seconds: 30,
               skill_available: true,
             },
-            stage1: {
-              stage_id: "codex-persistent-exec",
-              status: "idle",
-              prompt: "",
-              thinking: "persistent",
-              threads: 6,
-              elapsed_seconds: 0,
-              session_id: "",
-              raw_log_tail: "",
-              last_message: "",
-              runs: [],
+            active_pr: null,
+            pr_watch: { enabled: true, title_marker: "[PERSISTENCE]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
+            stages: {
+              orchestrator: { stage_id: "orchestrator", index: 1, name: "Orchestrator", status: "idle", verdict: "", raw_log_tail: "", last_message: "" },
             },
+            remediations: [],
+            runs: [],
           }),
         };
       }
@@ -3474,23 +3502,22 @@ test("Persistence pipeline loads cleanly when a repo has zero open PRs and never
   assert.equal(apiCalls.some((c) => c.url.startsWith("/api/persistence/state")), true, "Persistence boot loads /api/persistence/state");
   assert.match(doc.getElementById("project-subtitle").textContent, /Persistence Pipeline/);
   assert.doesNotMatch(doc.getElementById("project-subtitle").textContent, /No open PRs/);
-  assert.ok(doc.getElementById("pers-plan-dropzone"), "Stage 1 plan.md upload dropzone is rendered and ready");
-  assert.ok(doc.getElementById("btn-pers-start") && doc.getElementById("btn-pers-stop") && doc.getElementById("btn-pers-resume"));
+  assert.ok(doc.getElementById("pers-pr-watch-bar"), "Auto PR Watch bar is rendered and ready");
+  assert.ok(doc.getElementById("btn-pers-stage-start") && doc.getElementById("btn-pers-stage-stop") && doc.getElementById("btn-pers-stage-resume"));
 });
 
-test("Persistence renders all 5 stages (Codex Exec, Orchestrator, Quality Gates, Art Reviewer, Code Review) and spawns Remediation on issues", async () => {
+test("Persistence renders all 5 stages (Orchestrator, Quality Gates, Art Reviewer, Code Review, Release) and spawns Remediation on issues", async () => {
   const actions = [];
   const makeMultiStageState = (rems = []) => ({
     pipeline: {
       id: "persistence",
       name: "Persistence",
       stages: [
-        { id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", short_name: "Codex Exec", skill: "/skill:codex-persistent-exec", kind: "codex", status: "completed", verdict: "PASS" },
-        { id: "orchestrator", index: 2, name: "Orchestrator", short_name: "Orchestrator", skill: "Supervises Gates, Art, Code & Remediation", kind: "orchestrator", status: "idle", verdict: "" },
-        { id: "quality-gates", index: 3, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates", status: "completed", verdict: "PASS" },
-        { id: "art-reviewer", index: 4, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "completed", verdict: "PASS" },
-        { id: "code-review", index: 5, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: "failed", verdict: "FAIL" },
-        { id: "release", index: 6, name: "Release", short_name: "Release", skill: "Build & GitHub Release", kind: "release", status: "idle", verdict: "" },
+        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", kind: "orchestrator", status: "idle", verdict: "" },
+        { id: "quality-gates", index: 2, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates", status: "completed", verdict: "PASS" },
+        { id: "art-reviewer", index: 3, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "completed", verdict: "PASS" },
+        { id: "code-review", index: 4, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: "failed", verdict: "FAIL" },
+        { id: "release", index: 5, name: "Release", short_name: "Release", skill: "Merge PR, Build & GitHub Release", kind: "release", status: "idle", verdict: "" },
       ],
     },
     project: { id: "demo", name: "zunsxl/demo", path: "/tmp/demo", local_cloned: true },
@@ -3502,19 +3529,17 @@ test("Persistence renders all 5 stages (Codex Exec, Orchestrator, Quality Gates,
       max_threads: 16,
       model: "gpt-6.3-astra",
       sandbox: "danger-full-access",
-      soft_budget_minutes: 60,
-      hard_timeout_minutes: 65,
       skill_available: true,
     },
     settings: { stage_remediation_passes: { "quality-gates": 2, "art-reviewer": 1, "code-review": 3 } },
-    stage1: { stage_id: "codex-persistent-exec", status: "completed", verdict: "PASS", sandbox: "danger-full-access", runs: [] },
+    active_pr: { number: 12, title: "[PERSISTENCE] Fix parser", head_branch: "fix/parser", base_branch: "main", url: "https://github.com/zunsxl/demo/pull/12" },
+    pr_watch: { enabled: true, title_marker: "[PERSISTENCE]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
     stages: {
-      "codex-persistent-exec": { stage_id: "codex-persistent-exec", name: "Codex Persistent Exec", status: "completed", verdict: "PASS", sandbox: "danger-full-access" },
-      orchestrator: { stage_id: "orchestrator", name: "Orchestrator", status: "idle", verdict: "", remediation_passes_used: 0 },
-      "quality-gates": { stage_id: "quality-gates", name: "Deterministic Quality Gates", status: "completed", verdict: "PASS", command_label: "quality-gates/run_gates.py" },
-      "art-reviewer": { stage_id: "art-reviewer", name: "Art Reviewer", status: "completed", verdict: "PASS", provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
-      "code-review": { stage_id: "code-review", name: "Code Review", status: "failed", verdict: "FAIL", provider: "antigravity", model: "gemini-4-neon", thinking: "high", findings_summary: "Null deref in parser.py" },
-      release: { stage_id: "release", name: "Release", status: "idle", verdict: "", provider: "antigravity", model: "gemini-4-neon", thinking: "high", release_tag: "v0.2.2", release_url: "https://github.com/zunsxl/demo/releases/tag/v0.2.2" },
+      orchestrator: { stage_id: "orchestrator", index: 1, name: "Orchestrator", status: "idle", verdict: "", remediation_passes_used: 0 },
+      "quality-gates": { stage_id: "quality-gates", index: 2, name: "Deterministic Quality Gates", status: "completed", verdict: "PASS", command_label: "quality-gates/run_gates.py" },
+      "art-reviewer": { stage_id: "art-reviewer", index: 3, name: "Art Reviewer", status: "completed", verdict: "PASS", provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      "code-review": { stage_id: "code-review", index: 4, name: "Code Review", status: "failed", verdict: "FAIL", provider: "antigravity", model: "gemini-4-neon", thinking: "high", findings_summary: "Null deref in parser.py" },
+      release: { stage_id: "release", index: 5, name: "Release", status: "idle", verdict: "", provider: "antigravity", model: "gemini-4-neon", thinking: "high", release_tag: "v0.2.2", release_url: "https://github.com/zunsxl/demo/releases/tag/v0.2.2" },
     },
     remediations: rems,
     runs: [],
@@ -3562,26 +3587,24 @@ test("Persistence renders all 5 stages (Codex Exec, Orchestrator, Quality Gates,
   await flush();
 
   const ws = doc.getElementById("persistence-workspace");
-  assert.doesNotMatch(ws.innerHTML, /danger-full-access/, "Stage 1 omits --sandbox danger-full-access visual");
-  for (const sid of ["codex-persistent-exec", "orchestrator", "quality-gates", "art-reviewer", "code-review", "release"]) {
+  assert.doesNotMatch(ws.innerHTML, /danger-full-access/, "Persistence UI omits --sandbox danger-full-access visual");
+  assert.equal(ws.querySelector('[data-stage-select="codex-persistent-exec"]'), null, "Removed Codex Exec stage must not render");
+  for (const sid of ["orchestrator", "quality-gates", "art-reviewer", "code-review", "release"]) {
     assert.ok(ws.querySelector(`[data-stage-select="${sid}"]`), `Expected stage node ${sid} on Persistence track`);
   }
 
-  // Stage 1 has NO Stage Model picker (always gpt-6.3-astra / persistent)
-  assert.equal(ws.querySelector('[data-stage-model-picker="codex-persistent-exec"]'), null);
-
-  // Click Orchestrator stage -> deterministic supervision (NO model picker, NO auto-handoff toggle, NO remediation selector)
+  // Stage 1 Orchestrator -> deterministic supervision (NO model picker, NO remediation selector)
   ws.querySelector('[data-stage-select="orchestrator"]').click();
   await flush();
   assert.equal(doc.getElementById("pers-auto-orchestrate"), null, "Orchestrator must omit auto-handoff toggle");
   assert.equal(doc.getElementById("pers-max-rem"), null, "Orchestrator must omit remediation count selector");
   assert.equal(doc.getElementById("pers-stage-rem-passes"), null, "Orchestrator must not render per-stage remediation selector");
-  assert.equal(ws.querySelector('[data-stage-model-picker="orchestrator"]'), null, "Stage 2 Orchestrator omits dead model picker");
+  assert.equal(ws.querySelector('[data-stage-model-picker="orchestrator"]'), null, "Stage 1 Orchestrator omits dead model picker");
   assert.ok(
     doc.getElementById("btn-pers-stage-start") &&
       doc.getElementById("btn-pers-stage-stop") &&
       doc.getElementById("btn-pers-stage-resume"),
-    "Stage 2 Orchestrator renders Start, Stop, and Resume"
+    "Stage 1 Orchestrator renders Start, Stop, and Resume"
   );
   doc.getElementById("btn-pers-stage-start").click();
   await flush();
@@ -3589,9 +3612,9 @@ test("Persistence renders all 5 stages (Codex Exec, Orchestrator, Quality Gates,
   assert.equal(actions[0].body.project, "demo");
   assert.equal(actions[0].body.stage_id, "orchestrator");
   assert.equal(actions[0].body.action, "start");
-  assert.equal(actions[0].body.provider, undefined, "Stage 2 start must not send bogus model override");
+  assert.equal(actions[0].body.provider, undefined, "Stage 1 Orchestrator start must not send bogus model override");
 
-  // Verify Stages 3, 4, 5 all render Start / Stop / Resume + Provider / Model / Thinking + individual Remediation Passes selector
+  // Verify Stages 2, 3, 4 all render Start / Stop / Resume + Provider / Model / Thinking + individual Remediation Passes selector
   for (const [sid, expectedRem] of [
     ["quality-gates", "2"],
     ["art-reviewer", "1"],
@@ -3645,15 +3668,15 @@ test("Persistence renders all 5 stages (Codex Exec, Orchestrator, Quality Gates,
   assert.match(ws.innerHTML, /REM-1/);
   assert.match(ws.innerHTML, /Fixed null deref cleanly\./);
 
-  // Inspect Stage 6 Release: shows prerequisite pills, Provider/Model/Thinking, Start/Stop/Resume, disabled Start while Code Review failed, and release URL banner
+  // Inspect Stage 5 Release: shows prerequisite pills, Provider/Model/Thinking, Start/Stop/Resume, disabled Start while Code Review failed, and release URL banner
   ws.querySelector('[data-stage-select="release"]').click();
   await flush();
-  assert.ok(ws.querySelector('[data-stage-model-picker="release"]'), "Stage 6 Release renders Provider/Model/Thinking picker");
+  assert.ok(ws.querySelector('[data-stage-model-picker="release"]'), "Stage 5 Release renders Provider/Model/Thinking picker");
   assert.ok(
     doc.getElementById("btn-pers-stage-start") &&
       doc.getElementById("btn-pers-stage-stop") &&
       doc.getElementById("btn-pers-stage-resume"),
-    "Stage 6 Release renders Start, Stop, and Resume"
+    "Stage 5 Release renders Start, Stop, and Resume"
   );
   assert.equal(doc.getElementById("btn-pers-stage-start").disabled, true, "Release Start disabled until Code Review passes");
   assert.match(ws.innerHTML, /GitHub Release Published/);
@@ -3762,22 +3785,21 @@ test("Default Models drawer isolates Standard and Persistence roles, fetches, an
   assert.ok(!("product-manager" in savedPosts[1].roles));
 });
 
-test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex remediation without skill, Plan tab, lazy polling, and in-place log patching", async () => {
+test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex remediation without skill, lazy polling, and in-place log patching", async () => {
   const actions = [];
   const stateUrls = [];
   let logTick = "line 1";
-  let runningStage = "codex-persistent-exec";
+  let runningStage = "orchestrator";
   const makeState = () => ({
     pipeline: {
       id: "persistence",
       name: "Persistence",
       stages: [
-        { id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", short_name: "Codex Exec", skill: "/skill:codex-persistent-exec", kind: "codex", status: runningStage === "codex-persistent-exec" ? "running" : "completed", verdict: runningStage === "codex-persistent-exec" ? "" : "PASS" },
-        { id: "orchestrator", index: 2, name: "Orchestrator", short_name: "Orchestrator", skill: "Supervises", kind: "orchestrator", status: "idle", verdict: "" },
-        { id: "quality-gates", index: 3, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "run_gates.py", kind: "gates", status: "completed", verdict: "PASS" },
-        { id: "art-reviewer", index: 4, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "completed", verdict: "SKIP" },
-        { id: "code-review", index: 5, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: runningStage === "code-review" ? "running" : "completed", verdict: runningStage === "code-review" ? "" : "PASS" },
-        { id: "release", index: 6, name: "Release", short_name: "Release", skill: "Merge PR, Build & GitHub Release", kind: "release", status: "idle", verdict: "" },
+        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", kind: "orchestrator", status: runningStage === "orchestrator" ? "running" : "completed", verdict: runningStage === "orchestrator" ? "" : "PASS" },
+        { id: "quality-gates", index: 2, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "run_gates.py", kind: "gates", status: "completed", verdict: "PASS" },
+        { id: "art-reviewer", index: 3, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "completed", verdict: "SKIP" },
+        { id: "code-review", index: 4, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: runningStage === "code-review" ? "running" : "completed", verdict: runningStage === "code-review" ? "" : "PASS" },
+        { id: "release", index: 5, name: "Release", short_name: "Release", skill: "Merge PR, Build & GitHub Release", kind: "release", status: "idle", verdict: "" },
       ],
     },
     project: { id: "demo", name: "demo", path: "/tmp/demo", local_cloned: true },
@@ -3800,31 +3822,22 @@ test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex 
     stage_overrides: {
       "code-review": { provider: "openai-codex", model: "gpt-5.4", thinking: "medium" },
     },
-    stage1: {
-      stage_id: "codex-persistent-exec",
-      name: "Codex Persistent Exec",
-      status: runningStage === "codex-persistent-exec" ? "running" : "completed",
-      verdict: runningStage === "codex-persistent-exec" ? "" : "PASS",
-      plan_filename: "saved-plan.md",
-      plan_content: "# Persisted Plan\nShip cleanly.",
-      raw_log_tail: logTick,
-      last_message: "",
-    },
+    active_pr: { number: 7, title: "[PERSISTENCE] Test", head_branch: "feat/test", base_branch: "main" },
+    pr_watch: { enabled: true, title_marker: "[PERSISTENCE]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
     stages: {
-      "codex-persistent-exec": {
-        stage_id: "codex-persistent-exec",
-        name: "Codex Persistent Exec",
-        status: runningStage === "codex-persistent-exec" ? "running" : "completed",
-        verdict: runningStage === "codex-persistent-exec" ? "" : "PASS",
-        plan_filename: "saved-plan.md",
-        plan_content: "# Persisted Plan\nShip cleanly.",
+      orchestrator: {
+        stage_id: "orchestrator",
+        index: 1,
+        name: "Orchestrator",
+        status: runningStage === "orchestrator" ? "running" : "completed",
+        verdict: runningStage === "orchestrator" ? "" : "PASS",
         raw_log_tail: logTick,
       },
-      orchestrator: { stage_id: "orchestrator", name: "Orchestrator", status: "idle", verdict: "" },
-      "quality-gates": { stage_id: "quality-gates", name: "Deterministic Quality Gates", status: "completed", verdict: "PASS", remediation_passes_limit: 2 },
-      "art-reviewer": { stage_id: "art-reviewer", name: "Art Reviewer", status: "completed", verdict: "SKIP", remediation_passes_limit: 1 },
+      "quality-gates": { stage_id: "quality-gates", index: 2, name: "Deterministic Quality Gates", status: "completed", verdict: "PASS", remediation_passes_limit: 2 },
+      "art-reviewer": { stage_id: "art-reviewer", index: 3, name: "Art Reviewer", status: "completed", verdict: "SKIP", remediation_passes_limit: 1 },
       "code-review": {
         stage_id: "code-review",
+        index: 4,
         name: "Code Review",
         status: runningStage === "code-review" ? "running" : "completed",
         verdict: runningStage === "code-review" ? "" : "PASS",
@@ -3834,7 +3847,7 @@ test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex 
         thinking: "medium",
         remediation_passes_limit: 2,
       },
-      release: { stage_id: "release", name: "Release", status: "idle", verdict: "" },
+      release: { stage_id: "release", index: 5, name: "Release", status: "idle", verdict: "" },
     },
     remediations: [],
     runs: [],
@@ -3863,10 +3876,10 @@ test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex 
   await flush();
 
   const ws = doc.getElementById("persistence-workspace");
-  // Lazy hydration query includes stage=
-  assert.ok(stateUrls.some((u) => u.includes("stage=codex-persistent-exec")), "State fetch passes selected stage for lazy hydration");
+  // Lazy hydration query includes stage=orchestrator
+  assert.ok(stateUrls.some((u) => u.includes("stage=orchestrator")), "State fetch passes selected stage for lazy hydration");
 
-  // Stage 1 in-place log patch preserves DOM node identity during background poll
+  // Stage 1 Orchestrator in-place log patch preserves DOM node identity during background poll
   const logNodeBefore = doc.getElementById("pers-output-log");
   assert.equal(logNodeBefore.textContent, "line 1");
   logTick = "line 1\nline 2";
@@ -3876,10 +3889,8 @@ test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex 
   assert.strictEqual(logNodeAfter, logNodeBefore, "Background poll patches #pers-output-log in place without destroying DOM");
   assert.equal(logNodeAfter.textContent, "line 1\nline 2");
 
-  // Stage 1 Plan tab renders persisted plan_content
-  ws.querySelector('[data-pers-tab="plan"]').click();
-  await flush();
-  assert.match(doc.getElementById("pers-output-plan").textContent, /# Persisted Plan/);
+  // Plan tab is removed
+  assert.equal(ws.querySelector('[data-pers-tab="plan"]'), null);
 
   // Art Reviewer displays "Skipped" badge for VERDICT: SKIP
   assert.equal(ws.querySelector('[data-track-status="art-reviewer"]').textContent, "Skipped");
@@ -3906,7 +3917,7 @@ test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex 
     body: { project: "demo", stage_id: "code-review", clear: true },
   });
 
-  // Stage 6 Release Start is ENABLED when Quality Gates=PASS, Art Reviewer=SKIP, Code Review=PASS
+  // Stage 5 Release Start is ENABLED when Quality Gates=PASS, Art Reviewer=SKIP, Code Review=PASS
   ws.querySelector('[data-stage-select="release"]').click();
   await flush();
   assert.equal(doc.getElementById("btn-pers-stage-start").disabled, false, "Art Reviewer SKIP satisfies Release prerequisites");

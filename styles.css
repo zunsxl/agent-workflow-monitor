@@ -4937,20 +4937,76 @@ html, body {
   grid-template-columns: minmax(140px, 220px);
 }
 
-.pers-upload-head {
+.pers-pr-watch-bar {
+  margin: 8px 18px 0;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
   gap: 8px;
 }
 
-.pers-plan-dropzone {
-  padding: 20px 14px;
+.pers-pr-watch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
-.pers-plan-dropzone.has-file {
-  border-color: rgba(52, 211, 153, 0.5);
-  background: rgba(52, 211, 153, 0.06);
+.pers-pr-watch-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+
+.pers-pr-active-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.08);
+  color: var(--text);
+  flex-wrap: wrap;
+}
+
+.pers-pr-watch-err {
+  font-size: 12px;
+  color: var(--failed);
+}
+
+.pers-pr-watch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pers-pr-watch-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.45);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.pers-pr-watch-title {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pers-prereq-row {
