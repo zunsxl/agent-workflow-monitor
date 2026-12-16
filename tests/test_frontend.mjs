@@ -18,6 +18,7 @@ import {
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const INDEX_HTML = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
 const APP_JS = fs.readFileSync(path.join(ROOT, "app.js"), "utf8");
+const PERSISTENCE_JS = fs.readFileSync(path.join(ROOT, "persistence-pipeline.js"), "utf8");
 const OFFICE3D_JS = fs.readFileSync(path.join(ROOT, "office3d.js"), "utf8");
 const STYLES_CSS = fs.readFileSync(path.join(ROOT, "styles.css"), "utf8");
 
@@ -337,7 +338,7 @@ function parseHtmlInto(html, root, doc) {
   }
 }
 
-function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
+function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, runtimeOpts = {}) {
   const doc = {
     activeElement: null,
     root: null,
@@ -846,6 +847,52 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
         }),
       };
     }
+    if (url.startsWith("/api/projects")) {
+      const st = baseState();
+      return { ok: true, status: 200, json: async () => ({ projects: st.projects || [st.project] }) };
+    }
+    if (url.startsWith("/api/persistence/state")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          pipeline: {
+            id: "persistence",
+            name: "Persistence",
+            stages: [{ id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", skill: "/skill:codex-persistent-exec", status: "idle" }],
+          },
+          project: {
+            id: "the-winds-of-murim",
+            name: "zunsxl/the-winds-of-murim",
+            path: "/home/andylam/Projects/the-winds-of-murim",
+            local_cloned: true,
+          },
+          config: {
+            thinking_levels: ["low", "medium", "high", "xhigh", "persistent"],
+            default_thinking: "persistent",
+            default_threads: 6,
+            min_threads: 1,
+            max_threads: 16,
+            model: "gpt-6.3-astra",
+            soft_budget_minutes: 60,
+            hard_timeout_minutes: 65,
+            skill_available: true,
+          },
+          stage1: {
+            stage_id: "codex-persistent-exec",
+            status: "idle",
+            prompt: "",
+            thinking: "persistent",
+            threads: 6,
+            elapsed_seconds: 0,
+            session_id: "",
+            raw_log_tail: "",
+            last_message: "",
+            runs: [],
+          },
+        }),
+      };
+    }
     if (url.startsWith("/api/pm-chat")) {
       return {
         ok: true,
@@ -863,11 +910,30 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
 
   const office3dCalls = { created: 0, updates: 0, resetCamera: 0, resize: 0, onSelectAgent: null };
   const winListeners = new Map();
+  const storageStore = new Map(Object.entries(runtimeOpts.localStorage || {}));
+  const historyCalls = [];
   const windowObj = {
     innerWidth: 1440,
     innerHeight: 900,
-    location: { search: "", pathname: "/" },
-    history: { replaceState() {} },
+    location: { search: runtimeOpts.search || "", pathname: "/" },
+    history: {
+      replaceState(_state, _title, url) {
+        historyCalls.push(String(url));
+        const qIdx = String(url).indexOf("?");
+        windowObj.location.search = qIdx >= 0 ? String(url).slice(qIdx) : "";
+      },
+    },
+    localStorage: {
+      getItem(k) {
+        return storageStore.has(k) ? storageStore.get(k) : null;
+      },
+      setItem(k, v) {
+        storageStore.set(String(k), String(v));
+      },
+      removeItem(k) {
+        storageStore.delete(String(k));
+      },
+    },
     scrollTo() {},
     addEventListener(type, fn) {
       if (!winListeners.has(type)) winListeners.set(type, []);
@@ -931,13 +997,14 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
   sandbox.globalThis = sandbox;
 
   vm.createContext(sandbox);
+  vm.runInContext(PERSISTENCE_JS, sandbox, { filename: "persistence-pipeline.js" });
   vm.runInContext(APP_JS, sandbox, { filename: "app.js" });
 
   async function flush() {
     for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
   }
 
-  return { doc, windowObj, apiCalls, office3dCalls, savedOverrides, flush };
+  return { doc, windowObj, apiCalls, office3dCalls, savedOverrides, storageStore, historyCalls, flush };
 }
 
 // ---------- Component Tests ----------
@@ -3093,6 +3160,609 @@ test("Upload Plan drawer lets user pick plan.md + provider/model/thinking and po
   assert.match(doc.getElementById("plan-run-status").innerHTML, /v0\.2\.4-spec/);
   assert.match(doc.getElementById("plan-run-status").innerHTML, /running/);
 });
+
+test("Topbar pipeline switch flips cleanly between Standard and isolated Persistence pipeline with persistence and URL sync", async () => {
+  const { doc, windowObj, storageStore, historyCalls, flush } = createMockRuntime();
+  await flush();
+
+  const shell = doc.querySelector(".app-shell");
+  const modeSwitch = doc.getElementById("pipeline-mode-switch");
+  const btnStd = modeSwitch.querySelector('[data-pipeline-mode="standard"]');
+  const btnPers = modeSwitch.querySelector('[data-pipeline-mode="persistence"]');
+  const persWorkspace = doc.getElementById("persistence-workspace");
+
+  assert.equal(shell.dataset.pipelineMode, "standard", "defaults to standard pipeline mode");
+  assert.ok(btnStd.classList.contains("active"));
+  assert.ok(!btnPers.classList.contains("active"));
+  assert.equal(windowObj.PersistencePipeline.isActive(), false);
+
+  // Open a Standard-only drawer before flipping to verify it closes on switch
+  doc.getElementById("btn-upload-plan").click();
+  await flush();
+  assert.ok(!doc.getElementById("plan-upload-drawer").classList.contains("collapsed"));
+
+  // Flip to Persistence pipeline
+  btnPers.click();
+  await flush();
+
+  assert.equal(shell.dataset.pipelineMode, "persistence");
+  assert.ok(btnPers.classList.contains("active"));
+  assert.equal(btnPers.getAttribute("aria-selected"), "true");
+  assert.equal(btnStd.getAttribute("aria-selected"), "false");
+  assert.equal(storageStore.get("awm.pipelineMode"), "persistence");
+  assert.equal(historyCalls[historyCalls.length - 1], "/?pipeline=persistence");
+  assert.equal(windowObj.PersistencePipeline.isActive(), true);
+  assert.ok(doc.getElementById("plan-upload-drawer").classList.contains("collapsed"), "standard-only drawer closes when switching to persistence");
+  assert.match(persWorkspace.innerHTML, /PERSISTENCE/);
+  assert.match(persWorkspace.innerHTML, /Codex Persistent Exec/);
+  assert.match(persWorkspace.innerHTML, /zunsxl\/the-winds-of-murim/);
+
+  // Clicking Persistence's Back to Standard button flips cleanly back
+  const backBtn = persWorkspace.querySelector("#btn-v2-back-standard");
+  assert.ok(backBtn, "Persistence toolbar renders quick return button");
+  backBtn.click();
+  await flush();
+
+  assert.equal(shell.dataset.pipelineMode, "standard");
+  assert.ok(btnStd.classList.contains("active"));
+  assert.equal(storageStore.get("awm.pipelineMode"), "standard");
+  assert.equal(historyCalls[historyCalls.length - 1], "/");
+  assert.equal(windowObj.PersistencePipeline.isActive(), false);
+});
+
+test("Persistence Stage 1 uploads plan.md with thread count, omits auto-handoff toggle, supports Start/Stop/Resume/Reset, and renders output tabs", async () => {
+  const posted = [];
+  let stage1State = {
+    stage_id: "codex-persistent-exec",
+    status: "idle",
+    attempt: 0,
+    plan_filename: "",
+    plan_size_bytes: 0,
+    prompt: "",
+    thinking: "persistent",
+    threads: 6,
+    elapsed_seconds: 0,
+    session_id: "",
+    raw_log_tail: "",
+    last_message: "",
+    pr_url: "",
+    pr_draft: false,
+    version_bump: null,
+    runs: [],
+  };
+
+  const makePayload = () => ({
+    pipeline: {
+      id: "persistence",
+      name: "Persistence",
+      stages: [{ id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", skill: "/skill:codex-persistent-exec", status: stage1State.status }],
+    },
+    project: {
+      id: "the-winds-of-murim",
+      name: "zunsxl/the-winds-of-murim",
+      path: "/home/andylam/Projects/the-winds-of-murim",
+      local_cloned: true,
+    },
+    config: {
+      thinking_levels: ["low", "medium", "high", "xhigh", "persistent"],
+      default_thinking: "persistent",
+      default_threads: 6,
+      min_threads: 1,
+      max_threads: 16,
+      model: "gpt-6.3-astra",
+      soft_budget_minutes: 60,
+      hard_timeout_minutes: 65,
+      skill_available: true,
+    },
+    stage1: stage1State,
+  });
+
+  const { doc, flush } = createMockRuntime(
+    {},
+    async ({ url, body, opts }) => {
+      if (url.startsWith("/api/persistence/state")) {
+        return { ok: true, status: 200, json: async () => makePayload() };
+      }
+      if (url === "/api/persistence/stage1/start") {
+        posted.push({ url, body, csrf: opts.headers && opts.headers["X-CSRF-Token"] });
+        stage1State = {
+          ...stage1State,
+          status: "completed",
+          attempt: 1,
+          plan_filename: body.plan_filename,
+          plan_size_bytes: body.plan_content.length,
+          prompt: body.plan_content,
+          thinking: "persistent",
+          threads: body.threads,
+          elapsed_seconds: 42,
+          exit_code: 0,
+          session_id: "sess-xyz",
+          raw_log_tail: "session id: sess-xyz\nrunning codex...",
+          last_message: "All tests green.",
+          version_bump: { current_tag: "v0.2.1", next_tag: "v0.2.2", branch_name: "v0.2.2", bumped_files: ["package.json"] },
+          pr_url: "https://github.com/zunsxl/the-winds-of-murim/pull/99",
+          runs: [{ run_id: "r1", status: "completed", prompt: body.plan_content, thinking: "persistent", threads: body.threads, elapsed_seconds: 42, pr_url: "https://github.com/zunsxl/the-winds-of-murim/pull/99" }],
+        };
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: makePayload() }) };
+      }
+      if (url === "/api/persistence/stage/action") {
+        posted.push({ url, body });
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: makePayload() }) };
+      }
+      if (url === "/api/persistence/stage1/reset") {
+        posted.push({ url, body });
+        stage1State = { ...stage1State, status: "idle", attempt: 0, plan_filename: "", pr_url: "", raw_log_tail: "", last_message: "" };
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: makePayload() }) };
+      }
+      return undefined;
+    },
+    { search: "?pipeline=persistence" }
+  );
+  await flush();
+
+  const fileInput = doc.getElementById("pers-plan-file");
+  const threadsEl = doc.getElementById("pers-threads");
+  assert.ok(fileInput && threadsEl, "Stage 1 renders plan.md file upload and thread count");
+  assert.equal(doc.getElementById("pers-prompt"), null, "Stage 1 uses plan.md file upload instead of prompt textarea");
+  assert.equal(doc.getElementById("pers-auto-orchestrate"), null, "Auto-handoff selector must be removed (always auto-handoff)");
+  assert.equal(doc.querySelector('[data-stage-model-picker="codex-persistent-exec"]'), null, "Stage 1 must not render a Stage Model picker (always gpt-6.3-astra)");
+  assert.equal(doc.getElementById("pers-thinking"), null, "Stage 1 must not render standalone thinking selector");
+  assert.doesNotMatch(doc.getElementById("persistence-workspace").innerHTML, /danger-full-access/, "Stage 1 must not display --sandbox danger-full-access visual");
+  assert.ok(doc.getElementById("btn-pers-start") && doc.getElementById("btn-pers-stop") && doc.getElementById("btn-pers-resume"), "Stage 1 renders Start, Stop, and Resume");
+  assert.equal(doc.getElementById("btn-pers-start").disabled, true, "Stage 1 Start is disabled until plan.md is uploaded");
+  assert.equal(threadsEl.value, "6");
+
+  // Upload plan.md
+  fileInput.files = [
+    {
+      name: "plan.md",
+      size: 38,
+      text: async () => "# Plan\nAdd caching layer and tests.\n",
+    },
+  ];
+  fileInput.dispatchEvent({ type: "change" });
+  await flush();
+
+  doc.getElementById("pers-threads").value = "8";
+  doc.getElementById("pers-threads").dispatchEvent({ type: "input" });
+  assert.equal(doc.getElementById("btn-pers-start").disabled, false, "Stage 1 Start enables after plan.md upload");
+
+  doc.getElementById("btn-pers-start").click();
+  await flush();
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].url, "/api/persistence/stage1/start");
+  assert.equal(posted[0].csrf, "test-csrf-token");
+  assert.deepEqual(posted[0].body, {
+    project: "the-winds-of-murim",
+    plan_filename: "plan.md",
+    plan_content: "# Plan\nAdd caching layer and tests.",
+    threads: 8,
+  });
+
+  const wsHtml = doc.getElementById("persistence-workspace").innerHTML;
+  assert.match(wsHtml, /Passed/);
+  assert.match(wsHtml, /plan\.md/);
+  assert.match(wsHtml, /sess-xyz/);
+  assert.match(wsHtml, /v0\.2\.1 → v0\.2\.2/);
+  assert.match(wsHtml, /https:\/\/github\.com\/zunsxl\/the-winds-of-murim\/pull\/99/);
+  assert.match(wsHtml, /running codex/);
+
+  // Stage 1 Resume is now enabled and posts action=resume
+  assert.equal(doc.getElementById("btn-pers-resume").disabled, false);
+  doc.getElementById("btn-pers-resume").click();
+  await flush();
+  assert.equal(posted[1].url, "/api/persistence/stage/action");
+  assert.equal(posted[1].body.stage_id, "codex-persistent-exec");
+  assert.equal(posted[1].body.action, "resume");
+
+  // Switch output tab to Final Report
+  doc.querySelector('[data-pers-tab="report"]').click();
+  await flush();
+  assert.match(doc.getElementById("pers-output-body").innerHTML, /All tests green\./);
+
+  // Reset returns to idle
+  doc.getElementById("btn-pers-reset").click();
+  await flush();
+  assert.equal(posted[2].url, "/api/persistence/stage1/reset");
+  assert.match(doc.getElementById("pers-stage1-head-status").innerHTML, /Idle/);
+});
+
+test("Pipeline mode boots directly into Persistence from URL query param (?pipeline=persistence or legacy ?pipeline=v2) or localStorage", async () => {
+  const fromQuery = createMockRuntime({}, null, { search: "?pipeline=persistence" });
+  await fromQuery.flush();
+  assert.equal(fromQuery.doc.querySelector(".app-shell").dataset.pipelineMode, "persistence");
+  assert.equal(fromQuery.windowObj.PersistencePipeline.isActive(), true);
+  assert.match(fromQuery.doc.getElementById("persistence-workspace").innerHTML, /Codex Persistent Exec/);
+  assert.equal(
+    fromQuery.apiCalls.some((c) => c.url.startsWith("/api/github/prs")),
+    false,
+    "skips Standard GitHub PR polling when booting into Persistence"
+  );
+
+  const fromLegacyQuery = createMockRuntime({}, null, { search: "?pipeline=v2" });
+  await fromLegacyQuery.flush();
+  assert.equal(fromLegacyQuery.doc.querySelector(".app-shell").dataset.pipelineMode, "persistence");
+
+  const fromStorage = createMockRuntime({}, null, { localStorage: { "awm.pipelineMode": "persistence" } });
+  await fromStorage.flush();
+  assert.equal(fromStorage.doc.querySelector(".app-shell").dataset.pipelineMode, "persistence");
+  assert.equal(fromStorage.windowObj.PersistencePipeline.isActive(), true);
+});
+
+test("Persistence pipeline loads cleanly when a repo has zero open PRs and never blocks on /api/state or /api/github/prs", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime(
+    {
+      project: {
+        id: "no-pr-repo",
+        name: "no-pr-repo",
+        display_name: "zunsxl/no-pr-repo",
+        path: "/tmp/no-pr-repo",
+        orch_dir: "/tmp/no-pr-repo/.orchestrator",
+        version: "",
+        versions: [],
+        version_source: "github",
+        version_meta: {},
+        local_cloned: true,
+      },
+      projects: [
+        {
+          id: "no-pr-repo",
+          name: "no-pr-repo",
+          display_name: "zunsxl/no-pr-repo",
+          path: "/tmp/no-pr-repo",
+          active_count: 0,
+          watchdog_healthy: false,
+          local_cloned: true,
+        },
+      ],
+      nodes: [],
+      edges: [],
+    },
+    async ({ url }) => {
+      if (url.startsWith("/api/persistence/state")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pipeline: {
+              id: "persistence",
+              name: "Persistence",
+              stages: [{ id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", skill: "/skill:codex-persistent-exec", status: "idle" }],
+            },
+            project: {
+              id: "no-pr-repo",
+              name: "zunsxl/no-pr-repo",
+              path: "/tmp/no-pr-repo",
+              local_cloned: true,
+            },
+            config: {
+              thinking_levels: ["low", "medium", "high", "xhigh", "persistent"],
+              default_thinking: "persistent",
+              default_threads: 6,
+              min_threads: 1,
+              max_threads: 16,
+              model: "gpt-6.3-astra",
+              soft_budget_minutes: 60,
+              hard_timeout_minutes: 65,
+              skill_available: true,
+            },
+            stage1: {
+              stage_id: "codex-persistent-exec",
+              status: "idle",
+              prompt: "",
+              thinking: "persistent",
+              threads: 6,
+              elapsed_seconds: 0,
+              session_id: "",
+              raw_log_tail: "",
+              last_message: "",
+              runs: [],
+            },
+          }),
+        };
+      }
+      return undefined;
+    },
+    { search: "?pipeline=persistence" }
+  );
+  await flush();
+
+  assert.equal(apiCalls.some((c) => c.url.startsWith("/api/state")), false, "Persistence boot does not wait on Standard /api/state");
+  assert.equal(apiCalls.some((c) => c.url.startsWith("/api/github/prs")), false, "Persistence boot does not require GitHub PR polling");
+  assert.equal(apiCalls.some((c) => c.url.startsWith("/api/persistence/state")), true, "Persistence boot loads /api/persistence/state");
+  assert.match(doc.getElementById("project-subtitle").textContent, /Persistence Pipeline/);
+  assert.doesNotMatch(doc.getElementById("project-subtitle").textContent, /No open PRs/);
+  assert.ok(doc.getElementById("pers-plan-dropzone"), "Stage 1 plan.md upload dropzone is rendered and ready");
+  assert.ok(doc.getElementById("btn-pers-start") && doc.getElementById("btn-pers-stop") && doc.getElementById("btn-pers-resume"));
+});
+
+test("Persistence renders all 5 stages (Codex Exec, Orchestrator, Quality Gates, Art Reviewer, Code Review) and spawns Remediation on issues", async () => {
+  const actions = [];
+  const makeMultiStageState = (rems = []) => ({
+    pipeline: {
+      id: "persistence",
+      name: "Persistence",
+      stages: [
+        { id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", short_name: "Codex Exec", skill: "/skill:codex-persistent-exec", kind: "codex", status: "completed", verdict: "PASS" },
+        { id: "orchestrator", index: 2, name: "Orchestrator", short_name: "Orchestrator", skill: "Supervises Gates, Art, Code & Remediation", kind: "orchestrator", status: "idle", verdict: "" },
+        { id: "quality-gates", index: 3, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates", status: "completed", verdict: "PASS" },
+        { id: "art-reviewer", index: 4, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "completed", verdict: "PASS" },
+        { id: "code-review", index: 5, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: "failed", verdict: "FAIL" },
+        { id: "release", index: 6, name: "Release", short_name: "Release", skill: "Build & GitHub Release", kind: "release", status: "idle", verdict: "" },
+      ],
+    },
+    project: { id: "demo", name: "zunsxl/demo", path: "/tmp/demo", local_cloned: true },
+    config: {
+      thinking_levels: ["low", "medium", "high", "xhigh", "persistent"],
+      default_thinking: "persistent",
+      default_threads: 6,
+      min_threads: 1,
+      max_threads: 16,
+      model: "gpt-6.3-astra",
+      sandbox: "danger-full-access",
+      soft_budget_minutes: 60,
+      hard_timeout_minutes: 65,
+      skill_available: true,
+    },
+    settings: { stage_remediation_passes: { "quality-gates": 2, "art-reviewer": 1, "code-review": 3 } },
+    stage1: { stage_id: "codex-persistent-exec", status: "completed", verdict: "PASS", sandbox: "danger-full-access", runs: [] },
+    stages: {
+      "codex-persistent-exec": { stage_id: "codex-persistent-exec", name: "Codex Persistent Exec", status: "completed", verdict: "PASS", sandbox: "danger-full-access" },
+      orchestrator: { stage_id: "orchestrator", name: "Orchestrator", status: "idle", verdict: "", remediation_passes_used: 0 },
+      "quality-gates": { stage_id: "quality-gates", name: "Deterministic Quality Gates", status: "completed", verdict: "PASS", command_label: "quality-gates/run_gates.py" },
+      "art-reviewer": { stage_id: "art-reviewer", name: "Art Reviewer", status: "completed", verdict: "PASS", provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      "code-review": { stage_id: "code-review", name: "Code Review", status: "failed", verdict: "FAIL", provider: "antigravity", model: "gemini-4-neon", thinking: "high", findings_summary: "Null deref in parser.py" },
+      release: { stage_id: "release", name: "Release", status: "idle", verdict: "", provider: "antigravity", model: "gemini-4-neon", thinking: "high", release_tag: "v0.2.2", release_url: "https://github.com/zunsxl/demo/releases/tag/v0.2.2" },
+    },
+    remediations: rems,
+    runs: [],
+  });
+
+  let currentRems = [];
+  const { doc, flush } = createMockRuntime(
+    {},
+    async ({ url, body }) => {
+      if (url.startsWith("/api/persistence/state")) {
+        return { ok: true, status: 200, json: async () => makeMultiStageState(currentRems) };
+      }
+      if (url === "/api/persistence/stage/override") {
+        actions.push({ url, body });
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: makeMultiStageState(currentRems) }) };
+      }
+      if (url === "/api/persistence/settings") {
+        actions.push({ url, body });
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: makeMultiStageState(currentRems) }) };
+      }
+      if (url === "/api/persistence/stage/action") {
+        actions.push({ url, body });
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: makeMultiStageState(currentRems) }) };
+      }
+      if (url === "/api/persistence/remediate") {
+        actions.push({ url, body });
+        currentRems = [
+          {
+            id: "REM-1",
+            source_stage: body.source_stage,
+            pass_number: 1,
+            status: "completed",
+            sandbox: "danger-full-access",
+            commit_sha: "abc1234",
+            pushed: true,
+            raw_log_tail: "Fixed null deref cleanly.",
+          },
+        ];
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: makeMultiStageState(currentRems) }) };
+      }
+      return undefined;
+    },
+    { search: "?pipeline=persistence" }
+  );
+  await flush();
+
+  const ws = doc.getElementById("persistence-workspace");
+  assert.doesNotMatch(ws.innerHTML, /danger-full-access/, "Stage 1 omits --sandbox danger-full-access visual");
+  for (const sid of ["codex-persistent-exec", "orchestrator", "quality-gates", "art-reviewer", "code-review", "release"]) {
+    assert.ok(ws.querySelector(`[data-stage-select="${sid}"]`), `Expected stage node ${sid} on Persistence track`);
+  }
+
+  // Stage 1 has NO Stage Model picker (always gpt-6.3-astra / persistent)
+  assert.equal(ws.querySelector('[data-stage-model-picker="codex-persistent-exec"]'), null);
+
+  // Click Orchestrator stage -> has Provider + Model + Thinking, Start/Stop/Resume, NO auto-handoff toggle, NO remediation selector
+  ws.querySelector('[data-stage-select="orchestrator"]').click();
+  await flush();
+  assert.equal(doc.getElementById("pers-auto-orchestrate"), null, "Orchestrator must omit auto-handoff toggle");
+  assert.equal(doc.getElementById("pers-max-rem"), null, "Orchestrator must omit remediation count selector");
+  assert.equal(doc.getElementById("pers-stage-rem-passes"), null, "Orchestrator must not render per-stage remediation selector");
+  assert.ok(
+    doc.getElementById("btn-pers-stage-start") &&
+      doc.getElementById("btn-pers-stage-stop") &&
+      doc.getElementById("btn-pers-stage-resume"),
+    "Stage 2 Orchestrator renders Start, Stop, and Resume"
+  );
+  const orchPicker = ws.querySelector('[data-stage-model-picker="orchestrator"]');
+  assert.ok(
+    orchPicker.querySelector(".pers-sel-provider") &&
+      orchPicker.querySelector(".pers-sel-model") &&
+      orchPicker.querySelector(".pers-sel-thinking"),
+    "Stage 2 Orchestrator renders provider/model/thinking selectors"
+  );
+  doc.getElementById("btn-pers-stage-start").click();
+  await flush();
+  assert.equal(actions[0].url, "/api/persistence/stage/action");
+  assert.equal(actions[0].body.project, "demo");
+  assert.equal(actions[0].body.stage_id, "orchestrator");
+  assert.equal(actions[0].body.action, "start");
+  assert.ok(actions[0].body.provider && actions[0].body.model && actions[0].body.thinking);
+
+  // Verify Stages 3, 4, 5 all render Start / Stop / Resume + Provider / Model / Thinking + individual Remediation Passes selector
+  for (const [sid, expectedRem] of [
+    ["quality-gates", "2"],
+    ["art-reviewer", "1"],
+    ["code-review", "3"],
+  ]) {
+    ws.querySelector(`[data-stage-select="${sid}"]`).click();
+    await flush();
+    assert.ok(
+      doc.getElementById("btn-pers-stage-start") &&
+        doc.getElementById("btn-pers-stage-stop") &&
+        doc.getElementById("btn-pers-stage-resume"),
+      `Stage ${sid} must render Start, Stop, and Resume`
+    );
+    const remSel = doc.getElementById("pers-stage-rem-passes");
+    assert.ok(remSel, `Stage ${sid} must render its own Remediation Passes selector`);
+    assert.equal(remSel.value, expectedRem);
+  }
+
+  // On failed Code Review stage -> update its remediation pass count, save model override, test Resume, and spawn Remediation
+  const crRemSel = doc.getElementById("pers-stage-rem-passes");
+  crRemSel.value = "4";
+  crRemSel.dispatchEvent({ type: "change" });
+  await flush();
+  assert.deepEqual(actions[1], {
+    url: "/api/persistence/settings",
+    body: { project: "demo", stage_id: "code-review", remediation_passes: 4 },
+  });
+
+  const crPicker = ws.querySelector('[data-stage-model-picker="code-review"]');
+  assert.ok(crPicker.querySelector(".pers-sel-provider") && crPicker.querySelector(".pers-sel-model") && crPicker.querySelector(".pers-sel-thinking"));
+  const crThink = crPicker.querySelector(".pers-sel-thinking");
+  crThink.value = "medium";
+  crThink.dispatchEvent({ type: "change" });
+  await flush();
+  assert.equal(actions[2].url, "/api/persistence/stage/override");
+  assert.equal(actions[2].body.stage_id, "code-review");
+  assert.equal(actions[2].body.thinking, "medium");
+
+  doc.getElementById("btn-pers-stage-resume").click();
+  await flush();
+  assert.equal(actions[3].url, "/api/persistence/stage/action");
+  assert.equal(actions[3].body.stage_id, "code-review");
+  assert.equal(actions[3].body.action, "resume");
+
+  doc.getElementById("btn-pers-remediate").click();
+  await flush();
+  assert.deepEqual(actions[4], {
+    url: "/api/persistence/remediate",
+    body: { project: "demo", source_stage: "code-review" },
+  });
+  assert.match(ws.innerHTML, /REM-1/);
+  assert.match(ws.innerHTML, /Fixed null deref cleanly\./);
+
+  // Inspect Stage 6 Release: shows prerequisite pills, Provider/Model/Thinking, Start/Stop/Resume, disabled Start while Code Review failed, and release URL banner
+  ws.querySelector('[data-stage-select="release"]').click();
+  await flush();
+  assert.ok(ws.querySelector('[data-stage-model-picker="release"]'), "Stage 6 Release renders Provider/Model/Thinking picker");
+  assert.ok(
+    doc.getElementById("btn-pers-stage-start") &&
+      doc.getElementById("btn-pers-stage-stop") &&
+      doc.getElementById("btn-pers-stage-resume"),
+    "Stage 6 Release renders Start, Stop, and Resume"
+  );
+  assert.equal(doc.getElementById("btn-pers-stage-start").disabled, true, "Release Start disabled until Code Review passes");
+  assert.match(ws.innerHTML, /GitHub Release Published/);
+  assert.match(ws.innerHTML, /https:\/\/github\.com\/zunsxl\/demo\/releases\/tag\/v0\.2\.2/);
+});
+
+test("Default Models drawer isolates Standard and Persistence roles, fetches, and saves per active pipeline", async () => {
+  const savedPosts = [];
+  const { doc, apiCalls, flush } = createMockRuntime(
+    {},
+    async ({ url, method, body }) => {
+      if (url.startsWith("/api/models") && url.includes("pipeline=persistence")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pipeline: "persistence",
+            providers: {
+              "openai-codex": ["gpt-6.3-astra", "gpt-5.4"],
+              antigravity: ["gemini-4-neon"],
+              "google-ai-ultra": ["gemini-2.5-pro"],
+            },
+            model_thinking_levels: {
+              "openai-codex/gpt-6.3-astra": ["low", "medium", "high", "xhigh", "persistent"],
+              "openai-codex/gpt-5.4": ["low", "medium", "high", "xhigh", "persistent"],
+              "antigravity/gemini-4-neon": ["low", "medium", "high", "xhigh"],
+              "google-ai-ultra/gemini-2.5-pro": ["low", "medium", "high"],
+            },
+            thinking_levels: ["low", "medium", "high", "xhigh", "persistent"],
+            defaults: {
+              "codex-persistent-exec": { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "persistent" },
+              remediation: { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "persistent" },
+              orchestrator: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+              "art-reviewer": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+              "code-reviewer": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+              release: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+            },
+            saved_defaults: {},
+            defaults_path: "~/.config/agent-workflow-monitor/persistence-default-models.json",
+          }),
+        };
+      }
+      if (url === "/api/defaults/models" && method === "POST") {
+        savedPosts.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            pipeline: body.pipeline,
+            defaults: body.roles || {},
+            saved_defaults: body.reset ? {} : body.roles || {},
+            defaults_path:
+              body.pipeline === "persistence"
+                ? "~/.config/agent-workflow-monitor/persistence-default-models.json"
+                : "~/.config/agent-workflow-monitor/default-models.json",
+          }),
+        };
+      }
+      return undefined;
+    }
+  );
+  await flush();
+
+  // Open Default Models in Standard mode -> shows 13 Standard roles and saves with pipeline="standard"
+  doc.getElementById("btn-default-models").click();
+  await flush();
+  const body = doc.getElementById("defaults-drawer-body");
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 13);
+  assert.ok(body.querySelector('[data-default-role="product-manager"]'));
+  assert.equal(body.querySelector('[data-default-role="codex-persistent-exec"]'), null);
+
+  doc.getElementById("btn-defaults-save").click();
+  await flush();
+  assert.equal(savedPosts[0].pipeline, "standard");
+  assert.ok("product-manager" in savedPosts[0].roles);
+  assert.ok(!("codex-persistent-exec" in savedPosts[0].roles));
+
+  // Flip to Persistence while drawer is open -> drawer switches to 5 configurable Persistence roles & fetches pipeline=persistence
+  doc.querySelector('#pipeline-mode-switch [data-pipeline-mode="persistence"]').click();
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/models") && c.url.includes("pipeline=persistence")));
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 5);
+  assert.equal(body.querySelector('[data-default-role="codex-persistent-exec"]'), null);
+  assert.ok(body.querySelector('[data-default-role="remediation"]'));
+  assert.ok(body.querySelector('[data-default-role="release"]'));
+  assert.equal(body.querySelector('[data-default-role="product-manager"]'), null);
+
+  // Change Persistence code-reviewer and save -> posts pipeline="persistence" only
+  const crProv = body.querySelector('[data-default-role="code-reviewer"] .def-sel-provider');
+  crProv.value = "google-ai-ultra";
+  crProv.dispatchEvent({ type: "change" });
+  await flush();
+  doc.getElementById("btn-defaults-save").click();
+  await flush();
+
+  assert.equal(savedPosts[1].pipeline, "persistence");
+  assert.equal(savedPosts[1].roles["code-reviewer"].provider, "google-ai-ultra");
+  assert.equal(savedPosts[1].roles["code-reviewer"].model, "gemini-2.5-pro");
+  assert.ok("remediation" in savedPosts[1].roles);
+  assert.ok(!("codex-persistent-exec" in savedPosts[1].roles));
+  assert.ok(!("product-manager" in savedPosts[1].roles));
+});
+
 
 
 

@@ -18,7 +18,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell" data-pipeline-mode="standard">
     <!-- Top Header -->
     <header class="topbar">
       <div class="topbar-left">
@@ -29,12 +29,16 @@
             <div class="subtitle" id="project-subtitle">Connecting to orchestrator...</div>
           </div>
         </div>
+        <div class="pipeline-mode-switch" id="pipeline-mode-switch" role="tablist" aria-label="Pipeline selector">
+          <button class="pipeline-mode-btn active" data-pipeline-mode="standard" type="button" role="tab" aria-selected="true" title="Standard Spec &amp; Orchestrator Pipeline">Standard</button>
+          <button class="pipeline-mode-btn" data-pipeline-mode="persistence" type="button" role="tab" aria-selected="false" title="Switch to Persistence Pipeline">Persistence</button>
+        </div>
         <select id="project-select" class="version-select" title="Select GitHub / local project"></select>
         <button id="btn-clone-project" class="btn-secondary" style="display:none;" title="Clone this GitHub repository locally">Clone Locally</button>
-        <select id="version-select" class="version-select" title="Select open PR version"></select>
+        <select id="version-select" class="version-select" data-pipeline-scope="standard" title="Select open PR version"></select>
       </div>
 
-      <div class="topbar-center" id="summary-pills">
+      <div class="topbar-center" id="summary-pills" data-pipeline-scope="standard">
         <!-- Populated dynamically -->
       </div>
 
@@ -44,21 +48,21 @@
           <input type="checkbox" id="auto-refresh" checked />
           <span>Live (3s)</span>
         </label>
-        <button id="btn-activity-summary" class="btn-secondary btn-activity" type="button" title="Plain-English live summary of what the pipeline, orchestrator, and overseer are doing right now">💬 What's Happening</button>
-        <button id="btn-upload-plan" class="btn-secondary" type="button" title="Upload a plan.md to generate a technical spec and open a vX.Y.Z-spec PR via Software Architect">📤 Upload Plan</button>
+        <button id="btn-activity-summary" class="btn-secondary btn-activity" data-pipeline-scope="standard" type="button" title="Plain-English live summary of what the pipeline, orchestrator, and overseer are doing right now">💬 What's Happening</button>
+        <button id="btn-upload-plan" class="btn-secondary" data-pipeline-scope="standard" type="button" title="Upload a plan.md to generate a technical spec and open a vX.Y.Z-spec PR via Software Architect">📤 Upload Plan</button>
         <button id="btn-shared-files" class="btn-secondary" type="button" title="Browse and share AI-generated files (images, PDFs, docs, etc.) saved in ~/agent-files">📁 Files</button>
         <button id="btn-default-models" class="btn-secondary" type="button" title="Configure and persist default models for all roles (individual pipeline cards act as per-run overrides)">⚙ Default Models</button>
-        <button id="btn-check-prs" class="btn-secondary" title="Check GitHub for open vX.Y.Z-spec pull requests">Check PRs</button>
+        <button id="btn-check-prs" class="btn-secondary" data-pipeline-scope="standard" title="Check GitHub for open vX.Y.Z-spec pull requests">Check PRs</button>
         <button id="btn-refresh" class="btn-secondary">Refresh</button>
       </div>
     </header>
 
     <!-- Orchestrator Hub Strip -->
-    <button id="btn-mobile-hub-toggle" class="mobile-hub-toggle" type="button">
+    <button id="btn-mobile-hub-toggle" class="mobile-hub-toggle" data-pipeline-scope="standard" type="button">
       <span>Watchdog &amp; Environment Summary</span>
       <span id="mobile-hub-summary">Tap to expand ▾</span>
     </button>
-    <section class="hub-strip" id="hub-strip">
+    <section class="hub-strip" id="hub-strip" data-pipeline-scope="standard">
       <div class="hub-card">
         <div class="hub-label">Orchestrator &amp; Watchdog</div>
         <div class="hub-value" id="hub-watchdog">--</div>
@@ -92,13 +96,13 @@
     <section class="usage-strip" id="usage-strip" style="display:none;"></section>
 
     <!-- GitHub Spec PR Watcher & Autonomous Pipeline Launcher -->
-    <section class="pr-launch-bar" id="pr-launch-bar" style="display:none;"></section>
+    <section class="pr-launch-bar" id="pr-launch-bar" data-pipeline-scope="standard" style="display:none;"></section>
 
     <!-- External Pipeline Observer (Overseer — sits outside the pipeline DAG) -->
-    <section class="overseer-strip" id="overseer-strip" style="display:none;" aria-label="Overseer Pipeline Observer"></section>
+    <section class="overseer-strip" id="overseer-strip" data-pipeline-scope="standard" style="display:none;" aria-label="Overseer Pipeline Observer"></section>
 
     <!-- Main Workspace: Delegation Full-Canvas 3D Studio + Floating Glass HUD / Classic DAG + Inspector Drawer -->
-    <main class="workspace">
+    <main class="workspace" data-pipeline-scope="standard">
       <section class="canvas-pane">
         <div class="canvas-toolbar">
           <div class="canvas-toolbar-left">
@@ -193,8 +197,11 @@
       </aside>
     </main>
 
+    <!-- Isolated Persistence Pipeline Workspace (flipped via topbar Pipeline Switch) -->
+    <main class="v2-workspace" id="persistence-workspace" data-pipeline-scope="persistence" aria-label="Persistence Pipeline Workspace"></main>
+
     <!-- Bottom Activity & System Tabs -->
-    <footer class="bottom-drawer">
+    <footer class="bottom-drawer" data-pipeline-scope="standard">
       <div class="tabs-header">
         <div class="tab-buttons">
           <button class="tab-btn active" data-tab="timeline">Activity Timeline</button>
@@ -402,7 +409,7 @@
     </div>
 
     <!-- Mobile Bottom Navigation Bar (visible <= 768px) -->
-    <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation">
+    <nav class="mobile-nav" id="mobile-nav" data-pipeline-scope="standard" aria-label="Mobile navigation">
       <button class="mobile-nav-btn active" data-view="pipeline" type="button">
         <span class="mnav-ico">◈</span>
         <span>Pipeline</span>
@@ -427,6 +434,7 @@
   </div>
 
   <script type="module" src="/office3d.js"></script>
+  <script src="/persistence-pipeline.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

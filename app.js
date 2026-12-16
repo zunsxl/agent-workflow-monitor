@@ -3,6 +3,27 @@
   const csrfMeta = document.querySelector('meta[name="csrf-token"]');
   const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
 
+  const PIPELINE_MODE_STORAGE_KEY = "awm.pipelineMode";
+  const VALID_PIPELINE_MODES = new Set(["standard", "persistence"]);
+
+  function normalizePipelineMode(mode) {
+    const m = String(mode || "").trim().toLowerCase();
+    if (m === "v2") return "persistence";
+    return VALID_PIPELINE_MODES.has(m) ? m : "standard";
+  }
+
+  function readInitialPipelineMode() {
+    const fromUrl = initialParams.get("pipeline");
+    if (fromUrl) return normalizePipelineMode(fromUrl);
+    try {
+      const saved = window.localStorage ? window.localStorage.getItem(PIPELINE_MODE_STORAGE_KEY) : null;
+      if (saved) return normalizePipelineMode(saved);
+    } catch {
+      // ignore storage restrictions
+    }
+    return "standard";
+  }
+
   const ALL_PIPELINE_ROLES = [
     { key: "product-manager", label: "Product Manager" },
     { key: "pm-cold-review", label: "Cold Review (PM)" },
@@ -19,8 +40,17 @@
     { key: "overseer-remediator", label: "Overseer Remediator (Escalation)" },
   ];
 
+  const PERSISTENCE_PIPELINE_ROLES = [
+    { key: "remediation", label: "Remediation Worker" },
+    { key: "orchestrator", label: "Orchestrator (Stage 2)" },
+    { key: "art-reviewer", label: "Art Reviewer (Stage 4)" },
+    { key: "code-reviewer", label: "Code Reviewer (Stage 5)" },
+    { key: "release", label: "Release Gate (Stage 6)" },
+  ];
+
   const state = {
     data: null,
+    projectsList: [],
     projectId: initialParams.get("project") || null,
     version: initialParams.get("version") || null,
     requestedPr: initialParams.get("pr") ? Number(initialParams.get("pr")) : null,
@@ -67,6 +97,7 @@
     activityLoading: false,
     activityError: "",
     activityFetchSeq: 0,
+    pipelineMode: readInitialPipelineMode(),
     pipelineViewMode: "delegation",
     delegRailTab: "activity",
     glassHudTab: "active",
@@ -147,6 +178,7 @@
     projectName: document.getElementById("project-name"),
     projectSubtitle: document.getElementById("project-subtitle"),
     watchdogDot: document.getElementById("watchdog-dot"),
+    pipelineModeSwitch: document.getElementById("pipeline-mode-switch"),
     projectSelect: document.getElementById("project-select"),
     btnCloneProject: document.getElementById("btn-clone-project"),
     versionSelect: document.getElementById("version-select"),
@@ -721,22 +753,28 @@
 
   async function fetchModels() {
     const seq = ++state.modelsFetchSeq;
+    const requestedPipeline = state.pipelineMode;
     try {
-      const url = `/api/models${buildQuery({ project: state.projectId })}`;
+      const url = `/api/models${buildQuery({ project: state.projectId, pipeline: requestedPipeline })}`;
       const res = await fetch(url, { cache: "no-store" });
-      if (seq !== state.modelsFetchSeq || !res.ok) return;
+      if (seq !== state.modelsFetchSeq || !res.ok || requestedPipeline !== state.pipelineMode) return;
       const catalog = await res.json();
-      if (seq !== state.modelsFetchSeq) return;
+      if (seq !== state.modelsFetchSeq || requestedPipeline !== state.pipelineMode) return;
       state.modelCatalog = catalog;
-      if (!isUserEditingSelect(els.prLaunchBar)) renderPrLaunchBar();
-      if (state.data) {
-        if (!isUserEditingSelect(els.delegationView)) renderDelegationView(state.data);
-        if (!isUserEditingSelect(els.dagCanvas)) renderDAG(state.data);
-        if (!isUserEditingSelect(els.inspector)) renderInspector(state.data);
-        if (state.overseerOpen && !isUserEditingSelect(els.overseerDrawerBody)) renderOverseerDrawer(state.data);
+      if (window.PersistencePipeline && typeof window.PersistencePipeline.onModelCatalogUpdate === "function") {
+        window.PersistencePipeline.onModelCatalogUpdate(catalog);
       }
-      syncPmModelSelectors();
-      syncPlanModelSelectors();
+      if (state.pipelineMode === "standard") {
+        if (!isUserEditingSelect(els.prLaunchBar)) renderPrLaunchBar();
+        if (state.data) {
+          if (!isUserEditingSelect(els.delegationView)) renderDelegationView(state.data);
+          if (!isUserEditingSelect(els.dagCanvas)) renderDAG(state.data);
+          if (!isUserEditingSelect(els.inspector)) renderInspector(state.data);
+          if (state.overseerOpen && !isUserEditingSelect(els.overseerDrawerBody)) renderOverseerDrawer(state.data);
+        }
+        syncPmModelSelectors();
+        syncPlanModelSelectors();
+      }
       if (state.defaultsOpen && !state.defaultsDirty) {
         renderDefaultModelsDrawer();
       }
@@ -764,15 +802,56 @@
     },
   ];
 
+  const PERSISTENCE_DEFAULT_MODEL_GROUPS = [
+    {
+      title: "Remediation (Codex)",
+      roles: ["remediation"],
+    },
+    {
+      title: "Supervision, Reviews & Release",
+      roles: ["orchestrator", "art-reviewer", "code-reviewer", "release"],
+    },
+  ];
+
+  function getActiveDefaultsPipelineSpec() {
+    if (state.pipelineMode === "persistence") {
+      return {
+        pipeline: "persistence",
+        label: "Persistence",
+        roles: PERSISTENCE_PIPELINE_ROLES,
+        groups: PERSISTENCE_DEFAULT_MODEL_GROUPS,
+        subtitle: "Persistence pipeline defaults · isolated from Standard · persisted separately",
+        defaultPath: "~/.config/agent-workflow-monitor/persistence-default-models.json",
+        banner:
+          "Changes saved here apply <strong>only to the Persistence pipeline</strong> (Remediation, Orchestrator, Art Reviewer, Code Review, Release Gate; Stage 1 is fixed to <code>gpt-6.3-astra</code>) and are stored separately from Standard defaults.",
+      };
+    }
+    return {
+      pipeline: "standard",
+      label: "Standard",
+      roles: ALL_PIPELINE_ROLES,
+      groups: DEFAULT_MODEL_GROUPS,
+      subtitle: "Standard pipeline defaults · isolated from Persistence · stage cards override per run",
+      defaultPath: "~/.config/agent-workflow-monitor/default-models.json",
+      banner:
+        "Changes saved here apply <strong>only to the Standard pipeline</strong> and persist across restarts. Model pickers on individual pipeline cards only create per-run overrides.",
+    };
+  }
+
   function initDefaultsDraftFromCatalog() {
+    const spec = getActiveDefaultsPipelineSpec();
     const defaults = (state.modelCatalog && state.modelCatalog.defaults) || {};
     const draft = {};
-    for (const r of ALL_PIPELINE_ROLES) {
-      const cfg = defaults[r.key] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+    for (const r of spec.roles) {
+      const fallback =
+        spec.pipeline === "persistence" && (r.key === "codex-persistent-exec" || r.key === "remediation")
+          ? { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "persistent" }
+          : { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+      const cfg = defaults[r.key] || fallback;
       const { selected } = buildSelectOptionsHtml({
-        provider: cfg.provider || "antigravity",
-        model: cfg.model || "gemini-4-neon",
-        thinking: cfg.thinking || "high",
+        provider: cfg.provider || fallback.provider,
+        model: cfg.model || fallback.model,
+        thinking: cfg.thinking || fallback.thinking,
       });
       draft[r.key] = { ...selected };
     }
@@ -782,14 +861,15 @@
 
   function updateDefaultsStatusLine() {
     if (!els.defaultsStatus) return;
-    const pathStr = (state.modelCatalog && state.modelCatalog.defaults_path) || "~/.config/agent-workflow-monitor/default-models.json";
+    const spec = getActiveDefaultsPipelineSpec();
+    const pathStr = (state.modelCatalog && state.modelCatalog.defaults_path) || spec.defaultPath;
     els.defaultsStatus.className = `defaults-status ${state.defaultsStatusKind || ""}`.trim();
     if (state.defaultsStatusText) {
       els.defaultsStatus.textContent = state.defaultsStatusText;
     } else if (state.defaultsDirty) {
-      els.defaultsStatus.textContent = "Unsaved changes — click Save Defaults to persist.";
+      els.defaultsStatus.textContent = `Unsaved ${spec.label} changes — click Save Defaults to persist.`;
     } else {
-      els.defaultsStatus.textContent = `Stored in ${pathStr}`;
+      els.defaultsStatus.textContent = `${spec.label} defaults stored in ${pathStr}`;
     }
     if (els.btnDefaultsSave) els.btnDefaultsSave.disabled = state.defaultsBusy;
     if (els.btnDefaultsReset) els.btnDefaultsReset.disabled = state.defaultsBusy;
@@ -797,20 +877,32 @@
 
   function renderDefaultModelsDrawer() {
     if (!els.defaultsDrawerBody) return;
+    const spec = getActiveDefaultsPipelineSpec();
+    if (els.defaultsDrawerSub) {
+      els.defaultsDrawerSub.textContent = spec.subtitle;
+    }
     if (!state.defaultsDirty) {
       initDefaultsDraftFromCatalog();
     }
     const savedDefaults = (state.modelCatalog && state.modelCatalog.saved_defaults) || {};
-    const labelByKey = new Map(ALL_PIPELINE_ROLES.map((r) => [r.key, r.label]));
+    const labelByKey = new Map(spec.roles.map((r) => [r.key, r.label]));
 
-    const groupsHtml = DEFAULT_MODEL_GROUPS.map((grp) => {
+    const groupsHtml = spec.groups.map((grp) => {
       const rowsHtml = grp.roles
         .map((rk) => {
-          const sel = state.defaultsDraft[rk] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+          const fallback =
+            spec.pipeline === "persistence" && (rk === "codex-persistent-exec" || rk === "remediation")
+              ? { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "persistent" }
+              : { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+          const isStage1Codex = spec.pipeline === "persistence" && rk === "codex-persistent-exec";
+          const sel = state.defaultsDraft[rk] || fallback;
           const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
-          state.defaultsDraft[rk] = { ...selected };
+          state.defaultsDraft[rk] = {
+            ...selected,
+            thinking: isStage1Codex ? "persistent" : selected.thinking,
+          };
           const isSaved = Boolean(savedDefaults[rk]);
-          const badgeText = isSaved ? "Saved Default" : "Repo Default";
+          const badgeText = isSaved ? "Saved Default" : `${spec.label} Built-in`;
           return `
             <div class="defaults-role-row ${isSaved ? "is-saved" : ""}" data-default-role="${esc(rk)}">
               <div class="defaults-role-head">
@@ -820,16 +912,20 @@
                 </div>
                 <span class="defaults-badge ${isSaved ? "saved" : ""}">${esc(badgeText)}</span>
               </div>
-              <div class="defaults-select-grid">
+              <div class="defaults-select-grid ${isStage1Codex ? "defaults-select-grid-2col" : ""}">
                 <select class="pr-select def-sel-provider" data-role="${esc(rk)}" title="Default Provider">
                   ${providerNames.map((p) => `<option value="${esc(p)}" ${p === selected.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
                 </select>
                 <select class="pr-select def-sel-model" data-role="${esc(rk)}" title="Default Model">
                   ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === selected.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
                 </select>
-                <select class="pr-select def-sel-thinking" data-role="${esc(rk)}" title="Default Thinking">
+                ${
+                  isStage1Codex
+                    ? ""
+                    : `<select class="pr-select def-sel-thinking" data-role="${esc(rk)}" title="Default Thinking">
                   ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === selected.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
-                </select>
+                </select>`
+                }
               </div>
             </div>
           `;
@@ -844,8 +940,8 @@
     }).join("");
 
     els.defaultsDrawerBody.innerHTML = `
-      <div class="defaults-banner">
-        Changes saved here persist across restarts and become the baseline <strong>Default</strong> for every pipeline stage and CLI run. Model pickers on individual pipeline cards only create per-run overrides.
+      <div class="defaults-banner" data-defaults-pipeline="${esc(spec.pipeline)}">
+        ${spec.banner}
       </div>
       ${groupsHtml}
     `;
@@ -858,17 +954,20 @@
         const provEl = row.querySelector(".def-sel-provider");
         const modEl = row.querySelector(".def-sel-model");
         const thinkEl = row.querySelector(".def-sel-thinking");
-        if (!provEl || !modEl || !thinkEl) return;
+        if (!provEl || !modEl) return;
         const prov = provEl.value;
         let mod = modEl.value;
-        let think = thinkEl.value;
+        const isStage1Codex = state.pipelineMode === "persistence" && rk === "codex-persistent-exec";
+        let think = isStage1Codex ? "persistent" : (thinkEl ? thinkEl.value : "high");
         if (selEl.classList.contains("def-sel-provider")) {
           const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
           if (provModels.length && !provModels.includes(mod)) {
             mod = provModels[0];
           }
         }
-        think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
+        if (!isStage1Codex) {
+          think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
+        }
         state.defaultsDraft[rk] = { provider: prov, model: mod, thinking: think };
         state.defaultsDirty = true;
         state.defaultsStatusText = "";
@@ -904,14 +1003,15 @@
 
   async function saveDefaultModelsFromDrawer(reset = false) {
     if (state.defaultsBusy) return;
+    const spec = getActiveDefaultsPipelineSpec();
     state.defaultsBusy = true;
-    state.defaultsStatusText = reset ? "Resetting defaults..." : "Saving defaults...";
+    state.defaultsStatusText = reset ? `Resetting ${spec.label} defaults...` : `Saving ${spec.label} defaults...`;
     state.defaultsStatusKind = "";
     updateDefaultsStatusLine();
     try {
       const payload = reset
-        ? { project: state.projectId, reset: true }
-        : { project: state.projectId, roles: state.defaultsDraft };
+        ? { project: state.projectId, pipeline: spec.pipeline, reset: true }
+        : { project: state.projectId, pipeline: spec.pipeline, roles: state.defaultsDraft };
       const res = await fetch("/api/defaults/models", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
@@ -924,6 +1024,7 @@
         return;
       }
       if (!state.modelCatalog) state.modelCatalog = {};
+      if (data.pipeline) state.modelCatalog.pipeline = data.pipeline;
       if (data.defaults) state.modelCatalog.defaults = data.defaults;
       if (data.builtin_defaults) state.modelCatalog.builtin_defaults = data.builtin_defaults;
       if (data.saved_defaults !== undefined) state.modelCatalog.saved_defaults = data.saved_defaults;
@@ -935,19 +1036,25 @@
 
       state.defaultsDirty = false;
       state.defaultsStatusText = reset
-        ? "Reverted to built-in repo defaults."
-        : "Saved! Persisted defaults now apply to all pipelines (unless overridden per run).";
+        ? `Reverted to built-in ${spec.label} defaults.`
+        : `Saved! Persisted ${spec.label} defaults (isolated from other pipelines).`;
       state.defaultsStatusKind = "ok";
       renderDefaultModelsDrawer();
-      renderPrLaunchBar(true);
-      syncPmModelSelectors();
-      syncPlanModelSelectors();
-      if (state.data) {
-        renderDelegationView(state.data);
-        renderDAG(state.data);
-        renderInspector(state.data);
+      if (state.pipelineMode === "persistence") {
+        if (window.PersistencePipeline && typeof window.PersistencePipeline.onRefresh === "function") {
+          window.PersistencePipeline.onRefresh();
+        }
+      } else {
+        renderPrLaunchBar(true);
+        syncPmModelSelectors();
+        syncPlanModelSelectors();
+        if (state.data) {
+          renderDelegationView(state.data);
+          renderDAG(state.data);
+          renderInspector(state.data);
+        }
+        fetchState();
       }
-      fetchState();
     } catch (err) {
       state.defaultsStatusText = String(err || "Network error");
       state.defaultsStatusKind = "err";
@@ -3041,6 +3148,9 @@
       state.projectId = data.project.id;
       state.version = data.project.version;
       state.lastUpdatedAt = Date.now();
+      if (window.PersistencePipeline && typeof window.PersistencePipeline.onProjectChange === "function") {
+        window.PersistencePipeline.onProjectChange(getCurrentProjectInfo());
+      }
 
       if (state.selectedLogFile && state.selectedId) {
         const selected = data.nodes.find((n) => n.id === state.selectedId);
@@ -3594,7 +3704,11 @@
     const toolkitTag = pipe.orchestrator_toolkit ? "  •  DAG Toolkit" : "";
     const verDisplay = d.project.version || "No open PRs";
     const locDisplay = d.project.local_cloned === false ? "GitHub only (not cloned locally)" : d.project.path;
-    els.projectSubtitle.textContent = `${locDisplay}  •  ${verDisplay}${srcTag}${toolkitTag}`;
+    if (state.pipelineMode === "persistence") {
+      els.projectSubtitle.textContent = `${locDisplay}  •  Persistence Pipeline`;
+    } else {
+      els.projectSubtitle.textContent = `${locDisplay}  •  ${verDisplay}${srcTag}${toolkitTag}`;
+    }
 
     if (els.btnCloneProject) {
       els.btnCloneProject.style.display = d.project.local_cloned === false && d.project.github_slug ? "" : "none";
@@ -3641,32 +3755,9 @@
     // Project dropdown (always visible across all GitHub owner repos + local projects)
     const projects = d.projects || [];
     if (projects.length) {
-      els.projectSelect.style.display = "";
-      const projKey = projects
-        .map((p) => `${p.id}:${p.active_count}:${p.watchdog_healthy}:${p.local_cloned}`)
-        .join("|");
-      if (els.projectSelect.dataset.key !== projKey) {
-        els.projectSelect.dataset.key = projKey;
-        els.projectSelect.innerHTML = projects
-          .map((p) => {
-            const label = p.display_name || p.name;
-            const indicator =
-              p.local_cloned === false
-                ? " (GitHub only)"
-                : p.active_count > 0
-                  ? ` (${p.active_count} active)`
-                  : p.watchdog_healthy
-                    ? " (live)"
-                    : "";
-            return `<option value="${esc(p.id)}" ${p.id === d.project.id ? "selected" : ""}>${esc(label)}${esc(indicator)}</option>`;
-          })
-          .join("");
-      } else {
-        els.projectSelect.value = d.project.id;
-      }
-    } else {
-      els.projectSelect.style.display = "none";
+      state.projectsList = projects;
     }
+    renderProjectSelector(projects, d.project.id);
 
     // Version dropdown (tracked strictly from OPEN GitHub PRs when repo has a GitHub remote)
     const versions = d.project.versions || [];
@@ -5121,10 +5212,22 @@
     if (els.inspector) els.inspector.classList.add("collapsed");
     setPrFeedback("");
     setOverseerFeedback("");
+    if (state.pipelineMode === "persistence") {
+      syncHeaderForPersistence(getCurrentProjectInfo());
+      fetchModels();
+      fetchUsage(false);
+      if (window.PersistencePipeline && typeof window.PersistencePipeline.onProjectChange === "function") {
+        window.PersistencePipeline.onProjectChange(getCurrentProjectInfo());
+      }
+      return;
+    }
     fetchState();
     fetchModels();
     fetchGithubPrs(true);
     fetchUsage(false);
+    if (window.PersistencePipeline && typeof window.PersistencePipeline.onProjectChange === "function") {
+      window.PersistencePipeline.onProjectChange(getCurrentProjectInfo());
+    }
     if (state.pmChatOpen) fetchPmChat();
     if (state.planUploadOpen) fetchPlanUploadStatus();
   });
@@ -5179,6 +5282,16 @@
   }
 
   els.btnRefresh.addEventListener("click", () => {
+    if (state.pipelineMode === "persistence") {
+      state.lastUpdatedAt = Date.now();
+      updateClock();
+      if (window.PersistencePipeline && typeof window.PersistencePipeline.onRefresh === "function") {
+        window.PersistencePipeline.onRefresh();
+      }
+      fetchModels();
+      fetchUsage(true);
+      return;
+    }
     fetchState();
     fetchGithubPrs(false);
     fetchUsage(true);
@@ -5572,16 +5685,207 @@
     els.inspector.classList.add("collapsed");
   }
 
-  Promise.all([fetchModels(), fetchState()]).then(() => {
-    fetchGithubPrs(true);
-    fetchUsage(true);
-  });
+  function renderProjectSelector(projects, activeId) {
+    if (projects && projects.length) {
+      els.projectSelect.style.display = "";
+      const projKey = projects
+        .map((p) => `${p.id}:${p.active_count}:${p.watchdog_healthy}:${p.local_cloned}`)
+        .join("|");
+      if (els.projectSelect.dataset.key !== projKey) {
+        els.projectSelect.dataset.key = projKey;
+        els.projectSelect.innerHTML = projects
+          .map((p) => {
+            const label = p.display_name || p.name;
+            const indicator =
+              p.local_cloned === false
+                ? " (GitHub only)"
+                : p.active_count > 0
+                  ? ` (${p.active_count} active)`
+                  : p.watchdog_healthy
+                    ? " (live)"
+                    : "";
+            return `<option value="${esc(p.id)}" ${p.id === activeId ? "selected" : ""}>${esc(label)}${esc(indicator)}</option>`;
+          })
+          .join("");
+      } else if (activeId) {
+        els.projectSelect.value = activeId;
+      }
+    } else {
+      els.projectSelect.style.display = "none";
+    }
+  }
+
+  function getCurrentProjectInfo() {
+    if (state.data && state.data.project && (!state.projectId || state.data.project.id === state.projectId)) {
+      return state.data.project;
+    }
+    const list = state.projectsList.length ? state.projectsList : (state.data && state.data.projects) || [];
+    const found = list.find((p) => p.id === state.projectId) || list[0];
+    if (found) return found;
+    return state.projectId ? { id: state.projectId, name: state.projectId } : null;
+  }
+
+  function syncHeaderForPersistence(proj) {
+    if (!proj) return;
+    if (els.projectName) {
+      els.projectName.textContent = proj.display_name || proj.name || proj.id || "Agent Workflow Monitor";
+    }
+    if (els.projectSubtitle) {
+      const locDisplay = proj.local_cloned === false ? "GitHub only (not cloned locally)" : proj.path || "";
+      els.projectSubtitle.textContent = locDisplay
+        ? `${locDisplay}  •  Persistence Pipeline`
+        : "Persistence Pipeline";
+    }
+    if (els.btnCloneProject) {
+      els.btnCloneProject.style.display = proj.local_cloned === false && proj.github_slug ? "" : "none";
+    }
+  }
+
+  async function fetchProjectsList() {
+    try {
+      const res = await fetch("/api/projects", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const projects = Array.isArray(data && data.projects) ? data.projects : [];
+      if (!projects.length) return;
+      state.projectsList = projects;
+      const matched = state.projectId ? projects.find((p) => p.id === state.projectId) : null;
+      const active = matched || projects[0];
+      state.projectId = active.id;
+      renderProjectSelector(projects, active.id);
+      if (state.pipelineMode === "persistence") {
+        syncHeaderForPersistence(active);
+        if (window.PersistencePipeline && typeof window.PersistencePipeline.onProjectChange === "function") {
+          window.PersistencePipeline.onProjectChange(active);
+        }
+      }
+    } catch {
+      // ignore transient errors; Persistence workspace can still resolve default project directly
+    }
+  }
+
+  function setPipelineMode(mode, { persist = true, syncUrl = true } = {}) {
+    const next = normalizePipelineMode(mode);
+    const changed = state.pipelineMode !== next;
+    state.pipelineMode = next;
+    if (els.appShell) {
+      els.appShell.dataset.pipelineMode = next;
+    }
+    if (els.pipelineModeSwitch) {
+      els.pipelineModeSwitch.querySelectorAll(".pipeline-mode-btn").forEach((btn) => {
+        const isActive = btn.dataset.pipelineMode === next;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      });
+    }
+    if (persist) {
+      try {
+        if (window.localStorage) window.localStorage.setItem(PIPELINE_MODE_STORAGE_KEY, next);
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+    if (syncUrl && window.history && typeof window.history.replaceState === "function") {
+      try {
+        const params = new URLSearchParams(window.location.search || "");
+        if (next === "standard") params.delete("pipeline");
+        else params.set("pipeline", next);
+        const qs = params.toString();
+        const nextUrl = `${window.location.pathname || "/"}${qs ? `?${qs}` : ""}`;
+        window.history.replaceState(null, "", nextUrl);
+      } catch {
+        // ignore history errors
+      }
+    }
+
+    if (changed) {
+      state.defaultsDirty = false;
+      state.defaultsDraft = {};
+      state.defaultsStatusText = "";
+      state.defaultsStatusKind = "";
+      fetchModels();
+      if (state.defaultsOpen) {
+        renderDefaultModelsDrawer();
+      }
+    }
+
+    if (next === "persistence") {
+      if (state.pmChatOpen) setPmChatOpen(false);
+      if (state.overseerOpen) setOverseerDrawerOpen(false);
+      if (state.activityOpen) setActivityDrawerOpen(false);
+      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
+      if (els.inspector) els.inspector.classList.add("collapsed");
+      const curProj = getCurrentProjectInfo();
+      if (curProj) syncHeaderForPersistence(curProj);
+      if (!state.projectsList.length) {
+        fetchProjectsList();
+      }
+      if (window.PersistencePipeline && typeof window.PersistencePipeline.activate === "function") {
+        window.PersistencePipeline.activate({
+          project: curProj,
+          modelCatalog: state.modelCatalog,
+        });
+      }
+    } else {
+      if (window.PersistencePipeline && typeof window.PersistencePipeline.deactivate === "function") {
+        window.PersistencePipeline.deactivate();
+      }
+      if (changed) {
+        if (state.data) {
+          renderAll();
+          drawEdges(state.data);
+          if (state.office3d) state.office3d.resize();
+          fetchState({ background: true });
+        } else {
+          fetchState().then(() => fetchGithubPrs(true));
+        }
+      }
+    }
+  }
+
+  if (window.PersistencePipeline && typeof window.PersistencePipeline.init === "function") {
+    window.PersistencePipeline.init({
+      getProject: getCurrentProjectInfo,
+      getModelCatalog: () => state.modelCatalog,
+      csrfToken: CSRF_TOKEN,
+      switchMode: (mode) => setPipelineMode(mode),
+      openDefaults: () => setDefaultsDrawerOpen(true),
+      openFiles: () => setFilesDrawerOpen(true),
+    });
+  }
+
+  if (els.pipelineModeSwitch) {
+    els.pipelineModeSwitch.querySelectorAll(".pipeline-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setPipelineMode(btn.dataset.pipelineMode));
+    });
+  }
+
+  setPipelineMode(state.pipelineMode, { persist: false, syncUrl: false });
+
+  if (state.pipelineMode === "persistence") {
+    Promise.all([fetchProjectsList(), fetchModels()]).then(() => {
+      state.lastUpdatedAt = Date.now();
+      updateClock();
+      fetchUsage(true);
+    });
+  } else {
+    Promise.all([fetchModels(), fetchState()]).then(() => {
+      fetchGithubPrs(true);
+      fetchUsage(true);
+    });
+  }
   setInterval(() => {
     updateClock();
-    if (state.autoRefresh) fetchState({ background: true });
+    if (state.autoRefresh && state.pipelineMode === "standard") {
+      fetchState({ background: true });
+    } else if (state.autoRefresh && state.pipelineMode === "persistence") {
+      if (window.PersistencePipeline && typeof window.PersistencePipeline.poll === "function") {
+        window.PersistencePipeline.poll();
+      }
+    }
   }, 3000);
   setInterval(() => {
-    if (state.autoRefresh) fetchGithubPrs(false);
+    if (state.autoRefresh && state.pipelineMode === "standard") fetchGithubPrs(false);
   }, 30000);
   setInterval(() => {
     if (state.autoRefresh) fetchUsage(false);

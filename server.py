@@ -47,6 +47,7 @@ if str(BUNDLED_ORCHESTRATOR_DIR) not in sys.path:
     sys.path.insert(0, str(BUNDLED_ORCHESTRATOR_DIR))
 
 import agent_registry  # noqa: E402
+import persistence_pipeline  # noqa: E402
 
 _ACTIVE_AGENTS_DIR: Path | None = None
 _ACTIVE_SCAN_ROOTS: list[Path] = []
@@ -2674,7 +2675,14 @@ def _filter_models_by_pi_scope(
     return scoped
 
 
-def list_available_models(project_dir: Path) -> dict[str, Any]:
+def _normalize_pipeline_mode(raw: str | None) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("persistence", "v2"):
+        return "persistence"
+    return "standard"
+
+
+def list_available_models(project_dir: Path, *, pipeline: str = "standard") -> dict[str, Any]:
     """Return available providers/models limited to Pi's /models catalog (enabledModels scope when set)."""
     global _MODELS_CACHE
     now = time.time()
@@ -2740,12 +2748,41 @@ def list_available_models(project_dir: Path) -> dict[str, Any]:
         with _MODELS_CACHE_LOCK:
             _MODELS_CACHE = (now, cache_sig, catalog)
 
-    builtin_defaults = get_builtin_role_defaults(project_dir)
-    saved_defaults = load_user_default_models()
-    defaults = get_role_defaults(project_dir)
+    pipeline_mode = _normalize_pipeline_mode(pipeline)
+    if pipeline_mode == "persistence":
+        builtin_defaults = persistence_pipeline.get_builtin_persistence_default_models()
+        saved_defaults = persistence_pipeline.load_persistence_default_models()
+        defaults = persistence_pipeline.get_effective_persistence_default_models()
+        defaults_path = str(persistence_pipeline.persistence_default_models_config_path())
+    else:
+        builtin_defaults = get_builtin_role_defaults(project_dir)
+        saved_defaults = load_user_default_models()
+        defaults = get_role_defaults(project_dir)
+        defaults_path = str(default_models_config_path())
 
     providers_out: dict[str, list[str]] = {k: list(v) for k, v in catalog["providers"].items()}
     model_thinking_out: dict[str, list[str]] = {k: list(v) for k, v in catalog["model_thinking_levels"].items()}
+    thinking_levels_out = list(catalog["thinking_levels"])
+
+    if pipeline_mode == "persistence":
+        if "persistent" not in thinking_levels_out:
+            thinking_levels_out.append("persistent")
+        for key, levels in list(model_thinking_out.items()):
+            if key.startswith("openai-codex/") and "persistent" not in levels:
+                model_thinking_out[key] = list(levels) + ["persistent"]
+        # Ensure built-in codex model is selectable in Persistence even if not in Pi's enabledModels
+        for cfg in list(defaults.values()) + list(builtin_defaults.values()):
+            p, m = cfg["provider"], cfg["model"]
+            if p == "openai-codex":
+                providers_out.setdefault(p, [])
+                if m not in providers_out[p]:
+                    providers_out[p].append(m)
+                pm_key = f"{p}/{m}"
+                if pm_key not in model_thinking_out:
+                    model_thinking_out[pm_key] = ["low", "medium", "high", "xhigh", "persistent"]
+                elif "persistent" not in model_thinking_out[pm_key]:
+                    model_thinking_out[pm_key] = list(model_thinking_out[pm_key]) + ["persistent"]
+
     # Only fall back to role defaults if Pi's /models catalog could not be discovered at all
     if not providers_out:
         for cfg in list(defaults.values()) + list(builtin_defaults.values()):
@@ -2755,15 +2792,16 @@ def list_available_models(project_dir: Path) -> dict[str, Any]:
                 providers_out[p].append(m)
 
     return {
+        "pipeline": pipeline_mode,
         "providers": providers_out,
         "models": catalog["models"],
         "model_thinking_levels": model_thinking_out,
-        "thinking_levels": list(catalog["thinking_levels"]),
+        "thinking_levels": thinking_levels_out,
         "scoped": bool(catalog.get("scoped", False)),
         "defaults": defaults,
         "builtin_defaults": builtin_defaults,
         "saved_defaults": saved_defaults,
-        "defaults_path": str(default_models_config_path()),
+        "defaults_path": defaults_path,
     }
 
 
@@ -13317,7 +13355,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self.send_file(APP_DIR / "index.html", head_only=True)
             return
-        if path in ("/styles.css", "/app.js", "/office3d.js", "/office3d-nav.js"):
+        if path in ("/styles.css", "/app.js", "/persistence-pipeline.js", "/office3d.js", "/office3d-nav.js"):
             self.send_file(APP_DIR / path.lstrip("/"), head_only=True)
             return
         if path == "/favicon.ico":
@@ -13552,10 +13590,22 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(data)
             return
 
+        if path == "/api/persistence/state":
+            proj, _ = self.config.resolve_project(project_id)
+            raw_tail = qs.get("tail", ["200"])[0] or "200"
+            try:
+                tail = max(10, min(int(raw_tail), 1000))
+            except (TypeError, ValueError):
+                self.send_json({"error": f"Invalid tail parameter: {raw_tail}"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self.send_json(persistence_pipeline.get_persistence_state(proj, tail_lines=tail))
+            return
+
         if path == "/api/models" or path == "/api/defaults/models":
             proj, _ = self.config.resolve_project(project_id)
             p_dir = Path(proj["path"]) if proj.get("path") else Path.home()
-            self.send_json(list_available_models(p_dir))
+            pipeline_mode = _normalize_pipeline_mode((qs.get("pipeline", ["standard"])[0] or "standard"))
+            self.send_json(list_available_models(p_dir, pipeline=pipeline_mode))
             return
 
         if path == "/api/usage":
@@ -13641,7 +13691,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_file(APP_DIR / "index.html")
             return
 
-        if path in ("/styles.css", "/app.js", "/office3d.js", "/office3d-nav.js"):
+        if path in ("/styles.css", "/app.js", "/persistence-pipeline.js", "/office3d.js", "/office3d-nav.js"):
             self.send_file(APP_DIR / path.lstrip("/"))
             return
 
@@ -13727,7 +13777,11 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(resp, status=status_code)
             return
 
-        max_body = 1572864 if path == "/api/plan/upload" else 262144
+        max_body = (
+            1572864
+            if path in ("/api/plan/upload", "/api/persistence/stage1/start", "/api/persistence/stage/action")
+            else 262144
+        )
         body = self._read_json_body(max_bytes=max_body)
         if body is None:
             self.send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
@@ -13812,6 +13866,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             project_id = body.get("project")
             proj, _ = self.config.resolve_project(str(project_id) if project_id else None)
             p_dir = Path(proj["path"]) if proj.get("path") else Path.home()
+            pipeline_mode = _normalize_pipeline_mode(body.get("pipeline"))
             reset_flag = bool(body.get("reset"))
             roles_updates = body.get("roles")
             if not reset_flag and not isinstance(roles_updates, dict) and body.get("role"):
@@ -13822,11 +13877,15 @@ class WorkflowHandler(BaseHTTPRequestHandler):
                         "thinking": body.get("thinking"),
                     }
                 }
-            status_code, resp = save_user_default_models(roles_updates, reset=reset_flag)
+            if pipeline_mode == "persistence":
+                status_code, resp = persistence_pipeline.save_persistence_default_models(roles_updates, reset=reset_flag)
+            else:
+                status_code, resp = save_user_default_models(roles_updates, reset=reset_flag)
             if status_code == HTTPStatus.OK:
-                catalog = list_available_models(p_dir)
+                catalog = list_available_models(p_dir, pipeline=pipeline_mode)
                 resp.update(
                     {
+                        "pipeline": pipeline_mode,
                         "defaults": catalog["defaults"],
                         "builtin_defaults": catalog["builtin_defaults"],
                         "saved_defaults": catalog["saved_defaults"],
@@ -13878,6 +13937,100 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/pm-chat/reset":
             status_code, resp = reset_pm_chat(proj["id"], project_dir, orch_dir)
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/persistence/stage1/start":
+            status_code, resp = persistence_pipeline.start_stage1(
+                proj,
+                prompt=str(body.get("prompt") or ""),
+                plan_filename=str(body.get("plan_filename") or body.get("filename") or ""),
+                plan_content=str(body.get("plan_content") or body.get("content") or ""),
+                threads=body.get("threads", persistence_pipeline.DEFAULT_THREADS),
+            )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/persistence/stage1/stop":
+            status_code, resp = persistence_pipeline.stop_stage1(proj)
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/persistence/stage1/resume":
+            status_code, resp = persistence_pipeline.resume_stage(
+                proj,
+                stage_id=persistence_pipeline.STAGE1_ID,
+                threads=body.get("threads"),
+            )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/persistence/stage1/reset":
+            status_code, resp = persistence_pipeline.reset_stage1(proj)
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/persistence/stage/override":
+            status_code, resp = persistence_pipeline.set_stage_override(
+                proj,
+                stage_id=str(body.get("stage_id") or ""),
+                provider=str(body.get("provider") or ""),
+                model=str(body.get("model") or ""),
+                thinking=str(body.get("thinking") or ""),
+                clear=bool(body.get("clear")),
+            )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/persistence/stage/action":
+            stage_id = str(body.get("stage_id") or "").strip().lower()
+            action = str(body.get("action") or "").strip().lower()
+            if action == "start":
+                status_code, resp = persistence_pipeline.start_stage(
+                    proj,
+                    stage_id=stage_id,
+                    prompt=str(body.get("prompt") or ""),
+                    plan_filename=str(body.get("plan_filename") or body.get("filename") or ""),
+                    plan_content=str(body.get("plan_content") or body.get("content") or ""),
+                    provider=str(body.get("provider") or ""),
+                    model=str(body.get("model") or ""),
+                    thinking=str(body.get("thinking") or ""),
+                    threads=body.get("threads", persistence_pipeline.DEFAULT_THREADS),
+                )
+            elif action == "resume":
+                status_code, resp = persistence_pipeline.resume_stage(
+                    proj,
+                    stage_id=stage_id,
+                    provider=str(body.get("provider") or ""),
+                    model=str(body.get("model") or ""),
+                    thinking=str(body.get("thinking") or ""),
+                    threads=body.get("threads"),
+                )
+            elif action == "stop":
+                status_code, resp = persistence_pipeline.stop_active(proj, stage_id=stage_id)
+            elif action == "reset":
+                status_code, resp = persistence_pipeline.reset_stage(proj, stage_id=stage_id)
+            else:
+                status_code, resp = HTTPStatus.BAD_REQUEST, {"error": f"Invalid Persistence stage action: {action}"}
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/persistence/remediate":
+            status_code, resp = persistence_pipeline.spawn_remediation(
+                proj,
+                source_stage=str(body.get("source_stage") or ""),
+                findings=str(body.get("findings") or ""),
+            )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/persistence/settings":
+            status_code, resp = persistence_pipeline.update_settings(
+                proj,
+                stage_id=str(body.get("stage_id")).strip() if body.get("stage_id") is not None else None,
+                remediation_passes=body.get("remediation_passes") if "remediation_passes" in body else None,
+                stage_remediation_passes=body.get("stage_remediation_passes") if isinstance(body.get("stage_remediation_passes"), dict) else None,
+            )
             self.send_json(resp, status=status_code)
             return
 

@@ -1131,6 +1131,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     ("/index.html", "text/html"),
                     ("/styles.css", "text/css"),
                     ("/app.js", "text/javascript"),
+                    ("/persistence-pipeline.js", "text/javascript"),
                     ("/office3d.js", "text/javascript"),
                     ("/office3d-nav.js", "text/javascript"),
                 ]:
