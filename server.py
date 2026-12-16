@@ -13598,7 +13598,16 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self.send_json({"error": f"Invalid tail parameter: {raw_tail}"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self.send_json(persistence_pipeline.get_persistence_state(proj, tail_lines=tail))
+            sel_stage = (qs.get("stage", [""])[0] or "").strip() or None
+            sel_rem = (qs.get("remediation", [""])[0] or "").strip() or None
+            self.send_json(
+                persistence_pipeline.get_persistence_state(
+                    proj,
+                    tail_lines=tail,
+                    selected_stage=sel_stage,
+                    selected_remediation=sel_rem,
+                )
+            )
             return
 
         if path == "/api/models" or path == "/api/defaults/models":
@@ -13778,7 +13787,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             return
 
         max_body = (
-            1572864
+            2097152
             if path in ("/api/plan/upload", "/api/persistence/stage1/start", "/api/persistence/stage/action")
             else 262144
         )

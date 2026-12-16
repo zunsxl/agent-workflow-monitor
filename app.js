@@ -42,7 +42,6 @@
 
   const PERSISTENCE_PIPELINE_ROLES = [
     { key: "remediation", label: "Remediation Worker" },
-    { key: "orchestrator", label: "Orchestrator (Stage 2)" },
     { key: "art-reviewer", label: "Art Reviewer (Stage 4)" },
     { key: "code-reviewer", label: "Code Reviewer (Stage 5)" },
     { key: "release", label: "Release Gate (Stage 6)" },
@@ -804,12 +803,12 @@
 
   const PERSISTENCE_DEFAULT_MODEL_GROUPS = [
     {
-      title: "Remediation (Codex)",
+      title: "Remediation (Codex / Implementer)",
       roles: ["remediation"],
     },
     {
-      title: "Supervision, Reviews & Release",
-      roles: ["orchestrator", "art-reviewer", "code-reviewer", "release"],
+      title: "Reviews & Release",
+      roles: ["art-reviewer", "code-reviewer", "release"],
     },
   ];
 
@@ -823,7 +822,7 @@
         subtitle: "Persistence pipeline defaults · isolated from Standard · persisted separately",
         defaultPath: "~/.config/agent-workflow-monitor/persistence-default-models.json",
         banner:
-          "Changes saved here apply <strong>only to the Persistence pipeline</strong> (Remediation, Orchestrator, Art Reviewer, Code Review, Release Gate; Stage 1 is fixed to <code>gpt-6.3-astra</code>) and are stored separately from Standard defaults.",
+          "Changes saved here apply <strong>only to the Persistence pipeline</strong> (Remediation, Art Reviewer, Code Review, Release Gate; Stage 1 is fixed to <code>gpt-6.3-astra</code> and Stage 2 Orchestrator is deterministic) and are stored separately from Standard defaults.",
       };
     }
     return {

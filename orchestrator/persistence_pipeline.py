@@ -13,6 +13,8 @@ pipeline):
 
 from __future__ import annotations
 
+import collections
+import hashlib
 import json
 import os
 import re
@@ -20,6 +22,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -62,7 +65,7 @@ STAGE_SPECS: tuple[dict[str, Any], ...] = (
         "name": "Orchestrator",
         "short_name": "Orchestrator",
         "skill": "Supervises Gates, Art, Code, Remediation & Release",
-        "role_key": "orchestrator",
+        "role_key": None,
         "kind": "orchestrator",
     },
     {
@@ -98,7 +101,7 @@ STAGE_SPECS: tuple[dict[str, Any], ...] = (
         "name": "Release",
         "short_name": "Release",
         "skill": "Merge PR, Build & GitHub Release",
-        "role_key": "orchestrator",
+        "role_key": "release",
         "kind": "release",
     },
 )
@@ -139,7 +142,6 @@ MAX_PLAN_BYTES = 1048576  # 1 MiB plan.md upload limit
 PERSISTENCE_VALID_THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent")
 
 PERSISTENCE_BUILTIN_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
-    "orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "art-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "code-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "release": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
@@ -147,7 +149,6 @@ PERSISTENCE_BUILTIN_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
 }
 
 PERSISTENCE_ROLE_ALIASES: dict[str, str] = {
-    "orchestrator": "orchestrator",
     "art-reviewer": "art-reviewer",
     "art reviewer": "art-reviewer",
     "code-reviewer": "code-reviewer",
@@ -158,6 +159,17 @@ PERSISTENCE_ROLE_ALIASES: dict[str, str] = {
     "release gate": "release",
     "remediation": "remediation",
 }
+
+ART_ASSET_EXTENSIONS: tuple[str, ...] = (
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tga", ".svg", ".ico", ".psd",
+    ".exr", ".hdr", ".dds", ".ktx", ".ktx2", ".fbx", ".glb", ".gltf", ".obj", ".blend",
+    ".uasset", ".umap", ".hlsl", ".hlsli", ".ush", ".usf", ".glsl", ".wgsl", ".shader",
+    ".mat", ".mtl", ".css", ".scss", ".sass", ".less", ".html", ".ttf", ".otf", ".woff", ".woff2",
+)
+ART_ASSET_PATH_MARKERS: tuple[str, ...] = (
+    "art/", "assets/", "textures/", "shaders/", "materials/", "models/", "meshes/",
+    "sprites/", "icons/", "images/", "img/", "ui/", "hud/", "styles/", "themes/", "vfx/",
+)
 
 _LOCK = threading.RLock()
 _ACTIVE_RUNS: dict[str, dict[str, Any]] = {}
@@ -261,78 +273,79 @@ def save_persistence_default_models(
     reset: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Persist or reset Persistence-only Default Models without touching Standard defaults."""
-    path = persistence_default_models_config_path()
-    if reset:
+    with _LOCK:
+        path = persistence_default_models_config_path()
+        if reset:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                return 500, {"error": f"Failed to reset Persistence defaults: {exc}"}
+            return 200, {
+                "ok": True,
+                "pipeline": PIPELINE_ID,
+                "reset": True,
+                "path": str(path),
+                "saved_defaults": {},
+                "updated_utc": _utc_now(),
+            }
+
+        if not isinstance(roles_updates, dict):
+            return 400, {"error": "Expected 'roles' object mapping role keys to {provider, model, thinking}."}
+
+        existing = load_persistence_default_models()
+        merged: dict[str, dict[str, str]] = {rk: dict(cfg) for rk, cfg in existing.items()}
+
+        for raw_role, cfg in roles_updates.items():
+            rk = PERSISTENCE_ROLE_ALIASES.get(str(raw_role).strip().lower())
+            if not rk:
+                continue
+            if cfg is None:
+                merged.pop(rk, None)
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            cur = dict(merged.get(rk) or PERSISTENCE_BUILTIN_ROLE_DEFAULTS.get(rk) or {})
+            prov = str(cfg.get("provider") or "").strip()
+            mod = str(cfg.get("model") or "").strip()
+            think = str(cfg.get("thinking") or "").strip().lower()
+            if prov:
+                cur["provider"] = prov
+            if mod:
+                cur["model"] = mod
+            if think:
+                if think not in PERSISTENCE_VALID_THINKING_LEVELS:
+                    return 400, {"error": f"Invalid thinking level '{think}' for {rk}."}
+                cur["thinking"] = think
+            if cur.get("provider") and cur.get("model"):
+                if rk == STAGE1_ID:
+                    cur["thinking"] = DEFAULT_THINKING
+                if cur.get("thinking"):
+                    merged[rk] = {
+                        "provider": cur["provider"],
+                        "model": cur["model"],
+                        "thinking": cur["thinking"],
+                    }
+
+        updated_utc = _utc_now()
+        payload = {
+            "schemaVersion": 1,
+            "pipeline": PIPELINE_ID,
+            "updated_utc": updated_utc,
+            "roles": merged,
+        }
         try:
-            path.unlink(missing_ok=True)
+            _write_json_atomic(path, payload)
         except OSError as exc:
-            return 500, {"error": f"Failed to reset Persistence defaults: {exc}"}
+            return 500, {"error": f"Failed to persist Persistence defaults: {exc}"}
+
         return 200, {
             "ok": True,
             "pipeline": PIPELINE_ID,
-            "reset": True,
+            "reset": False,
             "path": str(path),
-            "saved_defaults": {},
-            "updated_utc": _utc_now(),
+            "saved_defaults": merged,
+            "updated_utc": updated_utc,
         }
-
-    if not isinstance(roles_updates, dict):
-        return 400, {"error": "Expected 'roles' object mapping role keys to {provider, model, thinking}."}
-
-    existing = load_persistence_default_models()
-    merged: dict[str, dict[str, str]] = {rk: dict(cfg) for rk, cfg in existing.items()}
-
-    for raw_role, cfg in roles_updates.items():
-        rk = PERSISTENCE_ROLE_ALIASES.get(str(raw_role).strip().lower())
-        if not rk:
-            continue
-        if cfg is None:
-            merged.pop(rk, None)
-            continue
-        if not isinstance(cfg, dict):
-            continue
-        cur = dict(merged.get(rk) or PERSISTENCE_BUILTIN_ROLE_DEFAULTS.get(rk) or {})
-        prov = str(cfg.get("provider") or "").strip()
-        mod = str(cfg.get("model") or "").strip()
-        think = str(cfg.get("thinking") or "").strip().lower()
-        if prov:
-            cur["provider"] = prov
-        if mod:
-            cur["model"] = mod
-        if think:
-            if think not in PERSISTENCE_VALID_THINKING_LEVELS:
-                return 400, {"error": f"Invalid thinking level '{think}' for {rk}."}
-            cur["thinking"] = think
-        if cur.get("provider") and cur.get("model"):
-            if rk == STAGE1_ID:
-                cur["thinking"] = DEFAULT_THINKING
-            if cur.get("thinking"):
-                merged[rk] = {
-                    "provider": cur["provider"],
-                    "model": cur["model"],
-                    "thinking": cur["thinking"],
-                }
-
-    updated_utc = _utc_now()
-    payload = {
-        "schemaVersion": 1,
-        "pipeline": PIPELINE_ID,
-        "updated_utc": updated_utc,
-        "roles": merged,
-    }
-    try:
-        _write_json_atomic(path, payload)
-    except OSError as exc:
-        return 500, {"error": f"Failed to persist Persistence defaults: {exc}"}
-
-    return 200, {
-        "ok": True,
-        "pipeline": PIPELINE_ID,
-        "reset": False,
-        "path": str(path),
-        "saved_defaults": merged,
-        "updated_utc": updated_utc,
-    }
 
 
 def _resolve_role_model(role_key: str) -> dict[str, str]:
@@ -341,6 +354,23 @@ def _resolve_role_model(role_key: str) -> dict[str, str]:
     if rk in eff:
         return dict(eff[rk])
     return {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"}
+
+
+def _get_pid_starttime(pid: int | None) -> str:
+    """Return kernel process start time ticks from /proc/<pid>/stat to guard against PID reuse."""
+    if not pid or pid <= 0:
+        return ""
+    stat_path = Path(f"/proc/{int(pid)}/stat")
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return ""
+        fields = raw[rparen + 2 :].split()
+        # Field 22 in /proc/pid/stat is index 19 after the comm field
+        return fields[19] if len(fields) > 19 else ""
+    except OSError:
+        return ""
 
 
 def _pid_is_alive(pid: int | None) -> bool:
@@ -357,8 +387,18 @@ def _pid_is_alive(pid: int | None) -> bool:
         return False
 
 
-def _terminate_pid(pid: int | None, grace_sec: float = 3.0) -> None:
-    if not pid or not _pid_is_alive(pid):
+def _pid_is_same_process(pid: int | None, expected_starttime: str = "") -> bool:
+    if not _pid_is_alive(pid):
+        return False
+    if expected_starttime:
+        cur_start = _get_pid_starttime(pid)
+        if cur_start and cur_start != expected_starttime:
+            return False
+    return True
+
+
+def _terminate_pid(pid: int | None, grace_sec: float = 3.0, *, expected_starttime: str = "") -> None:
+    if not pid or not _pid_is_same_process(pid, expected_starttime):
         return
     try:
         os.killpg(os.getpgid(pid), signal.SIGTERM)
@@ -368,9 +408,9 @@ def _terminate_pid(pid: int | None, grace_sec: float = 3.0) -> None:
         except OSError:
             pass
     deadline = time.time() + grace_sec
-    while time.time() < deadline and _pid_is_alive(pid):
+    while time.time() < deadline and _pid_is_same_process(pid, expected_starttime):
         time.sleep(0.1)
-    if _pid_is_alive(pid):
+    if _pid_is_same_process(pid, expected_starttime):
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)
         except Exception:
@@ -400,7 +440,7 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
@@ -766,9 +806,38 @@ def detect_quality_gate_command(project_dir: Path, base_branch: str = "") -> tup
     return None, "none"
 
 
+def _extract_text_from_pi_event(ev: dict[str, Any]) -> str | None:
+    ev_type = ev.get("type")
+    if ev_type in ("message_end", "turn_end"):
+        msg = ev.get("message") if isinstance(ev.get("message"), dict) else None
+        if msg and msg.get("role") == "assistant":
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                return content
+            if isinstance(content, list):
+                joined = "\n".join(
+                    p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                ).strip()
+                if joined:
+                    return joined
+    elif ev_type == "agent_end" and isinstance(ev.get("messages"), list):
+        for msg in reversed(ev["messages"]):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content
+                if isinstance(content, list):
+                    joined = "\n".join(
+                        p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                    ).strip()
+                    if joined:
+                        return joined
+    return None
+
+
 def extract_pi_assistant_text(raw_output: str) -> str:
     """Extract clean assistant message text from pi --mode json or plain text output."""
-    text_chunks: list[str] = []
+    last_text = ""
     json_lines = 0
     for line in raw_output.splitlines():
         s = line.strip()
@@ -781,40 +850,58 @@ def extract_pi_assistant_text(raw_output: str) -> str:
         if not isinstance(ev, dict):
             continue
         json_lines += 1
-        ev_type = ev.get("type")
-        if ev_type in ("message_end", "turn_end"):
-            msg = ev.get("message") if isinstance(ev.get("message"), dict) else None
-            if msg and msg.get("role") == "assistant":
-                content = msg.get("content")
-                if isinstance(content, str):
-                    text_chunks.append(content)
-                elif isinstance(content, list):
-                    for part in content:
-                        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                            text_chunks.append(part["text"])
-        elif ev_type == "agent_end" and isinstance(ev.get("messages"), list):
-            for msg in reversed(ev["messages"]):
-                if isinstance(msg, dict) and msg.get("role") == "assistant":
-                    content = msg.get("content")
-                    if isinstance(content, str) and content.strip():
-                        text_chunks.append(content)
-                        break
-                    if isinstance(content, list):
-                        joined = "\n".join(
-                            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
-                        ).strip()
-                        if joined:
-                            text_chunks.append(joined)
-                            break
-    if text_chunks:
-        return text_chunks[-1].strip()
+        extracted = _extract_text_from_pi_event(ev)
+        if extracted:
+            last_text = extracted
+    if last_text:
+        return last_text.strip()
     if json_lines == 0:
         return raw_output.strip()
     return raw_output.strip()[-8000:]
 
 
+def extract_pi_assistant_text_from_file(log_path: Path | None) -> str:
+    """Stream a pi --mode json log file end-to-end without truncating away final verdicts."""
+    if log_path is None or not log_path.is_file():
+        return ""
+    last_text = ""
+    json_lines = 0
+    tail_lines: collections.deque[str] = collections.deque(maxlen=200)
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                tail_lines.append(line.rstrip("\n"))
+                s = line.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(s)
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                json_lines += 1
+                extracted = _extract_text_from_pi_event(ev)
+                if extracted:
+                    last_text = extracted
+    except OSError:
+        return ""
+    if last_text:
+        return last_text.strip()
+    joined_tail = "\n".join(tail_lines).strip()
+    if json_lines == 0:
+        return joined_tail
+    return joined_tail[-8000:]
+
+
+def _verdict_passed(verdict: str | None) -> bool:
+    return str(verdict or "").strip().upper() in ("PASS", "SKIP", "SKIPPED")
+
+
 def parse_review_verdict(text: str, returncode: int) -> tuple[str, str]:
-    """Return (verdict, summary) where verdict is PASS | FAIL."""
+    """Return (verdict, summary) where verdict is PASS | SKIP | FAIL.
+    Fails closed when no explicit VERDICT line is emitted.
+    """
     if returncode != 0:
         tail = "\n".join(text.splitlines()[-20:]).strip()
         return "FAIL", tail or f"Reviewer exited with code {returncode}"
@@ -825,15 +912,203 @@ def parse_review_verdict(text: str, returncode: int) -> tuple[str, str]:
     )
     if matches:
         last = matches[-1].upper().replace("-", "_").replace(" ", "_")
-        if last in ("PASS", "APPROVED", "SKIP", "SKIPPED"):
+        if last in ("PASS", "APPROVED"):
             return "PASS", f"VERDICT: {last}"
+        if last in ("SKIP", "SKIPPED"):
+            return "SKIP", f"VERDICT: {last}"
         return "FAIL", text[-4000:].strip()
 
     # Fallback check for unmistakable fail markers
     if re.search(r"(?im)^\s*(?:\*\*)?BLOCKING\s+FINDINGS?(?:\*\*)?\s*:\s*[1-9]", text):
         return "FAIL", text[-4000:].strip()
 
-    return "PASS", "VERDICT: PASS (exit 0)"
+    # Fail closed: require an explicit VERDICT line so truncated/empty/crashed runs never auto-pass
+    snippet = text[-2000:].strip()
+    msg = "Missing explicit VERDICT line in agent output (fail-closed)."
+    if snippet:
+        msg = f"{msg}\n\n{snippet}"
+    return "FAIL", msg
+
+
+def _script_supports_resume_session(run_script: Path) -> bool:
+    try:
+        return "--resume-session" in run_script.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def _touches_art_or_ui_files(paths: list[str]) -> bool:
+    for raw in paths:
+        norm = str(raw or "").strip().replace("\\", "/").lower()
+        if not norm:
+            continue
+        if any(norm.endswith(ext) for ext in ART_ASSET_EXTENSIONS):
+            return True
+        if any(norm.startswith(marker) or f"/{marker}" in norm for marker in ART_ASSET_PATH_MARKERS):
+            return True
+    return False
+
+
+def _git_head_sha(project_dir: Path) -> str:
+    try:
+        p = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "HEAD"], cwd=project_dir, timeout=15)
+        return p.stdout.strip() if p.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _git_changed_files_since(project_dir: Path, since_sha: str) -> list[str] | None:
+    """Return list of changed paths (committed since since_sha + working tree), or None if git unavailable."""
+    try:
+        in_git = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--is-inside-work-tree"], cwd=project_dir, timeout=10)
+        if in_git.returncode != 0:
+            return None
+        files: set[str] = set()
+        if since_sha:
+            diff_p = _run_cmd(["git", "-C", str(project_dir), "diff", "--name-only", f"{since_sha}..HEAD"], cwd=project_dir, timeout=20)
+            if diff_p.returncode != 0:
+                return None
+            for line in diff_p.stdout.splitlines():
+                if line.strip():
+                    files.add(line.strip())
+        st_p = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain"], cwd=project_dir, timeout=20)
+        if st_p.returncode == 0:
+            for line in st_p.stdout.splitlines():
+                if len(line) >= 4:
+                    path_part = line[3:].strip()
+                    if " -> " in path_part:
+                        path_part = path_part.split(" -> ", 1)[1].strip()
+                    if path_part and not path_part.startswith(".orchestrator/"):
+                        files.add(path_part)
+        return sorted(files)
+    except Exception:
+        return None
+
+
+def _git_tree_fingerprint(project_dir: Path) -> tuple[bool, str]:
+    """Return (is_git_repo, fingerprint) capturing HEAD, status, diff, and untracked file digests."""
+    try:
+        in_git = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--is-inside-work-tree"], cwd=project_dir, timeout=10)
+        if in_git.returncode != 0:
+            return False, ""
+        h = hashlib.sha256()
+        head = _git_head_sha(project_dir)
+        h.update(f"HEAD:{head}\n".encode("utf-8"))
+        st = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"], cwd=project_dir, timeout=20)
+        status_text = st.stdout if st.returncode == 0 else ""
+        h.update(f"STATUS:\n{status_text}\n".encode("utf-8"))
+        diff = _run_cmd(["git", "-C", str(project_dir), "diff", "--", ".", ":!.orchestrator"], cwd=project_dir, timeout=20)
+        if diff.returncode == 0:
+            h.update(diff.stdout.encode("utf-8", errors="replace"))
+        # Hash untracked files so edits to untracked files also change the fingerprint
+        for line in status_text.splitlines():
+            if line.startswith("?? "):
+                rel = line[3:].strip().strip('"')
+                fp = project_dir / rel
+                if fp.is_file():
+                    try:
+                        stat = fp.stat()
+                        h.update(f"UNTRACKED:{rel}:{stat.st_size}:{stat.st_mtime_ns}\n".encode("utf-8"))
+                    except OSError:
+                        pass
+        return True, h.hexdigest()
+    except Exception:
+        return False, ""
+
+
+def _stage_all_changes(project_dir: Path) -> subprocess.CompletedProcess[str]:
+    """Stage workspace changes while excluding internal .orchestrator metadata."""
+    proc = _run_cmd(["git", "-C", str(project_dir), "add", "-A", "--", ".", ":!.orchestrator"], cwd=project_dir, timeout=60)
+    if proc.returncode != 0:
+        proc = _run_cmd(["git", "-C", str(project_dir), "add", "-A"], cwd=project_dir, timeout=60)
+    return proc
+
+
+def _create_github_pr(
+    project_dir: Path,
+    *,
+    default_branch: str,
+    branch_name: str,
+    pr_title: str,
+    body_text: str,
+    is_partial: bool,
+    run_log_dir: Path | None = None,
+) -> tuple[str, str]:
+    """Create a GitHub PR using --body-file so large PR bodies stay off CLI argv. Returns (pr_url, error)."""
+    cleanup_body = False
+    if run_log_dir is not None:
+        run_log_dir.mkdir(parents=True, exist_ok=True)
+        body_path = run_log_dir / "pr-body.md"
+        body_path.write_text(body_text, encoding="utf-8")
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix="pers-pr-body-", suffix=".md")
+        os.close(fd)
+        body_path = Path(tmp_name)
+        body_path.write_text(body_text, encoding="utf-8")
+        cleanup_body = True
+
+    pr_cmd = [
+        "gh",
+        "pr",
+        "create",
+        "--base",
+        default_branch,
+        "--head",
+        branch_name,
+        "--title",
+        pr_title,
+        "--body-file",
+        str(body_path),
+    ]
+    if is_partial:
+        pr_cmd.append("--draft")
+
+    try:
+        pr_proc = _run_cmd(pr_cmd, cwd=project_dir, timeout=90)
+    finally:
+        if cleanup_body:
+            body_path.unlink(missing_ok=True)
+
+    if pr_proc.returncode != 0:
+        return "", f"gh pr create failed: {(pr_proc.stderr or pr_proc.stdout).strip()}"
+
+    url_match = re.search(r"https?://\S+", pr_proc.stdout or "")
+    return (url_match.group(0) if url_match else (pr_proc.stdout or "").strip()), ""
+
+
+def _build_pr_body(
+    *,
+    codex_status: str,
+    current_tag: str,
+    next_tag: str,
+    bumped_files: list[str],
+    branch_name: str,
+    default_branch: str,
+    session_id: str,
+    is_partial: bool,
+    raw_log_path: str,
+    last_message: str,
+) -> str:
+    bump_line = f"{current_tag or 'none'} -> {next_tag}"
+    if bumped_files:
+        bump_line += f" (updated: {', '.join(bumped_files)})"
+    body_parts = [
+        f"## Persistence Pipeline — Stage 1 ({STAGE1_NAME})",
+        "",
+        f"- **Status:** `{codex_status}`",
+        f"- **Version bump:** `{bump_line}`",
+        f"- **Branch:** `{branch_name}` → `{default_branch}`",
+    ]
+    if session_id:
+        body_parts.append(f"- **Codex Session ID:** `{session_id}`")
+    if is_partial:
+        resume_cmd = f"codex exec resume {session_id}" if session_id else "codex exec resume --last"
+        body_parts.append(f"- **Resume hint:** `{resume_cmd}`")
+        if raw_log_path:
+            body_parts.append(f"- **Raw log:** `{raw_log_path}`")
+    if last_message.strip():
+        body_parts.extend(["", "## Final Report", "", last_message.strip()[:12000]])
+    return "\n".join(body_parts) + "\n"
 
 
 def run_post_codex_pr_automation(
@@ -849,10 +1124,11 @@ def run_post_codex_pr_automation(
     prior_pr_url: str = "",
     prior_pr_draft: bool = False,
     prior_version_bump: dict[str, Any] | None = None,
+    run_log_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run Sections 4 & 5 of /skill:codex-persistent-exec (patch bump + PR).
     On resume when already on the prior feature branch, updates that branch & existing PR
-    instead of spawning a duplicate branch/PR.
+    (and recovers a missing PR if the initial `gh pr create` failed transiently).
     """
     result: dict[str, Any] = {
         "version_bump": prior_version_bump if is_resume and prior_version_bump else None,
@@ -869,16 +1145,20 @@ def run_post_codex_pr_automation(
         cur_p = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=15)
         cur_branch = cur_p.stdout.strip() if cur_p.returncode == 0 else ""
         if cur_branch == prior_branch and cur_branch != prior_default:
-            porcelain = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain"], cwd=project_dir, timeout=30)
+            summary = _concise_summary_from_prompt(prompt)
+            next_tag = str(prior_version_bump.get("next_tag") or prior_branch)
+            is_partial = codex_status != "ok"
+            porcelain = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"], cwd=project_dir, timeout=30)
             if porcelain.returncode == 0 and porcelain.stdout.strip():
-                summary = _concise_summary_from_prompt(prompt)
-                next_tag = str(prior_version_bump.get("next_tag") or prior_branch)
                 commit_msg = (
                     f"WIP {next_tag}: {summary} (resume)"
-                    if codex_status != "ok"
+                    if is_partial
                     else f"{next_tag}: {summary} (resume)"
                 )
-                _run_cmd(["git", "-C", str(project_dir), "add", "-A"], cwd=project_dir, timeout=60)
+                add_proc = _stage_all_changes(project_dir)
+                if add_proc.returncode != 0:
+                    result["pr_error"] = f"git add failed on resume: {(add_proc.stderr or add_proc.stdout).strip()}"
+                    return result
                 ci_proc = _run_cmd(["git", "-C", str(project_dir), "commit", "-m", commit_msg], cwd=project_dir, timeout=60)
                 if ci_proc.returncode != 0:
                     result["pr_error"] = f"git commit failed on resume: {(ci_proc.stderr or ci_proc.stdout).strip()}"
@@ -887,12 +1167,44 @@ def run_post_codex_pr_automation(
                 if push_proc.returncode != 0:
                     result["pr_error"] = f"git push failed on resume: {(push_proc.stderr or push_proc.stdout).strip()}"
                     return result
-            if prior_pr_url and prior_pr_draft and codex_status == "ok":
-                ready_proc = _run_cmd(["gh", "pr", "ready", prior_pr_url], cwd=project_dir, timeout=60)
-                if ready_proc.returncode == 0:
+            if prior_pr_url:
+                if prior_pr_draft and not is_partial:
+                    ready_proc = _run_cmd(["gh", "pr", "ready", prior_pr_url], cwd=project_dir, timeout=60)
+                    if ready_proc.returncode == 0:
+                        result["pr_draft"] = False
+                elif not is_partial:
                     result["pr_draft"] = False
-            elif codex_status == "ok":
-                result["pr_draft"] = False
+            else:
+                # Recover missing PR if prior attempt pushed the branch but gh pr create failed
+                origin_p = _run_cmd(["git", "-C", str(project_dir), "remote", "get-url", "origin"], cwd=project_dir, timeout=15)
+                if origin_p.returncode == 0 and origin_p.stdout.strip():
+                    pr_title = f"[WIP] {next_tag}: {summary}" if is_partial else f"{next_tag}: {summary}"
+                    body_text = _build_pr_body(
+                        codex_status=codex_status,
+                        current_tag=str(prior_version_bump.get("current_tag") or ""),
+                        next_tag=next_tag,
+                        bumped_files=list(prior_version_bump.get("bumped_files") or []),
+                        branch_name=prior_branch,
+                        default_branch=prior_default,
+                        session_id=session_id,
+                        is_partial=is_partial,
+                        raw_log_path=raw_log_path,
+                        last_message=last_message,
+                    )
+                    pr_url, pr_err = _create_github_pr(
+                        project_dir,
+                        default_branch=prior_default,
+                        branch_name=prior_branch,
+                        pr_title=pr_title,
+                        body_text=body_text,
+                        is_partial=is_partial,
+                        run_log_dir=run_log_dir,
+                    )
+                    if pr_err:
+                        result["pr_error"] = pr_err
+                    else:
+                        result["pr_url"] = pr_url
+                        result["pr_draft"] = is_partial
             return result
 
     if not next_version_script.is_file():
@@ -912,7 +1224,7 @@ def run_post_codex_pr_automation(
         result["pr_skipped_reason"] = "Repository has no GitHub remote."
         return result
 
-    porcelain = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain"], cwd=project_dir, timeout=30)
+    porcelain = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"], cwd=project_dir, timeout=30)
     if porcelain.returncode != 0:
         result["pr_error"] = (porcelain.stderr or "git status failed").strip()
         return result
@@ -949,7 +1261,7 @@ def run_post_codex_pr_automation(
         result["pr_error"] = f"git checkout -b {branch_name} failed: {(co_proc.stderr or co_proc.stdout).strip()}"
         return result
 
-    add_proc = _run_cmd(["git", "-C", str(project_dir), "add", "-A"], cwd=project_dir, timeout=60)
+    add_proc = _stage_all_changes(project_dir)
     if add_proc.returncode != 0:
         result["pr_error"] = f"git add -A failed: {(add_proc.stderr or add_proc.stdout).strip()}"
         return result
@@ -964,49 +1276,32 @@ def run_post_codex_pr_automation(
         result["pr_error"] = f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}"
         return result
 
-    bump_line = f"{current_tag or 'none'} -> {next_tag}"
-    if bumped_files:
-        bump_line += f" (updated: {', '.join(bumped_files)})"
-    body_parts = [
-        f"## Persistence Pipeline — Stage 1 ({STAGE1_NAME})",
-        "",
-        f"- **Status:** `{codex_status}`",
-        f"- **Version bump:** `{bump_line}`",
-        f"- **Branch:** `{branch_name}` → `{default_branch}`",
-    ]
-    if session_id:
-        body_parts.append(f"- **Codex Session ID:** `{session_id}`")
-    if is_partial:
-        resume_cmd = f"codex exec resume {session_id}" if session_id else "codex exec resume --last"
-        body_parts.append(f"- **Resume hint:** `{resume_cmd}`")
-        if raw_log_path:
-            body_parts.append(f"- **Raw log:** `{raw_log_path}`")
-    if last_message.strip():
-        body_parts.extend(["", "## Final Report", "", last_message.strip()[:12000]])
-
-    pr_cmd = [
-        "gh",
-        "pr",
-        "create",
-        "--base",
-        default_branch,
-        "--head",
-        branch_name,
-        "--title",
-        pr_title,
-        "--body",
-        "\n".join(body_parts),
-    ]
-    if is_partial:
-        pr_cmd.append("--draft")
-
-    pr_proc = _run_cmd(pr_cmd, cwd=project_dir, timeout=90)
-    if pr_proc.returncode != 0:
-        result["pr_error"] = f"gh pr create failed: {(pr_proc.stderr or pr_proc.stdout).strip()}"
+    body_text = _build_pr_body(
+        codex_status=codex_status,
+        current_tag=current_tag,
+        next_tag=next_tag,
+        bumped_files=bumped_files,
+        branch_name=branch_name,
+        default_branch=default_branch,
+        session_id=session_id,
+        is_partial=is_partial,
+        raw_log_path=raw_log_path,
+        last_message=last_message,
+    )
+    pr_url, pr_err = _create_github_pr(
+        project_dir,
+        default_branch=default_branch,
+        branch_name=branch_name,
+        pr_title=pr_title,
+        body_text=body_text,
+        is_partial=is_partial,
+        run_log_dir=run_log_dir,
+    )
+    if pr_err:
+        result["pr_error"] = pr_err
         return result
 
-    url_match = re.search(r"https?://\S+", pr_proc.stdout or "")
-    result["pr_url"] = url_match.group(0) if url_match else (pr_proc.stdout or "").strip()
+    result["pr_url"] = pr_url
     result["pr_draft"] = is_partial
     return result
 
@@ -1017,14 +1312,14 @@ def _commit_and_push_remediation(project_dir: Path, source_stage: str, pass_numb
         in_git = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--is-inside-work-tree"], cwd=project_dir, timeout=15)
         if in_git.returncode != 0:
             return "", False, ""
-        porcelain = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain"], cwd=project_dir, timeout=20)
+        porcelain = _run_cmd(["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"], cwd=project_dir, timeout=20)
         if porcelain.returncode != 0 or not porcelain.stdout.strip():
             return "", False, ""
         cur_branch = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=15).stdout.strip()
         if not cur_branch or cur_branch == "HEAD" or cur_branch == default_branch:
             # Do not commit directly onto main/default branch automatically; leave in working tree
             return "", False, "Changes kept in working tree (on default branch)."
-        _run_cmd(["git", "-C", str(project_dir), "add", "-A"], cwd=project_dir, timeout=60)
+        _stage_all_changes(project_dir)
         ci = _run_cmd(
             ["git", "-C", str(project_dir), "commit", "-m", f"fix({source_stage}): remediation pass {pass_number}"],
             cwd=project_dir,
@@ -1056,6 +1351,7 @@ def _default_stage_record(stage_id: str) -> dict[str, Any]:
         "attempt": 0,
         "run_id": "",
         "pid": None,
+        "pid_starttime": "",
         "started_utc": "",
         "finished_utc": "",
         "started_epoch": None,
@@ -1115,6 +1411,7 @@ def _default_stage_record(stage_id: str) -> dict[str, Any]:
                 "release_url": "",
                 "pr_url": "",
                 "pr_merged": False,
+                "tag_verified": False,
                 "branch_name": "",
                 "default_branch": "",
             }
@@ -1133,7 +1430,7 @@ def _default_role_for_stage(stage_id: str) -> str:
     if stage_id == STAGE1_ID:
         return "codex-persistent-exec"
     if stage_id == STAGE2_ID:
-        return "orchestrator"
+        return ""
     if stage_id == STAGE3_ID:
         return "remediation"
     if stage_id == STAGE4_ID:
@@ -1142,7 +1439,7 @@ def _default_role_for_stage(stage_id: str) -> str:
         return "code-reviewer"
     if stage_id == STAGE6_ID:
         return "release"
-    return "orchestrator"
+    return ""
 
 
 def _resolve_stage_routing(stage_id: str, stage_overrides: dict[str, dict[str, str]] | None = None) -> dict[str, str]:
@@ -1152,6 +1449,13 @@ def _resolve_stage_routing(stage_id: str, stage_overrides: dict[str, dict[str, s
             "model": DEFAULT_MODEL,
             "thinking": DEFAULT_THINKING,
             "model_source": "fixed",
+        }
+    if stage_id == STAGE2_ID:
+        return {
+            "provider": "",
+            "model": "",
+            "thinking": "",
+            "model_source": "none",
         }
     base = _resolve_role_model(_default_role_for_stage(stage_id))
     ov = (stage_overrides or {}).get(stage_id)
@@ -1175,6 +1479,8 @@ def _load_project_state(orch_dir: Path | None) -> dict[str, Any]:
     raw_overrides = raw.get("stage_overrides") if isinstance(raw.get("stage_overrides"), dict) else {}
     stage_overrides: dict[str, dict[str, str]] = {}
     for sid in STAGE_IDS:
+        if sid in (STAGE1_ID, STAGE2_ID):
+            continue
         ov = raw_overrides.get(sid)
         if isinstance(ov, dict):
             clean_ov: dict[str, str] = {}
@@ -1183,11 +1489,9 @@ def _load_project_state(orch_dir: Path | None) -> dict[str, Any]:
             if str(ov.get("model") or "").strip():
                 clean_ov["model"] = str(ov["model"]).strip()
             think = str(ov.get("thinking") or "").strip().lower()
-            if sid == STAGE1_ID:
-                clean_ov["thinking"] = DEFAULT_THINKING
-            elif think and think in PERSISTENCE_VALID_THINKING_LEVELS:
+            if think and think in PERSISTENCE_VALID_THINKING_LEVELS:
                 clean_ov["thinking"] = think
-            if clean_ov.get("provider") or clean_ov.get("model") or (sid != STAGE1_ID and clean_ov.get("thinking")):
+            if clean_ov.get("provider") or clean_ov.get("model") or clean_ov.get("thinking"):
                 stage_overrides[sid] = clean_ov
 
     for sid in STAGE_IDS:
@@ -1201,10 +1505,27 @@ def _load_project_state(orch_dir: Path | None) -> dict[str, Any]:
         if sid == STAGE1_ID:
             rec["sandbox"] = DEFAULT_SANDBOX
             rec["thinking"] = DEFAULT_THINKING
+        elif sid == STAGE2_ID:
+            rec["role_key"] = None
+            rec.pop("provider", None)
+            rec.pop("model", None)
+            rec.pop("thinking", None)
         stages[sid] = rec
 
     runs = raw.get("runs") if isinstance(raw.get("runs"), list) else []
     remediations = raw.get("remediations") if isinstance(raw.get("remediations"), list) else []
+
+    max_rem_num = 0
+    for r in remediations:
+        if isinstance(r, dict):
+            m = re.match(r"^REM-(\d+)$", str(r.get("id") or ""))
+            if m:
+                max_rem_num = max(max_rem_num, int(m.group(1)))
+    try:
+        stored_seq = int(raw.get("remediation_seq") or 0)
+    except (TypeError, ValueError):
+        stored_seq = 0
+    remediation_seq = max(stored_seq, max_rem_num, len(remediations))
 
     raw_stage_rem = raw.get("stage_remediation_passes") if isinstance(raw.get("stage_remediation_passes"), dict) else {}
     legacy_max = raw.get("max_remediation_passes", DEFAULT_MAX_REMEDIATION_PASSES)
@@ -1223,6 +1544,7 @@ def _load_project_state(orch_dir: Path | None) -> dict[str, Any]:
         stages[sid]["remediation_passes_limit"] = stage_remediation_passes[sid]
 
     return {
+        "remediation_seq": remediation_seq,
         "stage_remediation_passes": stage_remediation_passes,
         "stage_overrides": stage_overrides,
         "stages": stages,
@@ -1281,13 +1603,14 @@ def _reconcile_state_locked(project_id: str, orch_dir: Path | None, st: dict[str
     for sid in STAGE_IDS:
         rec = st["stages"][sid]
         if rec.get("status") in ("running", "post_processing") and not is_running_in_mem:
-            if not _pid_is_alive(rec.get("pid")):
+            if not _pid_is_same_process(rec.get("pid"), str(rec.get("pid_starttime") or "")):
                 rec["status"] = "failed"
                 if not rec.get("error"):
                     rec["error"] = "Monitor restarted or worker process exited unexpectedly."
                 if not rec.get("finished_utc"):
                     rec["finished_utc"] = _utc_now()
                 rec["pid"] = None
+                rec["pid_starttime"] = ""
                 dirty = True
 
         if rec.get("status") in ("running", "post_processing") and rec.get("started_epoch"):
@@ -1314,9 +1637,10 @@ def _reconcile_state_locked(project_id: str, orch_dir: Path | None, st: dict[str
         if not isinstance(rem, dict):
             continue
         if rem.get("status") == "running" and not is_running_in_mem:
-            if not _pid_is_alive(rem.get("pid")):
+            if not _pid_is_same_process(rem.get("pid"), str(rem.get("pid_starttime") or "")):
                 rem["status"] = "failed"
                 rem["pid"] = None
+                rem["pid_starttime"] = ""
                 if not rem.get("finished_utc"):
                     rem["finished_utc"] = _utc_now()
                 if not rem.get("error"):
@@ -1344,12 +1668,18 @@ def get_persistence_state(
     project: dict[str, Any],
     *,
     tail_lines: int = 200,
+    selected_stage: str | None = None,
+    selected_remediation: str | None = None,
 ) -> dict[str, Any]:
     project_id = str(project.get("id") or "")
     orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
     project_dir = Path(project["path"]) if project.get("path") else None
     run_script, next_ver_script = get_skill_scripts()
     clamped_tail = max(10, min(int(tail_lines), 1000))
+    sel_stage_clean = str(selected_stage or "").strip().lower()
+    if sel_stage_clean not in STAGE_SPEC_BY_ID:
+        sel_stage_clean = ""
+    sel_rem_clean = str(selected_remediation or "").strip()
 
     with _LOCK:
         st = _load_project_state(orch_dir)
@@ -1364,29 +1694,55 @@ def get_persistence_state(
         rec = stages_copy[sid]
         raw_log = Path(rec["raw_log_path"]) if rec.get("raw_log_path") else None
         last_msg = Path(rec["last_message_path"]) if rec.get("last_message_path") else None
-        rec["raw_log_tail"] = _safe_read_tail(raw_log, max_lines=clamped_tail)
-        rec["last_message"] = _safe_read_text(last_msg)
+        hydrate_stage = (not sel_stage_clean) or (sid == sel_stage_clean)
+        rec["has_log"] = bool(raw_log and raw_log.is_file())
+        rec["has_report"] = bool(last_msg and last_msg.is_file())
+        if hydrate_stage:
+            rec["raw_log_tail"] = _safe_read_tail(raw_log, max_lines=clamped_tail)
+            rec["last_message"] = _safe_read_text(last_msg)
+        else:
+            rec["raw_log_tail"] = ""
+            rec["last_message"] = ""
         resolved = _resolve_stage_routing(sid, stage_overrides_copy)
         rec["model_source"] = resolved["model_source"]
-        if rec.get("status") == "idle" or resolved["model_source"] == "custom" or not rec.get("model"):
+        if sid == STAGE2_ID:
+            rec.pop("provider", None)
+            rec.pop("model", None)
+            rec.pop("thinking", None)
+        elif rec.get("status") == "idle" or resolved["model_source"] == "custom" or not rec.get("model"):
             rec["provider"] = resolved["provider"]
             rec["model"] = resolved["model"]
             rec["thinking"] = resolved["thinking"]
         if sid == STAGE1_ID:
             rec["thinking"] = DEFAULT_THINKING
             rec["runs"] = [r for r in runs_copy if r.get("stage_id", STAGE1_ID) == STAGE1_ID]
+            if hydrate_stage:
+                plan_path = Path(rec["plan_path"]) if rec.get("plan_path") else None
+                rec["plan_content"] = _safe_read_text(plan_path, max_bytes=65536) if plan_path else str(rec.get("prompt") or "")[:65536]
+            else:
+                rec["plan_content"] = ""
         elif sid == STAGE3_ID and not rec.get("command_label") and project_dir and project_dir.is_dir():
             _, label = detect_quality_gate_command(project_dir)
             rec["command_label"] = label
 
+    target_rem_id = sel_rem_clean
+    if sel_stage_clean and not target_rem_id and remediations_copy:
+        target_rem_id = str(remediations_copy[0].get("id") or "")
+
     for rem in remediations_copy:
         raw_log = Path(rem["raw_log_path"]) if rem.get("raw_log_path") else None
         last_msg = Path(rem["last_message_path"]) if rem.get("last_message_path") else None
-        rem["raw_log_tail"] = _safe_read_tail(raw_log, max_lines=clamped_tail)
-        rem["last_message"] = _safe_read_text(last_msg)
+        hydrate_rem = (not sel_stage_clean) or (str(rem.get("id") or "") == target_rem_id)
+        rem["has_log"] = bool(raw_log and raw_log.is_file())
+        rem["has_report"] = bool(last_msg and last_msg.is_file())
+        if hydrate_rem:
+            rem["raw_log_tail"] = _safe_read_tail(raw_log, max_lines=clamped_tail)
+            rem["last_message"] = _safe_read_text(last_msg)
+        else:
+            rem["raw_log_tail"] = ""
+            rem["last_message"] = ""
 
     role_models = {
-        "orchestrator": _resolve_role_model("orchestrator"),
         "art-reviewer": _resolve_role_model("art-reviewer"),
         "code-reviewer": _resolve_role_model("code-reviewer"),
         "release": _resolve_role_model("release"),
@@ -1529,6 +1885,7 @@ def _execute_quality_gates_sync(
                 active_ctx["proc"] = proc
                 st = _load_project_state(orch_dir)
                 st["stages"][STAGE3_ID]["pid"] = proc.pid
+                st["stages"][STAGE3_ID]["pid_starttime"] = _get_pid_starttime(proc.pid)
                 _save_project_state(orch_dir, st)
             try:
                 rc = proc.wait(timeout=GATE_TIMEOUT_SECONDS)
@@ -1558,6 +1915,7 @@ def _execute_quality_gates_sync(
         st = _load_project_state(orch_dir)
         r = st["stages"][STAGE3_ID]
         r["pid"] = None
+        r["pid_starttime"] = ""
         r["exit_code"] = rc
         r["verdict"] = verdict
         r["status"] = "stopped" if stopped else ("completed" if rc == 0 else "failed")
@@ -1643,6 +2001,8 @@ def _execute_review_stage_sync(
         _save_project_state(orch_dir, st)
 
     prompt_text = _build_reviewer_prompt(stage_id, project_dir, base_branch, original_goal)
+    prompt_path = run_dir / f"{stage_id}.prompt.md"
+    prompt_path.write_text(prompt_text, encoding="utf-8")
     pi_bin = _resolve_pi_profile_bin()
     cmd = [
         pi_bin,
@@ -1664,8 +2024,6 @@ def _execute_review_stage_sync(
         "--approve",
         "--tools",
         "read,grep,find,ls",
-        "--",
-        prompt_text,
     ]
     log_path.write_text(
         f"Stage: {spec['name']} ({stage_id})\n"
@@ -1677,11 +2035,11 @@ def _execute_review_stage_sync(
     rc = 1
     proc: subprocess.Popen[str] | None = None
     try:
-        with log_path.open("a", encoding="utf-8", buffering=1) as fh:
+        with prompt_path.open("r", encoding="utf-8") as pfh, log_path.open("a", encoding="utf-8", buffering=1) as fh:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(project_dir),
-                stdin=subprocess.DEVNULL,
+                stdin=pfh,
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -1692,6 +2050,7 @@ def _execute_review_stage_sync(
                 active_ctx["proc"] = proc
                 st = _load_project_state(orch_dir)
                 st["stages"][stage_id]["pid"] = proc.pid
+                st["stages"][stage_id]["pid_starttime"] = _get_pid_starttime(proc.pid)
                 _save_project_state(orch_dir, st)
             try:
                 rc = proc.wait(timeout=REVIEW_TIMEOUT_SECONDS)
@@ -1708,22 +2067,23 @@ def _execute_review_stage_sync(
             active_ctx["proc"] = None
 
     stopped = bool(active_ctx.get("stop_requested"))
-    raw_text = _safe_read_text(log_path, max_bytes=262144)
-    assistant_text = extract_pi_assistant_text(raw_text)
+    assistant_text = extract_pi_assistant_text_from_file(log_path)
+    tail_fallback = _safe_read_tail(log_path, max_lines=200)
     if stopped:
         verdict, summary = "STOPPED", "Stopped by user."
     else:
-        verdict, summary = parse_review_verdict(assistant_text or raw_text, rc)
+        verdict, summary = parse_review_verdict(assistant_text or tail_fallback, rc)
 
-    report_path.write_text(assistant_text or raw_text, encoding="utf-8")
+    report_path.write_text(assistant_text or tail_fallback, encoding="utf-8")
 
     with _LOCK:
         st = _load_project_state(orch_dir)
         r = st["stages"][stage_id]
         r["pid"] = None
+        r["pid_starttime"] = ""
         r["exit_code"] = rc
         r["verdict"] = verdict
-        r["status"] = "stopped" if stopped else ("completed" if verdict == "PASS" else "failed")
+        r["status"] = "stopped" if stopped else ("completed" if _verdict_passed(verdict) else "failed")
         r["finished_utc"] = _utc_now()
         if r.get("started_epoch"):
             r["elapsed_seconds"] = max(0, int(time.time() - float(r["started_epoch"])))
@@ -1768,7 +2128,8 @@ def _execute_remediation_sync(
         threads = int(s1.get("threads") or DEFAULT_THREADS)
         original_goal = str(s1.get("prompt") or "")
         _, default_branch = _git_branch_and_base(project_dir, s1)
-        rem_num = len(st["remediations"]) + 1
+        st["remediation_seq"] = int(st.get("remediation_seq") or 0) + 1
+        rem_num = st["remediation_seq"]
         rem_id = f"REM-{rem_num}"
         run_log_dir = _state_dir(orch_dir) / "runs" / f"{rem_id.lower()}-{stamp}-{uuid.uuid4().hex[:4]}"
         run_log_dir.mkdir(parents=True, exist_ok=True)
@@ -1792,6 +2153,7 @@ def _execute_remediation_sync(
             "threads": threads,
             "sandbox": DEFAULT_SANDBOX if use_codex else "",
             "pid": None,
+            "pid_starttime": "",
             "started_utc": _utc_now(),
             "finished_utc": "",
             "started_epoch": time.time(),
@@ -1804,6 +2166,7 @@ def _execute_remediation_sync(
             "last_message_path": "",
             "commit_sha": "",
             "pushed": False,
+            "changes_made": True,
             "error": "",
         }
         st["remediations"] = ([rem_rec] + st["remediations"])[:MAX_REMEDIATION_RECORDS]
@@ -1824,6 +2187,8 @@ def _execute_remediation_sync(
             st["stages"][STAGE2_ID]["active_remediation_id"] = ""
             _save_project_state(orch_dir, st)
         return False, rem_rec
+
+    is_git_repo_pre, fp_before = _git_tree_fingerprint(project_dir)
 
     stdout_text = ""
     stderr_text = ""
@@ -1869,6 +2234,7 @@ def _execute_remediation_sync(
                 for r in st["remediations"]:
                     if r.get("id") == rem_id:
                         r["pid"] = proc.pid
+                        r["pid_starttime"] = _get_pid_starttime(proc.pid)
                         break
                 _save_project_state(orch_dir, st)
             stdout_text, stderr_text = proc.communicate()
@@ -1911,8 +2277,6 @@ def _execute_remediation_sync(
             "--approve",
             "--exclude-tools",
             "subagent,openwiki_*",
-            "--",
-            prompt_text,
         ]
         pi_log.write_text(
             f"Remediation {rem_id} ({source_stage} pass #{pass_number})\n"
@@ -1920,11 +2284,11 @@ def _execute_remediation_sync(
             encoding="utf-8",
         )
         try:
-            with pi_log.open("a", encoding="utf-8", buffering=1) as fh:
+            with prompt_path.open("r", encoding="utf-8") as pfh, pi_log.open("a", encoding="utf-8", buffering=1) as fh:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(project_dir),
-                    stdin=subprocess.DEVNULL,
+                    stdin=pfh,
                     stdout=fh,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -1937,6 +2301,7 @@ def _execute_remediation_sync(
                     for r in st["remediations"]:
                         if r.get("id") == rem_id:
                             r["pid"] = proc.pid
+                            r["pid_starttime"] = _get_pid_starttime(proc.pid)
                             r["raw_log_path"] = raw_log_path
                             r["last_message_path"] = last_msg_path
                             break
@@ -1953,9 +2318,12 @@ def _execute_remediation_sync(
         finally:
             with _LOCK:
                 active_ctx["proc"] = None
-        pi_report.write_text(extract_pi_assistant_text(_safe_read_text(pi_log, max_bytes=262144)), encoding="utf-8")
+        pi_report.write_text(extract_pi_assistant_text_from_file(pi_log), encoding="utf-8")
 
     stopped = bool(active_ctx.get("stop_requested"))
+
+    is_git_repo_post, fp_after = _git_tree_fingerprint(project_dir)
+    changes_made = (not is_git_repo_pre) or (not is_git_repo_post) or (fp_before != fp_after)
 
     commit_sha = ""
     pushed = False
@@ -1969,6 +2337,7 @@ def _execute_remediation_sync(
         for r in st["remediations"]:
             if r.get("id") == rem_id:
                 r["pid"] = None
+                r["pid_starttime"] = ""
                 r["exit_code"] = rc
                 r["status"] = "stopped" if stopped else ("completed" if rc == 0 else "failed")
                 r["finished_utc"] = _utc_now()
@@ -1979,6 +2348,7 @@ def _execute_remediation_sync(
                 r["session_id"] = session_id
                 r["commit_sha"] = commit_sha
                 r["pushed"] = pushed
+                r["changes_made"] = changes_made
                 if not ok and not stopped:
                     r["error"] = (stderr_text.strip() or f"Remediation exited with code {rc}")[:2000]
                 elif git_note and not commit_sha:
@@ -1992,11 +2362,11 @@ def _execute_remediation_sync(
 
 
 def _check_release_prerequisites(st: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Return (ok, missing_stage_names) verifying Gates, Art Reviewer, and Code Review all passed."""
+    """Return (ok, missing_stage_names) verifying Gates, Art Reviewer, and Code Review all passed (or skipped)."""
     missing: list[str] = []
     for sid in RELEASE_PREREQ_STAGE_IDS:
         rec = st["stages"].get(sid) or {}
-        if not (rec.get("status") == "completed" and rec.get("verdict") == "PASS"):
+        if not (rec.get("status") == "completed" and _verdict_passed(rec.get("verdict"))):
             missing.append(STAGE_SPEC_BY_ID[sid]["name"])
     return (len(missing) == 0), missing
 
@@ -2010,6 +2380,7 @@ def _build_release_prompt(
     pr_url: str,
     plan_filename: str,
     is_resume: bool = False,
+    pr_already_merged: bool = False,
 ) -> str:
     git_ctx = _collect_git_change_context(project_dir, default_branch)
     resume_note = (
@@ -2021,13 +2392,22 @@ def _build_release_prompt(
     pr_line = f"- Active PR: `{pr_url}`\n" if pr_url else ""
     plan_line = f"- Source Plan: `{plan_filename}`\n" if plan_filename else ""
     tag_hint = release_tag or "vX.Y.Z (next patch tag)"
-    pr_merge_step = (
-        f"2. Merge the Stage 1 PR (`{pr_url}`) into `{default_branch}` using "
-        f"`gh pr merge {pr_url} --merge --delete-branch` (or `--merge` if branch deletion is managed by GitHub), "
-        f"then run `git checkout {default_branch} && git pull origin {default_branch}`."
-        if pr_url
-        else f"2. Ensure `{branch_name or 'the feature branch'}` is pushed and merged into `{default_branch}` (merge any open PR via `gh pr merge` or merge locally and push `{default_branch}`)."
-    )
+    if pr_already_merged:
+        pr_merge_step = (
+            f"2. Stage 1's PR/branch has already been merged deterministically into `{default_branch}`. "
+            f"Confirm you are on `{default_branch}` with the latest merged commits."
+        )
+    elif pr_url:
+        pr_merge_step = (
+            f"2. Merge the Stage 1 PR (`{pr_url}`) into `{default_branch}` using "
+            f"`gh pr merge {pr_url} --merge --delete-branch` (or `--merge` if branch deletion is managed by GitHub), "
+            f"then run `git checkout {default_branch} && git pull origin {default_branch}`."
+        )
+    else:
+        pr_merge_step = (
+            f"2. Ensure `{branch_name or 'the feature branch'}` is pushed and merged into `{default_branch}` "
+            f"(merge any open PR via `gh pr merge` or merge locally and push `{default_branch}`)."
+        )
     return (
         "You are running as Stage 6 (Release Gate — PR Merge, Build & GitHub Release) in the Persistence Pipeline.\n"
         "All upstream verification stages (Deterministic Quality Gates, Art Reviewer, and Code Review) have PASSED.\n\n"
@@ -2218,6 +2598,51 @@ def _execute_release_stage_sync(
         st["stages"][STAGE6_ID] = rec
         _save_project_state(orch_dir, st)
 
+    log_path.write_text(
+        f"Stage: Release (Build & GitHub Release)\n"
+        f"Role:  orchestrator ({routing['provider']}/{routing['model']} thinking={routing['thinking']})\n"
+        f"Tag:   {release_tag or '(auto)'}  Branch: {branch_name or 'HEAD'} -> {default_branch}\n"
+        f"CWD:   {project_dir}\n\n",
+        encoding="utf-8",
+    )
+
+    # Step 1: Deterministically merge Stage 1 PR / feature branch into default_branch BEFORE running
+    # build, tagging, and GitHub Release so tags/releases are never created on an unmerged branch.
+    pr_merged = False
+    if pr_url or (branch_name and default_branch and branch_name != default_branch):
+        merge_ok, pr_merged, merge_note = _ensure_stage1_pr_merged(
+            project_dir,
+            pr_url=pr_url,
+            branch_name=branch_name,
+            default_branch=default_branch,
+            log_path=log_path,
+        )
+        if not merge_ok:
+            report_path.write_text(f"VERDICT: FAIL\n\n{merge_note}\n", encoding="utf-8")
+            with _LOCK:
+                st = _load_project_state(orch_dir)
+                r = st["stages"][STAGE6_ID]
+                r["pid"] = None
+                r["pid_starttime"] = ""
+                r["exit_code"] = 1
+                r["verdict"] = "FAIL"
+                r["status"] = "failed"
+                r["finished_utc"] = _utc_now()
+                if r.get("started_epoch"):
+                    r["elapsed_seconds"] = max(0, int(time.time() - float(r["started_epoch"])))
+                r["release_tag"] = release_tag
+                r["pr_url"] = pr_url
+                r["pr_merged"] = False
+                r["findings_summary"] = merge_note[:4000]
+                r["error"] = merge_note
+                st["runs"] = ([_archive_run_entry(r)] + st["runs"])[:MAX_HISTORY_RUNS]
+                _save_project_state(orch_dir, st)
+            return "FAIL", merge_note
+        with _LOCK:
+            st = _load_project_state(orch_dir)
+            st["stages"][STAGE6_ID]["pr_merged"] = pr_merged
+            _save_project_state(orch_dir, st)
+
     prompt_text = _build_release_prompt(
         project_dir,
         release_tag=release_tag,
@@ -2226,7 +2651,10 @@ def _execute_release_stage_sync(
         pr_url=pr_url,
         plan_filename=plan_filename,
         is_resume=is_resume,
+        pr_already_merged=pr_merged,
     )
+    prompt_path = run_dir / "release.prompt.md"
+    prompt_path.write_text(prompt_text, encoding="utf-8")
     pi_bin = _resolve_pi_profile_bin()
     cmd = [
         pi_bin,
@@ -2248,25 +2676,16 @@ def _execute_release_stage_sync(
         "--approve",
         "--exclude-tools",
         "subagent,openwiki_*",
-        "--",
-        prompt_text,
     ]
-    log_path.write_text(
-        f"Stage: Release (Build & GitHub Release)\n"
-        f"Role:  orchestrator ({routing['provider']}/{routing['model']} thinking={routing['thinking']})\n"
-        f"Tag:   {release_tag or '(auto)'}  Branch: {branch_name or 'HEAD'} -> {default_branch}\n"
-        f"CWD:   {project_dir}\n\n",
-        encoding="utf-8",
-    )
 
     rc = 1
     proc: subprocess.Popen[str] | None = None
     try:
-        with log_path.open("a", encoding="utf-8", buffering=1) as fh:
+        with prompt_path.open("r", encoding="utf-8") as pfh, log_path.open("a", encoding="utf-8", buffering=1) as fh:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(project_dir),
-                stdin=subprocess.DEVNULL,
+                stdin=pfh,
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -2277,6 +2696,7 @@ def _execute_release_stage_sync(
                 active_ctx["proc"] = proc
                 st = _load_project_state(orch_dir)
                 st["stages"][STAGE6_ID]["pid"] = proc.pid
+                st["stages"][STAGE6_ID]["pid_starttime"] = _get_pid_starttime(proc.pid)
                 _save_project_state(orch_dir, st)
             try:
                 rc = proc.wait(timeout=RELEASE_TIMEOUT_SECONDS)
@@ -2293,17 +2713,19 @@ def _execute_release_stage_sync(
             active_ctx["proc"] = None
 
     stopped = bool(active_ctx.get("stop_requested"))
-    raw_text = _safe_read_text(log_path, max_bytes=262144)
-    assistant_text = extract_pi_assistant_text(raw_text)
+    assistant_text = extract_pi_assistant_text_from_file(log_path)
+    tail_fallback = _safe_read_tail(log_path, max_lines=200)
     if stopped:
         verdict, summary = "STOPPED", "Stopped by user."
     else:
-        verdict, summary = parse_review_verdict(assistant_text or raw_text, rc)
+        verdict, summary = parse_review_verdict(assistant_text or tail_fallback, rc)
+        if verdict == "SKIP":
+            verdict = "FAIL"
+            summary = "Release stage cannot be skipped; explicit VERDICT: PASS required."
 
-    parsed_tag, parsed_url = _extract_release_metadata(assistant_text or raw_text, fallback_tag=release_tag)
-    pr_merged = False
+    parsed_tag, parsed_url = _extract_release_metadata(assistant_text or tail_fallback, fallback_tag=release_tag)
     merge_err = ""
-    if not stopped and verdict == "PASS":
+    if not stopped and verdict == "PASS" and not pr_merged and (pr_url or (branch_name and default_branch and branch_name != default_branch)):
         merge_ok, pr_merged, merge_note = _ensure_stage1_pr_merged(
             project_dir,
             pr_url=pr_url,
@@ -2316,12 +2738,21 @@ def _execute_release_stage_sync(
             merge_err = merge_note
             summary = f"{summary}\n\n{merge_note}".strip()
 
-    report_path.write_text(assistant_text or raw_text, encoding="utf-8")
+    tag_verified = False
+    if not stopped and verdict == "PASS" and parsed_tag:
+        try:
+            tv = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify", f"refs/tags/{parsed_tag}"], cwd=project_dir, timeout=15)
+            tag_verified = tv.returncode == 0
+        except Exception:
+            tag_verified = False
+
+    report_path.write_text(assistant_text or tail_fallback, encoding="utf-8")
 
     with _LOCK:
         st = _load_project_state(orch_dir)
         r = st["stages"][STAGE6_ID]
         r["pid"] = None
+        r["pid_starttime"] = ""
         r["exit_code"] = rc
         r["verdict"] = verdict
         r["status"] = "stopped" if stopped else ("completed" if verdict == "PASS" else "failed")
@@ -2332,6 +2763,7 @@ def _execute_release_stage_sync(
         r["release_url"] = parsed_url
         r["pr_url"] = pr_url
         r["pr_merged"] = pr_merged
+        r["tag_verified"] = tag_verified
         r["findings_summary"] = summary[:4000]
         if verdict == "FAIL" and not stopped:
             r["error"] = merge_err or f"Release stage failed (exit {rc})."
@@ -2368,7 +2800,7 @@ def _run_orchestrator_loop_sync(
         if resume:
             for idx, sid in enumerate(POST_EXEC_STAGE_IDS):
                 srec = st["stages"][sid]
-                if not (srec.get("status") == "completed" and srec.get("verdict") == "PASS"):
+                if not (srec.get("status") == "completed" and _verdict_passed(srec.get("verdict"))):
                     start_idx = idx
                     break
             else:
@@ -2407,6 +2839,8 @@ def _run_orchestrator_loop_sync(
     final_status = "completed"
     final_verdict = "PASS"
     final_error = ""
+    art_passed_head = ""
+    art_passed_verdict = ""
 
     while stage_idx < len(POST_EXEC_STAGE_IDS):
         if active_ctx.get("stop_requested"):
@@ -2416,6 +2850,20 @@ def _run_orchestrator_loop_sync(
             break
 
         sid = POST_EXEC_STAGE_IDS[stage_idx]
+
+        # Optimization: after a non-art remediation (e.g. Code Review fix), skip redundant Art Reviewer
+        # LLM re-run if Art Reviewer already passed/skipped in this run and no art/UI files changed since.
+        if sid == STAGE4_ID and art_passed_head:
+            changed_since_art = _git_changed_files_since(project_dir, art_passed_head)
+            if changed_since_art is not None and not _touches_art_or_ui_files(changed_since_art):
+                _append_orch_log(
+                    orch_log,
+                    f"Skipping redundant Art Reviewer re-run (previous verdict={art_passed_verdict}; "
+                    f"remediation touched no art/UI files: {changed_since_art[:10]}).",
+                )
+                stage_idx += 1
+                continue
+
         with _LOCK:
             st = _load_project_state(orch_dir)
             stage_rem_limits = dict(st["stage_remediation_passes"])
@@ -2436,7 +2884,10 @@ def _run_orchestrator_loop_sync(
             final_verdict = "STOPPED"
             break
 
-        if verdict == "PASS":
+        if _verdict_passed(verdict):
+            if sid == STAGE4_ID:
+                art_passed_head = _git_head_sha(project_dir)
+                art_passed_verdict = verdict
             stage_idx += 1
             continue
 
@@ -2471,7 +2922,8 @@ def _run_orchestrator_loop_sync(
         )
         _append_orch_log(
             orch_log,
-            f"Remediation {rem_rec.get('id')} finished (status={rem_rec.get('status')}, commit={rem_rec.get('commit_sha') or 'working-tree'}).",
+            f"Remediation {rem_rec.get('id')} finished (status={rem_rec.get('status')}, "
+            f"changes_made={rem_rec.get('changes_made')}, commit={rem_rec.get('commit_sha') or 'working-tree'}).",
         )
         if active_ctx.get("stop_requested"):
             final_status = "stopped"
@@ -2481,6 +2933,15 @@ def _run_orchestrator_loop_sync(
             final_status = "failed"
             final_verdict = "FAIL"
             final_error = f"Remediation {rem_rec.get('id')} for {sid} failed: {rem_rec.get('error') or 'unknown error'}"
+            _append_orch_log(orch_log, f"FAIL: {final_error}")
+            break
+        if rem_rec.get("changes_made") is False:
+            final_status = "failed"
+            final_verdict = "FAIL"
+            final_error = (
+                f"Remediation {rem_rec.get('id')} for {sid} exited 0 without modifying any files; "
+                "halted re-verification loop to avoid repeating identical failure."
+            )
             _append_orch_log(orch_log, f"FAIL: {final_error}")
             break
 
@@ -2579,6 +3040,7 @@ def _stage1_worker(
             st = _load_project_state(orch_dir)
             if st["stages"][STAGE1_ID].get("run_id") == run_id:
                 st["stages"][STAGE1_ID]["pid"] = proc.pid
+                st["stages"][STAGE1_ID]["pid_starttime"] = _get_pid_starttime(proc.pid)
                 _save_project_state(orch_dir, st)
 
         stdout_text, stderr_text = proc.communicate()
@@ -2593,14 +3055,17 @@ def _stage1_worker(
     stopped = bool(active_ctx.get("stop_requested"))
     kv = parse_kv_output(stdout_text)
 
+    run_log_dir: Path | None = None
     with _LOCK:
         st = _load_project_state(orch_dir)
         rec = st["stages"][STAGE1_ID]
         if rec.get("run_id") != run_id:
-            _ACTIVE_RUNS.pop(project_id, None)
+            if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                _ACTIVE_RUNS.pop(project_id, None)
             return
 
         rec["pid"] = None
+        rec["pid_starttime"] = ""
         rec["exit_code"] = returncode
         run_log_dir = Path(rec["run_log_dir"]) if rec.get("run_log_dir") else None
         found_raw, found_last = _discover_run_files(run_log_dir)
@@ -2626,7 +3091,8 @@ def _stage1_worker(
             rec["pr_skipped_reason"] = "Run was stopped by user; skipped PR creation."
             st["runs"] = ([_archive_run_entry(rec)] + st["runs"])[:MAX_HISTORY_RUNS]
             _save_project_state(orch_dir, st)
-            _ACTIVE_RUNS.pop(project_id, None)
+            if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                _ACTIVE_RUNS.pop(project_id, None)
             return
 
         codex_status = kv.get("STATUS") or ("ok" if returncode == 0 else "error")
@@ -2650,6 +3116,7 @@ def _stage1_worker(
         prior_pr_url=prior_pr_url,
         prior_pr_draft=prior_pr_draft,
         prior_version_bump=prior_version_bump,
+        run_log_dir=run_log_dir,
     )
 
     should_auto_orchestrate = False
@@ -2685,10 +3152,12 @@ def _stage1_worker(
             _run_orchestrator_loop_sync(project_id, project_dir, orch_dir, active_ctx)
         finally:
             with _LOCK:
-                _ACTIVE_RUNS.pop(project_id, None)
+                if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                    _ACTIVE_RUNS.pop(project_id, None)
     else:
         with _LOCK:
-            _ACTIVE_RUNS.pop(project_id, None)
+            if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                _ACTIVE_RUNS.pop(project_id, None)
 
 
 def _sanitize_plan_filename(raw_name: str) -> str:
@@ -2759,6 +3228,25 @@ def start_stage1(
         prior_pr_draft = bool(prev_s1.get("pr_draft")) if is_resume else False
         prior_version_bump = dict(prev_s1["version_bump"]) if (is_resume and isinstance(prev_s1.get("version_bump"), dict)) else None
 
+        # On fresh Stage 1 start (not resume), if repo is cleanly sitting on a stale feature branch,
+        # switch back to default_branch so we never branch new work off an unrelated prior branch.
+        if not is_resume:
+            cur_br, def_br = _git_branch_and_base(project_dir)
+            if cur_br and def_br and cur_br != def_br:
+                porcelain_pre = _run_cmd(
+                    ["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"],
+                    cwd=project_dir,
+                    timeout=15,
+                )
+                if porcelain_pre.returncode == 0 and not porcelain_pre.stdout.strip():
+                    has_def = _run_cmd(
+                        ["git", "-C", str(project_dir), "rev-parse", "--verify", f"refs/heads/{def_br}"],
+                        cwd=project_dir,
+                        timeout=10,
+                    )
+                    if has_def.returncode == 0:
+                        _run_cmd(["git", "-C", str(project_dir), "checkout", def_br], cwd=project_dir, timeout=30)
+
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         run_id = f"pers-{stamp}-{uuid.uuid4().hex[:6]}"
         run_log_dir = _state_dir(orch_dir) / "runs" / run_id
@@ -2801,6 +3289,8 @@ def start_stage1(
             "--log-dir",
             str(run_log_dir),
         ]
+        if is_resume and prior_session_id and _script_supports_resume_session(run_script):
+            cmd.extend(["--resume-session", prior_session_id])
 
         rec = _default_stage_record(STAGE1_ID)
         rec.update(
@@ -2906,18 +3396,28 @@ def start_stage(
         prov_clean = str(provider or "").strip()
         mod_clean = str(model or "").strip()
         think_clean = str(thinking or "").strip().lower()
-        if prov_clean or mod_clean or think_clean:
+        if sid != STAGE2_ID and (prov_clean or mod_clean or think_clean):
             if think_clean and think_clean not in PERSISTENCE_VALID_THINKING_LEVELS:
                 return 400, {"error": f"Invalid thinking level '{think_clean}' for {sid}."}
-            cur_ov = dict(st["stage_overrides"].get(sid) or {})
+            base = _resolve_role_model(_default_role_for_stage(sid))
+            cur_ov = dict(st["stage_overrides"].get(sid) or base)
             if prov_clean:
                 cur_ov["provider"] = prov_clean
             if mod_clean:
                 cur_ov["model"] = mod_clean
             if think_clean:
                 cur_ov["thinking"] = think_clean
-            st["stage_overrides"][sid] = cur_ov
-            _save_project_state(orch_dir, st)
+            if (
+                cur_ov.get("provider") == base.get("provider")
+                and cur_ov.get("model") == base.get("model")
+                and cur_ov.get("thinking") == base.get("thinking")
+            ):
+                if sid in st["stage_overrides"]:
+                    st["stage_overrides"].pop(sid, None)
+                    _save_project_state(orch_dir, st)
+            else:
+                st["stage_overrides"][sid] = cur_ov
+                _save_project_state(orch_dir, st)
 
         active_ctx: dict[str, Any] = {
             "stage_id": sid,
@@ -2939,7 +3439,8 @@ def start_stage(
                     _execute_review_stage_sync(sid, project_id, project_dir, orch_dir, active_ctx)
             finally:
                 with _LOCK:
-                    _ACTIVE_RUNS.pop(project_id, None)
+                    if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                        _ACTIVE_RUNS.pop(project_id, None)
 
         worker = threading.Thread(target=_runner, name=f"persistence-{sid}", daemon=True)
         active_ctx["thread"] = worker
@@ -3049,7 +3550,8 @@ def spawn_remediation(
                 )
             finally:
                 with _LOCK:
-                    _ACTIVE_RUNS.pop(project_id, None)
+                    if _ACTIVE_RUNS.get(project_id) is active_ctx:
+                        _ACTIVE_RUNS.pop(project_id, None)
 
         worker = threading.Thread(target=_runner, name=f"persistence-rem-{sid}", daemon=True)
         active_ctx["thread"] = worker
@@ -3064,27 +3566,37 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
     orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
 
     proc: subprocess.Popen[str] | None = None
-    fallback_pids: list[int] = []
+    active_ref: dict[str, Any] | None = None
+    worker_thread: threading.Thread | None = None
+    fallback_pids: list[tuple[int, str]] = []
     with _LOCK:
         active = _ACTIVE_RUNS.get(project_id)
         if active:
             active["stop_requested"] = True
+            active_ref = active
             proc = active.get("proc")
+            worker_thread = active.get("thread")
         st = _load_project_state(orch_dir)
         for sid in STAGE_IDS:
             p = st["stages"][sid].get("pid")
             if p:
-                fallback_pids.append(int(p))
+                fallback_pids.append((int(p), str(st["stages"][sid].get("pid_starttime") or "")))
         for rem in st["remediations"]:
             if isinstance(rem, dict) and rem.get("pid"):
-                fallback_pids.append(int(rem["pid"]))
+                fallback_pids.append((int(rem["pid"]), str(rem.get("pid_starttime") or "")))
 
     if proc is not None:
         _terminate_pid(proc.pid)
-    for pid in fallback_pids:
-        _terminate_pid(pid)
+    for pid, start_ts in fallback_pids:
+        _terminate_pid(pid, expected_starttime=start_ts)
+
+    if worker_thread is not None and worker_thread.is_alive() and worker_thread is not threading.current_thread():
+        worker_thread.join(timeout=5.0)
 
     with _LOCK:
+        if active_ref is not None and _ACTIVE_RUNS.get(project_id) is active_ref:
+            if worker_thread is None or not worker_thread.is_alive():
+                _ACTIVE_RUNS.pop(project_id, None)
         if orch_dir is not None:
             st = _load_project_state(orch_dir)
             for sid in STAGE_IDS:
@@ -3093,6 +3605,7 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
                     r["status"] = "stopped"
                     r["verdict"] = "STOPPED"
                     r["pid"] = None
+                    r["pid_starttime"] = ""
                     r["finished_utc"] = _utc_now()
                     if sid == STAGE1_ID:
                         r["pr_skipped_reason"] = "Run was stopped by user; skipped PR creation."
@@ -3100,6 +3613,7 @@ def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[i
                 if isinstance(rem, dict) and rem.get("status") == "running":
                     rem["status"] = "stopped"
                     rem["pid"] = None
+                    rem["pid_starttime"] = ""
                     rem["finished_utc"] = _utc_now()
             _save_project_state(orch_dir, st)
 
@@ -3146,6 +3660,8 @@ def set_stage_override(
         return 400, {"error": f"Unknown Persistence stage: {stage_id}"}
     if sid == STAGE1_ID:
         return 400, {"error": "Stage 1 model is fixed to gpt-6.3-astra (persistent) and cannot be overridden."}
+    if sid == STAGE2_ID:
+        return 400, {"error": "Stage 2 (Orchestrator) is deterministic supervision and does not use a model."}
     orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
     if orch_dir is None:
         return 400, {"error": "Project is not cloned locally."}

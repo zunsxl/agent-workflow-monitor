@@ -3569,24 +3569,18 @@ test("Persistence renders all 5 stages (Codex Exec, Orchestrator, Quality Gates,
   // Stage 1 has NO Stage Model picker (always gpt-6.3-astra / persistent)
   assert.equal(ws.querySelector('[data-stage-model-picker="codex-persistent-exec"]'), null);
 
-  // Click Orchestrator stage -> has Provider + Model + Thinking, Start/Stop/Resume, NO auto-handoff toggle, NO remediation selector
+  // Click Orchestrator stage -> deterministic supervision (NO model picker, NO auto-handoff toggle, NO remediation selector)
   ws.querySelector('[data-stage-select="orchestrator"]').click();
   await flush();
   assert.equal(doc.getElementById("pers-auto-orchestrate"), null, "Orchestrator must omit auto-handoff toggle");
   assert.equal(doc.getElementById("pers-max-rem"), null, "Orchestrator must omit remediation count selector");
   assert.equal(doc.getElementById("pers-stage-rem-passes"), null, "Orchestrator must not render per-stage remediation selector");
+  assert.equal(ws.querySelector('[data-stage-model-picker="orchestrator"]'), null, "Stage 2 Orchestrator omits dead model picker");
   assert.ok(
     doc.getElementById("btn-pers-stage-start") &&
       doc.getElementById("btn-pers-stage-stop") &&
       doc.getElementById("btn-pers-stage-resume"),
     "Stage 2 Orchestrator renders Start, Stop, and Resume"
-  );
-  const orchPicker = ws.querySelector('[data-stage-model-picker="orchestrator"]');
-  assert.ok(
-    orchPicker.querySelector(".pers-sel-provider") &&
-      orchPicker.querySelector(".pers-sel-model") &&
-      orchPicker.querySelector(".pers-sel-thinking"),
-    "Stage 2 Orchestrator renders provider/model/thinking selectors"
   );
   doc.getElementById("btn-pers-stage-start").click();
   await flush();
@@ -3594,7 +3588,7 @@ test("Persistence renders all 5 stages (Codex Exec, Orchestrator, Quality Gates,
   assert.equal(actions[0].body.project, "demo");
   assert.equal(actions[0].body.stage_id, "orchestrator");
   assert.equal(actions[0].body.action, "start");
-  assert.ok(actions[0].body.provider && actions[0].body.model && actions[0].body.thinking);
+  assert.equal(actions[0].body.provider, undefined, "Stage 2 start must not send bogus model override");
 
   // Verify Stages 3, 4, 5 all render Start / Stop / Resume + Provider / Model / Thinking + individual Remediation Passes selector
   for (const [sid, expectedRem] of [
@@ -3737,13 +3731,16 @@ test("Default Models drawer isolates Standard and Persistence roles, fetches, an
   assert.ok("product-manager" in savedPosts[0].roles);
   assert.ok(!("codex-persistent-exec" in savedPosts[0].roles));
 
-  // Flip to Persistence while drawer is open -> drawer switches to 5 configurable Persistence roles & fetches pipeline=persistence
+  // Flip to Persistence while drawer is open -> drawer switches to 4 real LLM Persistence roles & fetches pipeline=persistence
   doc.querySelector('#pipeline-mode-switch [data-pipeline-mode="persistence"]').click();
   await flush();
   assert.ok(apiCalls.some((c) => c.url.includes("/api/models") && c.url.includes("pipeline=persistence")));
-  assert.equal(body.querySelectorAll(".defaults-role-row").length, 5);
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 4);
   assert.equal(body.querySelector('[data-default-role="codex-persistent-exec"]'), null);
+  assert.equal(body.querySelector('[data-default-role="orchestrator"]'), null);
   assert.ok(body.querySelector('[data-default-role="remediation"]'));
+  assert.ok(body.querySelector('[data-default-role="art-reviewer"]'));
+  assert.ok(body.querySelector('[data-default-role="code-reviewer"]'));
   assert.ok(body.querySelector('[data-default-role="release"]'));
   assert.equal(body.querySelector('[data-default-role="product-manager"]'), null);
 
@@ -3760,7 +3757,158 @@ test("Default Models drawer isolates Standard and Persistence roles, fetches, an
   assert.equal(savedPosts[1].roles["code-reviewer"].model, "gemini-2.5-pro");
   assert.ok("remediation" in savedPosts[1].roles);
   assert.ok(!("codex-persistent-exec" in savedPosts[1].roles));
+  assert.ok(!("orchestrator" in savedPosts[1].roles));
   assert.ok(!("product-manager" in savedPosts[1].roles));
+});
+
+test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex remediation without skill, Plan tab, lazy polling, and in-place log patching", async () => {
+  const actions = [];
+  const stateUrls = [];
+  let logTick = "line 1";
+  let runningStage = "codex-persistent-exec";
+  const makeState = () => ({
+    pipeline: {
+      id: "persistence",
+      name: "Persistence",
+      stages: [
+        { id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", short_name: "Codex Exec", skill: "/skill:codex-persistent-exec", kind: "codex", status: runningStage === "codex-persistent-exec" ? "running" : "completed", verdict: runningStage === "codex-persistent-exec" ? "" : "PASS" },
+        { id: "orchestrator", index: 2, name: "Orchestrator", short_name: "Orchestrator", skill: "Supervises", kind: "orchestrator", status: "idle", verdict: "" },
+        { id: "quality-gates", index: 3, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "run_gates.py", kind: "gates", status: "completed", verdict: "PASS" },
+        { id: "art-reviewer", index: 4, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "completed", verdict: "SKIP" },
+        { id: "code-review", index: 5, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: runningStage === "code-review" ? "running" : "completed", verdict: runningStage === "code-review" ? "" : "PASS" },
+        { id: "release", index: 6, name: "Release", short_name: "Release", skill: "Merge PR, Build & GitHub Release", kind: "release", status: "idle", verdict: "" },
+      ],
+    },
+    project: { id: "demo", name: "demo", path: "/tmp/demo", local_cloned: true },
+    config: {
+      thinking_levels: ["low", "medium", "high", "xhigh", "persistent"],
+      default_thinking: "persistent",
+      default_threads: 6,
+      min_threads: 1,
+      max_threads: 16,
+      model: "gpt-6.3-astra",
+      skill_available: false, // Codex skill NOT installed
+      role_models: {
+        remediation: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+        "art-reviewer": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+        "code-reviewer": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+        release: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      },
+    },
+    settings: { stage_remediation_passes: { "quality-gates": 2, "art-reviewer": 1, "code-review": 2 } },
+    stage_overrides: {
+      "code-review": { provider: "openai-codex", model: "gpt-5.4", thinking: "medium" },
+    },
+    stage1: {
+      stage_id: "codex-persistent-exec",
+      name: "Codex Persistent Exec",
+      status: runningStage === "codex-persistent-exec" ? "running" : "completed",
+      verdict: runningStage === "codex-persistent-exec" ? "" : "PASS",
+      plan_filename: "saved-plan.md",
+      plan_content: "# Persisted Plan\nShip cleanly.",
+      raw_log_tail: logTick,
+      last_message: "",
+    },
+    stages: {
+      "codex-persistent-exec": {
+        stage_id: "codex-persistent-exec",
+        name: "Codex Persistent Exec",
+        status: runningStage === "codex-persistent-exec" ? "running" : "completed",
+        verdict: runningStage === "codex-persistent-exec" ? "" : "PASS",
+        plan_filename: "saved-plan.md",
+        plan_content: "# Persisted Plan\nShip cleanly.",
+        raw_log_tail: logTick,
+      },
+      orchestrator: { stage_id: "orchestrator", name: "Orchestrator", status: "idle", verdict: "" },
+      "quality-gates": { stage_id: "quality-gates", name: "Deterministic Quality Gates", status: "completed", verdict: "PASS", remediation_passes_limit: 2 },
+      "art-reviewer": { stage_id: "art-reviewer", name: "Art Reviewer", status: "completed", verdict: "SKIP", remediation_passes_limit: 1 },
+      "code-review": {
+        stage_id: "code-review",
+        name: "Code Review",
+        status: runningStage === "code-review" ? "running" : "completed",
+        verdict: runningStage === "code-review" ? "" : "PASS",
+        model_source: "custom",
+        provider: "openai-codex",
+        model: "gpt-5.4",
+        thinking: "medium",
+        remediation_passes_limit: 2,
+      },
+      release: { stage_id: "release", name: "Release", status: "idle", verdict: "" },
+    },
+    remediations: [],
+    runs: [],
+  });
+
+  const { doc, windowObj, flush } = createMockRuntime(
+    {},
+    async ({ url, method, body }) => {
+      if (url.startsWith("/api/persistence/state")) {
+        stateUrls.push(url);
+        return { ok: true, status: 200, json: async () => makeState() };
+      }
+      if (url === "/api/persistence/stage/override" && method === "POST") {
+        actions.push({ url, body });
+        const next = makeState();
+        if (body.clear) {
+          delete next.stage_overrides[body.stage_id];
+          next.stages[body.stage_id].model_source = "default";
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: next }) };
+      }
+      return undefined;
+    },
+    { search: "?pipeline=persistence&project=demo" }
+  );
+  await flush();
+
+  const ws = doc.getElementById("persistence-workspace");
+  // Lazy hydration query includes stage=
+  assert.ok(stateUrls.some((u) => u.includes("stage=codex-persistent-exec")), "State fetch passes selected stage for lazy hydration");
+
+  // Stage 1 in-place log patch preserves DOM node identity during background poll
+  const logNodeBefore = doc.getElementById("pers-output-log");
+  assert.equal(logNodeBefore.textContent, "line 1");
+  logTick = "line 1\nline 2";
+  windowObj.PersistencePipeline.poll();
+  await flush();
+  const logNodeAfter = doc.getElementById("pers-output-log");
+  assert.strictEqual(logNodeAfter, logNodeBefore, "Background poll patches #pers-output-log in place without destroying DOM");
+  assert.equal(logNodeAfter.textContent, "line 1\nline 2");
+
+  // Stage 1 Plan tab renders persisted plan_content
+  ws.querySelector('[data-pers-tab="plan"]').click();
+  await flush();
+  assert.match(doc.getElementById("pers-output-plan").textContent, /# Persisted Plan/);
+
+  // Art Reviewer displays "Skipped" badge for VERDICT: SKIP
+  assert.equal(ws.querySelector('[data-track-status="art-reviewer"]').textContent, "Skipped");
+
+  // Follow Active automatically switches to code-review when it becomes the running stage on poll
+  runningStage = "code-review";
+  windowObj.PersistencePipeline.poll();
+  await flush();
+  assert.ok(ws.querySelector('[data-stage-model-picker="code-review"]'), "Follow Active auto-switches to running code-review stage");
+
+  // Finish running stages -> non-Codex remediation button enabled even with skill_available=false, and Reset override clears Custom
+  runningStage = "";
+  windowObj.PersistencePipeline.poll();
+  await flush();
+  const remBtn = doc.getElementById("btn-pers-remediate");
+  assert.equal(remBtn.disabled, false, "Non-Codex remediation must stay enabled when Codex skill_available is false");
+
+  const resetOvBtn = ws.querySelector('[data-stage-model-reset="code-review"]');
+  assert.ok(resetOvBtn, "Custom model override shows Reset button");
+  resetOvBtn.click();
+  await flush();
+  assert.deepEqual(actions[0], {
+    url: "/api/persistence/stage/override",
+    body: { project: "demo", stage_id: "code-review", clear: true },
+  });
+
+  // Stage 6 Release Start is ENABLED when Quality Gates=PASS, Art Reviewer=SKIP, Code Review=PASS
+  ws.querySelector('[data-stage-select="release"]').click();
+  await flush();
+  assert.equal(doc.getElementById("btn-pers-stage-start").disabled, false, "Art Reviewer SKIP satisfies Release prerequisites");
 });
 
 

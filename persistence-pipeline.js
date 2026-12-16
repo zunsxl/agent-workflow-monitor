@@ -3,11 +3,11 @@
   const MAX_PLAN_BYTES = 1048576; // 1 MiB
   const DEFAULT_STAGES = [
     { id: "codex-persistent-exec", index: 1, name: "Codex Persistent Exec", short_name: "Codex Exec", skill: "/skill:codex-persistent-exec", kind: "codex" },
-    { id: "orchestrator", index: 2, name: "Orchestrator", short_name: "Orchestrator", skill: "Supervises Gates, Art, Code, Remediation & Release", kind: "orchestrator", role_key: "orchestrator" },
+    { id: "orchestrator", index: 2, name: "Orchestrator", short_name: "Orchestrator", skill: "Supervises Gates, Art, Code, Remediation & Release", kind: "orchestrator", role_key: null },
     { id: "quality-gates", index: 3, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates" },
     { id: "art-reviewer", index: 4, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", role_key: "art-reviewer" },
     { id: "code-review", index: 5, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", role_key: "code-reviewer" },
-    { id: "release", index: 6, name: "Release", short_name: "Release", skill: "Merge PR, Build & GitHub Release", kind: "release", role_key: "orchestrator" },
+    { id: "release", index: 6, name: "Release", short_name: "Release", skill: "Merge PR, Build & GitHub Release", kind: "release", role_key: "release" },
   ];
 
   const state = {
@@ -21,7 +21,9 @@
     fetchSeq: 0,
     selectedStageId: "codex-persistent-exec",
     selectedRemediationId: "",
-    outputTab: "log", // "log" | "report" | "remediations" | "history"
+    outputTab: "log", // "log" | "report" | "plan" | "remediations" | "history"
+    followActive: true,
+    lastRenderedKey: "",
     feedback: "",
     feedbackKind: "",
     drafts: {},
@@ -88,20 +90,21 @@
   }
 
   function getStageDefaultRouting(stageId) {
+    if (stageId === "orchestrator") {
+      return { provider: "", model: "", thinking: "" };
+    }
     const cfg = (state.data && state.data.config) || {};
     const roleModels = cfg.role_models || {};
     const catalog = getCatalog();
     const catDefaults = catalog.defaults || {};
     const roleKey =
-      stageId === "orchestrator"
-        ? "orchestrator"
-        : stageId === "quality-gates"
-          ? "remediation"
-          : stageId === "art-reviewer"
-            ? "art-reviewer"
-            : stageId === "release"
-              ? "release"
-              : "code-reviewer";
+      stageId === "quality-gates"
+        ? "remediation"
+        : stageId === "art-reviewer"
+          ? "art-reviewer"
+          : stageId === "release"
+            ? "release"
+            : "code-reviewer";
     const fallback =
       stageId === "quality-gates"
         ? { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "persistent" }
@@ -114,9 +117,27 @@
     };
   }
 
+  function getRemediationProviderForStage(stageId) {
+    if (stageId === "quality-gates") {
+      const ov = state.data && state.data.stage_overrides && state.data.stage_overrides["quality-gates"];
+      if (ov && ov.provider) return ov.provider;
+    }
+    const cfg = (state.data && state.data.config) || {};
+    const remRole = cfg.role_models && cfg.role_models.remediation;
+    if (remRole && remRole.provider) return remRole.provider;
+    const cat = getCatalog();
+    if (cat && cat.defaults && cat.defaults.remediation && cat.defaults.remediation.provider) {
+      return cat.defaults.remediation.provider;
+    }
+    return "openai-codex";
+  }
+
   function getStageSelectedRouting(stageId, rec) {
     if (stageId === "codex-persistent-exec") {
       return { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "persistent" };
+    }
+    if (stageId === "orchestrator") {
+      return { provider: "", model: "", thinking: "" };
     }
     const pid = getProjectId() || "__default__";
     const localMap = state.stageModelDrafts[pid] || {};
@@ -247,13 +268,35 @@
     state.feedbackKind = kind || "";
   }
 
+  function detectActiveRunningStageId(data) {
+    if (!data || !data.stages) return "";
+    // Prefer leaf stage currently executing over Stage 2 supervisor wrapper
+    const leafOrder = ["codex-persistent-exec", "quality-gates", "art-reviewer", "code-review", "release"];
+    for (const sid of leafOrder) {
+      const rec = data.stages[sid];
+      if (rec && (rec.status === "running" || rec.status === "post_processing")) {
+        return sid;
+      }
+    }
+    const orch = data.stages.orchestrator;
+    if (orch && orch.status === "running") {
+      return "orchestrator";
+    }
+    return "";
+  }
+
   async function fetchState({ background = false } = {}) {
     if (!state.active) return;
     const projectId = getProjectId();
     const seq = ++state.fetchSeq;
     if (!background) state.loading = true;
     try {
-      const qs = projectId ? `?project=${encodeURIComponent(projectId)}&tail=220` : "?tail=220";
+      const params = [];
+      if (projectId) params.push(`project=${encodeURIComponent(projectId)}`);
+      params.push("tail=220");
+      if (state.selectedStageId) params.push(`stage=${encodeURIComponent(state.selectedStageId)}`);
+      if (state.selectedRemediationId) params.push(`remediation=${encodeURIComponent(state.selectedRemediationId)}`);
+      const qs = `?${params.join("&")}`;
       const res = await fetch(`/api/persistence/state${qs}`, { cache: "no-store" });
       if (seq !== state.fetchSeq) return;
       if (!res.ok) {
@@ -266,6 +309,19 @@
       state.data = data;
       if (data && data.project && data.project.id) {
         state.project = data.project;
+      }
+
+      // Follow active stage automatically when enabled and a new stage starts running
+      if (state.followActive) {
+        const activeSid = detectActiveRunningStageId(data);
+        if (activeSid && activeSid !== state.selectedStageId) {
+          state.selectedStageId = activeSid;
+          // Re-fetch once so the newly followed stage's logs are hydrated immediately
+          if (background) {
+            fetchState({ background: false });
+            return;
+          }
+        }
       }
 
       const pid = (data.project && data.project.id) || projectId;
@@ -351,6 +407,28 @@
     render();
   }
 
+  async function handleClearStageOverride(stageId) {
+    const projectId = getProjectId();
+    const pidKey = projectId || "__default__";
+    if (state.stageModelDrafts[pidKey]) delete state.stageModelDrafts[pidKey][stageId];
+    try {
+      const { ok, status, data } = await postAction("/api/persistence/stage/override", {
+        project: projectId,
+        stage_id: stageId,
+        clear: true,
+      });
+      if (!ok) {
+        setFeedback(data.error || `Failed to reset stage model (HTTP ${status})`, "err");
+      } else if (data.state) {
+        state.data = data.state;
+        setFeedback(`Reset ${stageId} to Persistence default model.`, "ok");
+      }
+    } catch (err) {
+      setFeedback(`Model reset error: ${err.message}`, "err");
+    }
+    render();
+  }
+
   async function handleStartStage1() {
     if (state.busy) return;
     const projectId = getProjectId();
@@ -422,11 +500,16 @@
       };
       if (stageId === "codex-persistent-exec" && action === "resume") {
         payload.threads = Number(draft.threads) || 6;
-      } else if (action === "start" || action === "resume") {
-        const { selected } = buildStageModelOptions(stageId, getStageSelectedRouting(stageId, rec));
-        payload.provider = selected.provider;
-        payload.model = selected.model;
-        payload.thinking = selected.thinking;
+      } else if ((action === "start" || action === "resume") && stageId !== "orchestrator") {
+        const pidKey = projectId || "__default__";
+        const hasLocalDraft = Boolean(state.stageModelDrafts[pidKey] && state.stageModelDrafts[pidKey][stageId]);
+        const hasServerOverride = Boolean(state.data && state.data.stage_overrides && state.data.stage_overrides[stageId]);
+        if (hasLocalDraft || hasServerOverride) {
+          const { selected } = buildStageModelOptions(stageId, getStageSelectedRouting(stageId, rec));
+          payload.provider = selected.provider;
+          payload.model = selected.model;
+          payload.thinking = selected.thinking;
+        }
       }
       const { ok, status, data } = await postAction("/api/persistence/stage/action", payload);
       if (!ok) {
@@ -541,7 +624,7 @@
   }
 
   function renderStageModelPickerHtml(stageId, rec, disabled) {
-    if (stageId === "codex-persistent-exec") return "";
+    if (stageId === "codex-persistent-exec" || stageId === "orchestrator") return "";
     const cur = getStageSelectedRouting(stageId, rec);
     const { providerNames, modelsForProv, thinkingLevels, selected } = buildStageModelOptions(stageId, cur);
     const isCustom =
@@ -556,7 +639,14 @@
       <div class="pers-model-picker" data-stage-model-picker="${esc(stageId)}">
         <div class="pers-model-picker-head">
           <span class="pers-label">${esc(pickerTitle)}</span>
-          <span class="pers-model-badge ${isCustom ? "custom" : ""}">${isCustom ? "Custom" : "Default"}</span>
+          <span class="pers-model-picker-actions">
+            ${
+              isCustom
+                ? `<button type="button" class="btn-secondary btn-xs pers-model-reset-btn" data-stage-model-reset="${esc(stageId)}" ${disabled ? "disabled" : ""} title="Clear custom override and revert to Persistence default">Reset</button>`
+                : ""
+            }
+            <span class="pers-model-badge ${isCustom ? "custom" : ""}">${isCustom ? "Custom" : "Default"}</span>
+          </span>
         </div>
         <div class="pers-model-grid cols-3">
           <label class="pers-field">
@@ -604,10 +694,11 @@
                   <span class="pers-history-meta">Source: ${esc(r.source_stage)} · Pass #${esc(r.pass_number || 1)} · ${esc(fmtDuration(r.elapsed_seconds))}</span>
                   ${commitTag}
                 </div>
+                ${r.changes_made === false ? `<div class="pers-rem-noop">⚠ No file changes produced by this remediation run.</div>` : ""}
                 ${r.error ? `<div class="pers-rem-err">${esc(r.error)}</div>` : ""}
                 ${
                   focused && focused.id === r.id
-                    ? `<pre class="pers-output-pre pers-rem-log">${esc(r.raw_log_tail || r.last_message || r.findings_summary || "Waiting for remediation output…")}</pre>`
+                    ? `<pre class="pers-output-pre pers-rem-log" data-rem-log-id="${esc(r.id)}">${esc(r.raw_log_tail || r.last_message || r.findings_summary || "Waiting for remediation output…")}</pre>`
                     : ""
                 }
               </div>
@@ -709,7 +800,7 @@
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Release Tag</div>
-          <div class="pers-meta-val pers-mono">${esc(rec.release_tag || "--")}</div>
+          <div class="pers-meta-val pers-mono">${esc(rec.release_tag ? `${rec.release_tag}${rec.tag_verified ? " ✓" : ""}` : "--")}</div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Elapsed / Exit</div>
@@ -805,6 +896,16 @@
         ? "Report will appear here when this stage finishes."
         : "No report recorded yet.";
 
+    const stage1Draft = stageId === "codex-persistent-exec" ? getDraft(getProjectId()) : null;
+    const planPreviewRaw =
+      (stage1Draft && stage1Draft.planContent) ||
+      rec.plan_content ||
+      rec.prompt ||
+      "";
+    const planContent = planPreviewRaw
+      ? esc(planPreviewRaw)
+      : "No plan.md loaded or recorded yet for this project.";
+
     const historyHtml = allRuns.length
       ? `<div class="pers-history-list">${allRuns
           .map((r) => {
@@ -828,26 +929,35 @@
           .join("")}</div>`
       : `<div class="pers-empty-tab">No past runs recorded for this project yet.</div>`;
 
+    const effectiveTab = state.outputTab === "plan" && stageId !== "codex-persistent-exec" ? "log" : state.outputTab;
     let tabBodyHtml = "";
-    if (state.outputTab === "report") {
+    if (effectiveTab === "report") {
       tabBodyHtml = `<pre class="pers-output-pre" id="pers-output-report">${reportContent}</pre>`;
-    } else if (state.outputTab === "remediations") {
+    } else if (effectiveTab === "plan") {
+      tabBodyHtml = `<pre class="pers-output-pre" id="pers-output-plan">${planContent}</pre>`;
+    } else if (effectiveTab === "remediations") {
       tabBodyHtml = renderRemediationsTabHtml(rems);
-    } else if (state.outputTab === "history") {
+    } else if (effectiveTab === "history") {
       tabBodyHtml = historyHtml;
     } else {
       tabBodyHtml = `<pre class="pers-output-pre" id="pers-output-log">${logContent}</pre>`;
     }
 
+    const planTabBtn =
+      stageId === "codex-persistent-exec"
+        ? `<button type="button" class="pers-output-tab ${effectiveTab === "plan" ? "active" : ""}" data-pers-tab="plan">Plan</button>`
+        : "";
+
     return `
-      <div class="pers-meta-grid">${metaCardsHtml}</div>
-      ${bannersHtml}
+      <div class="pers-meta-grid" id="pers-meta-grid">${metaCardsHtml}</div>
+      <div id="pers-banners-host">${bannersHtml}</div>
       <div class="pers-output-card">
         <div class="pers-output-tabs" role="tablist">
-          <button type="button" class="pers-output-tab ${state.outputTab === "log" ? "active" : ""}" data-pers-tab="log">Live Log</button>
-          <button type="button" class="pers-output-tab ${state.outputTab === "report" ? "active" : ""}" data-pers-tab="report">Final Report</button>
-          <button type="button" class="pers-output-tab ${state.outputTab === "remediations" ? "active" : ""}" data-pers-tab="remediations">Remediations (${rems.length})</button>
-          <button type="button" class="pers-output-tab ${state.outputTab === "history" ? "active" : ""}" data-pers-tab="history">History (${allRuns.length})</button>
+          <button type="button" class="pers-output-tab ${effectiveTab === "log" ? "active" : ""}" data-pers-tab="log">Live Log</button>
+          <button type="button" class="pers-output-tab ${effectiveTab === "report" ? "active" : ""}" data-pers-tab="report">Final Report</button>
+          ${planTabBtn}
+          <button type="button" class="pers-output-tab ${effectiveTab === "remediations" ? "active" : ""}" data-pers-tab="remediations">Remediations (${rems.length})</button>
+          <button type="button" class="pers-output-tab ${effectiveTab === "history" ? "active" : ""}" data-pers-tab="history">History (${allRuns.length})</button>
         </div>
         <div class="pers-output-body" id="pers-output-body">
           ${tabBodyHtml}
@@ -856,13 +966,75 @@
     `;
   }
 
+  function hasActiveSelectionInside(container) {
+    try {
+      if (!container || typeof window === "undefined" || typeof window.getSelection !== "function") return false;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !String(sel).trim()) return false;
+      const anchor = sel.anchorNode;
+      return Boolean(anchor && container.contains && container.contains(anchor));
+    } catch {
+      return false;
+    }
+  }
+
+  function patchPreContentPreservingScroll(preEl, nextText, { stickyBottom = false } = {}) {
+    if (!preEl) return;
+    if (preEl.textContent === nextText) return;
+    const hasScrollMetrics =
+      Number.isFinite(preEl.scrollHeight) &&
+      Number.isFinite(preEl.clientHeight) &&
+      Number.isFinite(preEl.scrollTop);
+    const prevScrollTop = hasScrollMetrics ? preEl.scrollTop : 0;
+    const wasNearBottom = hasScrollMetrics
+      ? preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight < 40
+      : false;
+    preEl.textContent = nextText;
+    if (hasScrollMetrics) {
+      if (stickyBottom && wasNearBottom) {
+        preEl.scrollTop = preEl.scrollHeight;
+      } else {
+        preEl.scrollTop = prevScrollTop;
+      }
+    }
+  }
+
+  function computeRenderKey(projId, selId, anyRunning, localCloned) {
+    const rec = getStageRecord(selId);
+    const remsCount = Array.isArray(state.data && state.data.remediations) ? state.data.remediations.length : 0;
+    return [
+      projId,
+      selId,
+      anyRunning ? "1" : "0",
+      localCloned ? "1" : "0",
+      state.busy ? "1" : "0",
+      state.followActive ? "1" : "0",
+      rec.status || "idle",
+      rec.verdict || "",
+      String(remsCount),
+    ].join("|");
+  }
+
   function updateView({ preserveForm = false } = {}) {
     const root = getRoot();
     if (!root) return;
-    if (preserveForm && isEditingForm(root) && root.querySelector("#pers-telemetry-host")) {
-      const sid = state.selectedStageId;
-      const rec = getStageRecord(sid);
-      const cfg = (state.data && state.data.config) || {};
+    const apiProj = state.data && state.data.project;
+    const proj = getActiveProject();
+    const projId = (apiProj && apiProj.id) || (proj && proj.id) || "";
+    const localCloned = apiProj ? apiProj.local_cloned !== false : proj ? proj.local_cloned !== false : true;
+    const sid = state.selectedStageId;
+    const rec = getStageRecord(sid);
+    const cfg = (state.data && state.data.config) || {};
+    const anyRunning = isAnyStageRunning();
+    const nextKey = computeRenderKey(projId, sid, anyRunning, localCloned);
+    const telHost = root.querySelector("#pers-telemetry-host");
+
+    const canPatchInPlace =
+      preserveForm &&
+      Boolean(telHost) &&
+      (isEditingForm(root) || state.lastRenderedKey === nextKey);
+
+    if (canPatchInPlace) {
       for (const spec of getStageSpecs()) {
         const srec = getStageRecord(spec.id);
         const sm = statusBadgeMeta(srec.status, srec.verdict);
@@ -878,8 +1050,61 @@
         headBadge.className = `pers-status-pill ${hm.cls}`;
         headBadge.textContent = hm.label;
       }
-      const telHost = root.querySelector("#pers-telemetry-host");
-      if (telHost) {
+
+      const isRunning = rec.status === "running" || rec.status === "post_processing";
+      const effectiveTab = state.outputTab === "plan" && sid !== "codex-persistent-exec" ? "log" : state.outputTab;
+      if (effectiveTab === "log") {
+        const logPre = root.querySelector("#pers-output-log");
+        if (logPre && !hasActiveSelectionInside(logPre)) {
+          const nextLog = rec.raw_log_tail
+            ? String(rec.raw_log_tail)
+            : isRunning
+              ? "Waiting for live stage output…"
+              : `No log output yet for ${rec.name || sid}.`;
+          patchPreContentPreservingScroll(logPre, nextLog, { stickyBottom: isRunning });
+          return;
+        }
+        if (logPre && hasActiveSelectionInside(logPre)) {
+          return;
+        }
+      } else if (effectiveTab === "report") {
+        const repPre = root.querySelector("#pers-output-report");
+        if (repPre && !hasActiveSelectionInside(repPre)) {
+          const nextRep = rec.last_message || rec.findings_summary
+            ? String(rec.last_message || rec.findings_summary)
+            : isRunning
+              ? "Report will appear here when this stage finishes."
+              : "No report recorded yet.";
+          patchPreContentPreservingScroll(repPre, nextRep, { stickyBottom: false });
+          return;
+        }
+        if (repPre && hasActiveSelectionInside(repPre)) {
+          return;
+        }
+      } else if (effectiveTab === "plan") {
+        const planPre = root.querySelector("#pers-output-plan");
+        if (planPre && hasActiveSelectionInside(planPre)) {
+          return;
+        }
+      } else if (effectiveTab === "remediations") {
+        const remPre = root.querySelector(".pers-rem-log");
+        if (remPre && hasActiveSelectionInside(remPre)) {
+          return;
+        }
+        if (remPre) {
+          const rems = Array.isArray(state.data && state.data.remediations) ? state.data.remediations : [];
+          const focused = rems.find((r) => r.id === state.selectedRemediationId) || rems[0];
+          if (focused && remPre.dataset && remPre.dataset.remLogId === focused.id) {
+            const nextRemLog = String(
+              focused.raw_log_tail || focused.last_message || focused.findings_summary || "Waiting for remediation output…"
+            );
+            patchPreContentPreservingScroll(remPre, nextRemLog, { stickyBottom: focused.status === "running" });
+            return;
+          }
+        }
+      }
+
+      if (!hasActiveSelectionInside(telHost)) {
         telHost.innerHTML = renderTelemetryHtml(sid, rec, cfg);
         bindTelemetryEvents(root);
       }
@@ -904,7 +1129,10 @@
     });
     root.querySelectorAll("[data-rem-select]").forEach((card) => {
       card.addEventListener("click", () => {
-        state.selectedRemediationId = card.dataset.remSelect || "";
+        const remId = card.dataset.remSelect || "";
+        state.selectedRemediationId = remId;
+        const rems = Array.isArray(state.data && state.data.remediations) ? state.data.remediations : [];
+        const picked = rems.find((r) => r.id === remId);
         const telHost = root.querySelector("#pers-telemetry-host");
         if (telHost) {
           const sid = state.selectedStageId;
@@ -912,6 +1140,9 @@
           const cfg = (state.data && state.data.config) || {};
           telHost.innerHTML = renderTelemetryHtml(sid, rec, cfg);
           bindTelemetryEvents(root);
+        }
+        if (picked && ((picked.has_log && !picked.raw_log_tail) || (picked.has_report && !picked.last_message))) {
+          fetchState({ background: true });
         }
       });
     });
@@ -1018,10 +1249,8 @@
         </div>
 
         <p class="pers-card-desc">
-          Automatically takes over after Stage 1 and supervises <strong>Deterministic Quality Gates → Art Reviewer → Code Review</strong> (spawning <strong>Remediation</strong> on any issue), then automatically runs <strong>Release</strong> (build &amp; GitHub Release) once everything checks out.
+          Deterministic supervision loop (no LLM model needed). Automatically takes over after Stage 1 and supervises <strong>Deterministic Quality Gates → Art Reviewer → Code Review</strong> (spawning <strong>Remediation</strong> on any issue), then automatically runs <strong>Release</strong> (PR merge, build &amp; GitHub Release) once everything checks out.
         </p>
-
-        ${modelPickerHtml}
 
         ${feedbackHtml}
 
@@ -1046,7 +1275,8 @@
       const prereqIds = ["quality-gates", "art-reviewer", "code-review"];
       const prereqMeta = prereqIds.map((pid) => {
         const pr = getStageRecord(pid);
-        const passed = pr.status === "completed" && pr.verdict === "PASS";
+        const pv = String(pr.verdict || "").toUpperCase();
+        const passed = pr.status === "completed" && (pv === "PASS" || pv === "SKIP" || pv === "SKIPPED");
         const sp = getStageSpecs().find((s) => s.id === pid);
         return { id: pid, label: (sp && (sp.short_name || sp.name)) || pid, passed };
       });
@@ -1101,7 +1331,9 @@
     const spec = getStageSpecs().find((s) => s.id === sid) || DEFAULT_STAGES[2];
     const canStart = !state.busy && !anyRunning && localCloned;
     const canReset = !state.busy && !anyRunning && rec.status && rec.status !== "idle";
-    const canRemediate = !state.busy && !anyRunning && localCloned && cfg.skill_available !== false;
+    const remProvider = getRemediationProviderForStage(sid);
+    const needsCodexSkill = remProvider === "openai-codex";
+    const canRemediate = !state.busy && !anyRunning && localCloned && (!needsCodexSkill || cfg.skill_available !== false);
     const isFailed = rec.status === "failed" || rec.verdict === "FAIL";
     const descByStage = {
       "quality-gates": `Runs deterministic repository quality gates (<code>${esc(rec.command_label || "quality-gates/run_gates.py")}</code>). Any failing check spawns a Remediation task when run under Orchestrator, or you can spawn one manually below.`,
@@ -1227,6 +1459,7 @@
       `
       : "";
 
+    state.lastRenderedKey = computeRenderKey(projId, selId, anyRunning, localCloned);
     root.innerHTML = `
       <div class="v2-toolbar">
         <div class="v2-toolbar-left">
@@ -1235,6 +1468,9 @@
           ${projPath ? `<span class="v2-project-path">${esc(projPath)}</span>` : ""}
         </div>
         <div class="v2-toolbar-right">
+          <button type="button" class="pers-follow-toggle ${state.followActive ? "active" : ""}" id="btn-pers-follow-active" aria-pressed="${state.followActive ? "true" : "false"}" title="Automatically switch view to follow the active running stage">
+            ${state.followActive ? "● Following Active" : "○ Follow Active"}
+          </button>
           <button type="button" class="btn-secondary v2-btn-back" id="btn-v2-back-standard" title="Switch back to the Standard pipeline">← Back to Standard</button>
         </div>
       </div>
@@ -1258,6 +1494,18 @@
       </div>
     `;
 
+    const followBtn = root.querySelector("#btn-pers-follow-active");
+    if (followBtn) {
+      followBtn.addEventListener("click", () => {
+        state.followActive = !state.followActive;
+        if (state.followActive && state.data) {
+          const activeSid = detectActiveRunningStageId(state.data);
+          if (activeSid) state.selectedStageId = activeSid;
+        }
+        render();
+      });
+    }
+
     const backBtn = root.querySelector("#btn-v2-back-standard");
     if (backBtn) {
       backBtn.addEventListener("click", () => {
@@ -1267,17 +1515,28 @@
 
     root.querySelectorAll("[data-stage-select]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.selectedStageId = btn.dataset.stageSelect || "codex-persistent-exec";
+        const nextSid = btn.dataset.stageSelect || "codex-persistent-exec";
+        state.selectedStageId = nextSid;
+        state.followActive = false;
         setFeedback("", "");
         render();
+        const nextRec = getStageRecord(nextSid);
+        if (nextRec && ((nextRec.has_log && !nextRec.raw_log_tail) || (nextRec.has_report && !nextRec.last_message))) {
+          fetchState({ background: true });
+        }
       });
     });
 
     root.querySelectorAll("[data-rem-jump]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.selectedRemediationId = btn.dataset.remJump || "";
+        const remId = btn.dataset.remJump || "";
+        state.selectedRemediationId = remId;
         state.outputTab = "remediations";
         render();
+        const picked = rems.find((r) => r.id === remId);
+        if (picked && ((picked.has_log && !picked.raw_log_tail) || (picked.has_report && !picked.last_message))) {
+          fetchState({ background: true });
+        }
       });
     });
 
@@ -1287,6 +1546,7 @@
       const provEl = picker.querySelector(".pers-sel-provider");
       const modEl = picker.querySelector(".pers-sel-model");
       const thinkEl = picker.querySelector(".pers-sel-thinking");
+      const resetOvBtn = picker.querySelector("[data-stage-model-reset]");
       const onPickerChange = (changedKind) => {
         const prov = provEl ? provEl.value : "";
         let mod = modEl ? modEl.value : "";
@@ -1302,6 +1562,7 @@
       if (provEl) provEl.addEventListener("change", () => onPickerChange("provider"));
       if (modEl) modEl.addEventListener("change", () => onPickerChange("model"));
       if (thinkEl) thinkEl.addEventListener("change", () => onPickerChange("thinking"));
+      if (resetOvBtn) resetOvBtn.addEventListener("click", () => handleClearStageOverride(stageId));
     }
 
     // Plan file upload dropzone & file input

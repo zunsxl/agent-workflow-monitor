@@ -431,8 +431,10 @@ cat "$LAST_MSG"
 
             prev_skill = os.environ.get("CODEX_PERSISTENT_EXEC_SKILL_DIR")
             prev_pi = os.environ.get("PERSISTENCE_PI_PROFILE_BIN")
+            prev_pers_def = os.environ.get("WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE")
             os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
             os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
+            os.environ["WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE"] = str(base_dir / "pers-defaults.json")
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
@@ -527,6 +529,10 @@ cat "$LAST_MSG"
                     os.environ.pop("PERSISTENCE_PI_PROFILE_BIN", None)
                 else:
                     os.environ["PERSISTENCE_PI_PROFILE_BIN"] = prev_pi
+                if prev_pers_def is None:
+                    os.environ.pop("WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE", None)
+                else:
+                    os.environ["WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE"] = prev_pers_def
 
     def test_default_models_are_strictly_isolated_between_standard_and_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
