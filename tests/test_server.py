@@ -41,10 +41,22 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 (r / ".git").mkdir(exist_ok=True)
             ignored.mkdir()
 
-            # alpha-app uses .orchestrator
+            # alpha-app uses .orchestrator and opts in via .workflow-monitor
             (repo_a / ".orchestrator" / "v1.0.0").mkdir(parents=True)
-            # beta-game uses Saved/Logs/orchestrator
+            (repo_a / ".workflow-monitor").write_text('{"enabled": true}\n', encoding="utf-8")
+            # beta-game uses Saved/Logs/orchestrator and opts in via empty .workflow-monitor
             (repo_b / "Saved" / "Logs" / "orchestrator" / "v0.2.0").mkdir(parents=True)
+            (repo_b / ".workflow-monitor").write_text("", encoding="utf-8")
+            # unmarked-repo has .orchestrator but NO .workflow-monitor -> must be ignored
+            unmarked = base / "unmarked-repo"
+            unmarked.mkdir()
+            (unmarked / ".git").mkdir(exist_ok=True)
+            (unmarked / ".orchestrator" / "v1.0.0").mkdir(parents=True)
+            # disabled-repo has .workflow-monitor with enabled=false -> must be ignored
+            disabled = base / "disabled-repo"
+            disabled.mkdir()
+            (disabled / ".git").mkdir(exist_ok=True)
+            (disabled / ".workflow-monitor").write_text('{"enabled": false}\n', encoding="utf-8")
 
             projects = server.discover_projects([], [base])
             ids = {p["id"] for p in projects}
@@ -780,15 +792,34 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 ["git", "-C", str(local_repo), "remote", "add", "origin", "https://github.com/myorg/alpha-repo.git"],
                 check=True,
             )
+            (local_repo / ".workflow-monitor").write_text('{"enabled": true}\n', encoding="utf-8")
+            local_unmarked = base / "gamma-unmarked"
+            local_unmarked.mkdir()
+            subprocess.run(["git", "-C", str(local_unmarked), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(local_unmarked), "remote", "add", "origin", "https://github.com/myorg/gamma-unmarked.git"],
+                check=True,
+            )
             fake_repos = [
                 {"name": "alpha-repo", "slug": "myorg/alpha-repo", "url": "https://github.com/myorg/alpha-repo", "is_private": False, "pushed_at": ""},
                 {"name": "beta-remote", "slug": "myorg/beta-remote", "url": "https://github.com/myorg/beta-remote", "is_private": False, "pushed_at": ""},
+                {"name": "gamma-unmarked", "slug": "myorg/gamma-unmarked", "url": "https://github.com/myorg/gamma-unmarked", "is_private": False, "pushed_at": ""},
+                {"name": "delta-remote-unmarked", "slug": "myorg/delta-remote-unmarked", "url": "https://github.com/myorg/delta-remote-unmarked", "is_private": False, "pushed_at": ""},
             ]
-            with mock.patch.object(server, "list_github_owner_repos", return_value=fake_repos):
+            with (
+                mock.patch.object(server, "list_github_owner_repos", return_value=fake_repos),
+                mock.patch.object(
+                    server,
+                    "github_repo_has_workflow_monitor_marker",
+                    side_effect=lambda slug: slug == "myorg/beta-remote",
+                ),
+            ):
                 projects = server.discover_projects([], [base], github_owner="myorg")
             by_id = {p["id"]: p for p in projects}
             self.assertIn("alpha-repo", by_id)
             self.assertIn("beta-remote", by_id)
+            self.assertNotIn("gamma-unmarked", by_id)
+            self.assertNotIn("delta-remote-unmarked", by_id)
             self.assertTrue(by_id["alpha-repo"]["local_cloned"])
             self.assertFalse(by_id["beta-remote"]["local_cloned"])
             self.assertEqual(by_id["beta-remote"]["github_slug"], "myorg/beta-remote")
@@ -4750,6 +4781,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             subprocess.run(["git", "-C", str(main_repo), "config", "user.email", "test@example.com"], check=True)
             (main_repo / "tools" / "orchestrator").mkdir(parents=True)
             (main_repo / "tools" / "orchestrator" / "watchdog.py").write_text("# wd\n", encoding="utf-8")
+            (main_repo / ".workflow-monitor").write_text('{"enabled": true}\n', encoding="utf-8")
             subprocess.run(["git", "-C", str(main_repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(main_repo), "commit", "-q", "-m", "init"], check=True)
             wt_dir = root / "my-game-ARCH-001"

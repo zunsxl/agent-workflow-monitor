@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import builtins
 import hashlib
 import importlib.util
@@ -56,6 +57,9 @@ _GH_OWNER_BACKOFF_UNTIL = 0.0
 _GH_REPOS_FAIL_STATE: dict[str, tuple[int, float]] = {}
 _PIPELINE_CONFIG_CACHE_TTL_SEC = 15.0
 _WORKTREES_CACHE_TTL_SEC = 5.0
+WORKFLOW_MONITOR_MARKER_FILE = ".workflow-monitor"
+_GH_MARKER_CACHE: dict[str, tuple[float, bool]] = {}
+_GH_MARKER_LOCK = threading.Lock()
 
 
 def _norm_path_key(path: Path) -> str:
@@ -105,22 +109,77 @@ def _is_linked_git_worktree(path: Path) -> bool:
     return "/worktrees/" in gdir or "/.git/worktrees/" in gdir
 
 
+def _marker_payload_enabled(raw: str) -> bool:
+    """Interpret marker file contents: empty or non-JSON enables; JSON dict with enabled=false disables."""
+    text = (raw or "").strip()
+    if not text:
+        return True
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return True
+    if isinstance(parsed, dict) and parsed.get("enabled") is False:
+        return False
+    return True
+
+
+def has_workflow_monitor_marker(path: Path) -> bool:
+    """Return True if `path` opts into agent-workflow-monitor via a root `.workflow-monitor` file."""
+    marker = path / WORKFLOW_MONITOR_MARKER_FILE
+    if not marker.is_file():
+        return False
+    try:
+        raw = marker.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _marker_payload_enabled(raw)
+
+
+def github_repo_has_workflow_monitor_marker(slug: str, force_refresh: bool = False) -> bool:
+    """Check whether a GitHub repository contains the `.workflow-monitor` opt-in marker file."""
+    if not slug or not valid_github_slug(slug):
+        return False
+    key = slug.lower()
+    now = time.time()
+    if not force_refresh:
+        with _GH_MARKER_LOCK:
+            cached = _GH_MARKER_CACHE.get(key)
+            if cached and (now - cached[0]) < GH_REPOS_CACHE_TTL_SEC:
+                return cached[1]
+
+    gh_bin = shutil.which("gh")
+    has_marker = False
+    if gh_bin:
+        raw = srv_attr("_command_output", _command_output)(
+            [gh_bin, "api", f"repos/{slug}/contents/{WORKFLOW_MONITOR_MARKER_FILE}"],
+            timeout=5.0,
+        )
+        if raw is not None and raw.strip():
+            try:
+                payload = json.loads(raw)
+                if isinstance(payload, dict) and payload.get("type") == "file":
+                    encoded = str(payload.get("content") or "")
+                    if encoded:
+                        try:
+                            decoded = base64.b64decode(encoded).decode("utf-8", errors="replace")
+                        except Exception:
+                            decoded = ""
+                        has_marker = _marker_payload_enabled(decoded)
+                    else:
+                        has_marker = True
+            except json.JSONDecodeError:
+                has_marker = False
+
+    with _GH_MARKER_LOCK:
+        _GH_MARKER_CACHE[key] = (time.time(), has_marker)
+    return has_marker
+
+
 def looks_like_monitored_project(path: Path, explicit_orch_rel: str | None = None) -> bool:
-    """Return True if a Git repo has project-profile.json, orchestrator logs, toolkit, or technical specs."""
+    """Return True if a Git repo opts into agent-workflow-monitor via `.workflow-monitor`."""
     if not is_git_repo(path):
         return False
-    if (path / "project-profile.json").is_file():
-        return True
-    if explicit_orch_rel and (path / explicit_orch_rel).is_dir():
-        return True
-    for rel in DEFAULT_ORCH_REL_CANDIDATES:
-        if (path / rel).is_dir():
-            return True
-    if (path / "tools" / "orchestrator" / "watchdog.py").is_file():
-        return True
-    if (path / "docs" / "specs").is_dir() and any((path / "docs" / "specs").glob("*-technical-spec.md")):
-        return True
-    return False
+    return has_workflow_monitor_marker(path)
 
 
 def make_project_id(path: Path, existing_ids: set[str]) -> str:
@@ -350,21 +409,25 @@ def discover_projects(
 
     gh_repos = srv_attr("list_github_owner_repos", list_github_owner_repos)(github_owner) if github_owner else []
     gh_by_slug = {r["slug"].lower(): r for r in gh_repos}
+    excluded_local_slugs: set[str] = set()
 
-    # Include local clones of any repo owned by `github_owner` even if not yet initialized with orchestrator logs
+    # Include local clones of repos owned by `github_owner` only if they have `.workflow-monitor`
     for r in gh_repos:
         matched = local_by_slug.get(r["slug"].lower()) or local_by_name.get(r["name"].lower())
         if matched:
-            add_path(matched)
+            if has_workflow_monitor_marker(matched):
+                add_path(matched)
+            else:
+                excluded_local_slugs.add(r["slug"].lower())
 
-    # Fallback: if nothing found locally or on GitHub, include current working directory
-    if not ordered_paths and not gh_repos:
+    # Fallback: if nothing found locally or on GitHub and no scan roots were provided,
+    # include current working directory only when it opts in via `.workflow-monitor`.
+    if not ordered_paths and not gh_repos and not scan_roots:
         cwd = Path.cwd().resolve()
         top = srv_attr("run_cmd", run_cmd)(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], timeout=2.0).strip()
-        if top:
-            add_path(Path(top))
-        else:
-            add_path(cwd)
+        candidate = Path(top) if top else cwd
+        if has_workflow_monitor_marker(candidate):
+            add_path(candidate)
 
     projects: list[dict[str, Any]] = []
     used_ids: set[str] = set()
@@ -403,9 +466,13 @@ def discover_projects(
             "pushed_at": (gh_info or {}).get("pushed_at", ""),
         })
 
-    # Add GitHub-only repos under `github_owner` that aren't cloned locally yet
+    # Add GitHub-only repos under `github_owner` that aren't cloned locally yet and opt in via `.workflow-monitor`
+    gh_marker_fn = srv_attr("github_repo_has_workflow_monitor_marker", github_repo_has_workflow_monitor_marker)
     for r in gh_repos:
-        if r["slug"].lower() in included_slugs:
+        slug_lc = r["slug"].lower()
+        if slug_lc in included_slugs or slug_lc in excluded_local_slugs:
+            continue
+        if not gh_marker_fn(r["slug"]):
             continue
         pid = re.sub(r"[^a-zA-Z0-9._-]+", "-", r["name"]).strip("-") or "repo"
         if pid in used_ids:

@@ -395,11 +395,14 @@ from server.services.github_service import (  # noqa: E402
 )
 from server.services.projects_service import (  # noqa: E402
     MonitorConfig,
+    WORKFLOW_MONITOR_MARKER_FILE,
     _is_linked_git_worktree,
     detect_github_owner,
     detect_versions,
     discover_projects,
     get_worktrees,
+    github_repo_has_workflow_monitor_marker,
+    has_workflow_monitor_marker,
     inspect_pipeline_config,
     is_git_repo,
     list_github_owner_repos,

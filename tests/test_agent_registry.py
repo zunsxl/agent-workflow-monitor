@@ -153,7 +153,9 @@ class TestAgentRegistryAndHydration(unittest.TestCase):
             agents_repo = self._create_fake_agents_repo(root)
             proj = self._create_fake_project_repo(root)
 
-            # Repo with ONLY project-profile.json (no tools/orchestrator/ or agents/) is discovered
+            # Repo without .workflow-monitor is NOT discovered; adding .workflow-monitor opts it in
+            self.assertFalse(server.looks_like_monitored_project(proj))
+            (proj / ".workflow-monitor").write_text('{"enabled": true}\n', encoding="utf-8")
             self.assertTrue(server.looks_like_monitored_project(proj))
             self.assertEqual(
                 server._resolve_pipeline_script(proj),
