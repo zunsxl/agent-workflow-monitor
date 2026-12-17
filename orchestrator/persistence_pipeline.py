@@ -1470,7 +1470,7 @@ def list_open_persistence_prs(
         "--limit",
         "50",
         "--json",
-        "number,title,body,headRefName,baseRefName,headRefOid,url,updatedAt,createdAt,author,isDraft,state,authorAssociation,isCrossRepository",
+        "number,title,body,headRefName,baseRefName,headRefOid,url,updatedAt,createdAt,author,isDraft,state,isCrossRepository",
     ]
     cwd = project_dir if (project_dir and project_dir.is_dir()) else Path.cwd()
     try:

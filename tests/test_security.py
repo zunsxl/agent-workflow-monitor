@@ -881,6 +881,33 @@ class TestOrchestratorAndToolSecurity(unittest.TestCase):
         )
         self.assertEqual(verdict_pass, "PASS")
 
+    def test_persistence_gh_pr_list_uses_valid_json_fields(self) -> None:
+        captured_cmds: list[list[str]] = []
+
+        def fake_run_cmd(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            res = mock.Mock()
+            res.returncode = 0
+            res.stdout = "[]"
+            res.stderr = ""
+            return res
+
+        with (
+            mock.patch.object(persistence_pipeline, "_resolve_github_slug", return_value="owner/repo"),
+            mock.patch.object(persistence_pipeline.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(persistence_pipeline, "_run_cmd", side_effect=fake_run_cmd),
+        ):
+            prs, err = persistence_pipeline.list_open_persistence_prs({"id": "demo", "path": ""})
+
+        self.assertEqual(err, "")
+        self.assertEqual(prs, [])
+        self.assertEqual(len(captured_cmds), 1)
+        cmd = captured_cmds[0]
+        json_idx = cmd.index("--json")
+        fields = set(cmd[json_idx + 1].split(","))
+        self.assertIn("isCrossRepository", fields)
+        self.assertNotIn("authorAssociation", fields)
+
 
 if __name__ == "__main__":
     unittest.main()
