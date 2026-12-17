@@ -722,10 +722,10 @@ def _build_pipeline_config(project_dir: Path, meta_mirror_raw: str) -> dict[str,
     qg_rel = str(build_cfg.get("quality_gates_script") or "quality-gates/run_gates.py").strip()
     has_quality_gates = bool(qg_rel and (project_dir / qg_rel).is_file())
     has_art_review = _role_available_with_profile(project_dir, "art-reviewer", prof, role_map)
-    has_design_review = _role_available_with_profile(project_dir, "designer", prof, role_map)
+    has_design_review = False  # Merged into unified cold read-only REVIEW-ART in 5-role Hard-Strict Baseline
     has_code_review = _role_available_with_profile(project_dir, "code-reviewer", prof, role_map)
-    has_art_auditor = _role_available_with_profile(project_dir, "art-auditor", prof, role_map)
-    has_perf_auditor = _role_available_with_profile(project_dir, "performance-auditor", prof, role_map)
+    has_art_auditor = has_art_review or _role_available_with_profile(project_dir, "art-auditor", prof, role_map)
+    has_perf_auditor = has_code_review or _role_available_with_profile(project_dir, "performance-auditor", prof, role_map)
     perf_rel = str(build_cfg.get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
     has_perf_harness = bool(perf_rel and (project_dir / perf_rel).is_file())
     engine_import_rel = str(build_cfg.get("engine_import_script") or "tools/ue_import/run_ue_steps.py").strip()

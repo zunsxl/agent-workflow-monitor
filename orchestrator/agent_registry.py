@@ -51,189 +51,134 @@ DEFAULT_FILLER_KEYS: tuple[str, ...] = (
 # Structural fallback used only when a zunsxl/agents checkout is not available on disk
 # (e.g., isolated unit test fixtures). Contains zero model/provider/project coupling.
 FALLBACK_REGISTRY: dict[str, Any] = {
-    "schemaVersion": 1,
+    "schemaVersion": 2,
     "placeholderSyntax": "{{KEY}}",
+    "hardStrictBaseline": True,
     "fillerKeys": list(DEFAULT_FILLER_KEYS),
     "roles": [
         {
-            "id": "product-manager",
-            "name": "Product Manager",
+            "id": "planner",
+            "name": "Planner",
             "category": "planning",
-            "ui_group": "Pipeline Leadership",
+            "ui_group": "Planning",
             "read_only": False,
-            "profile": "agents/product-manager.md",
-            "description": "Product specifications, art inventories, and decision records.",
-            "stages": ["PRODUCT-MANAGER"],
-        },
-        {
-            "id": "software-architect",
-            "name": "Software Architect",
-            "category": "planning",
-            "ui_group": "Pipeline Leadership",
-            "read_only": False,
-            "profile": "agents/software-architect.md",
-            "description": "Technical, pipeline, contract, and execution-plan specifications.",
-            "stages": ["SOFTWARE-ARCHITECT"],
-        },
-        {
-            "id": "orchestrator",
-            "name": "Orchestrator",
-            "category": "orchestration",
-            "ui_group": "Pipeline Leadership",
-            "read_only": False,
-            "profile": "agents/orchestrator.md",
-            "description": "Ticket-DAG streaming, auditing, reviews, and automated releases.",
-            "stages": ["ORCHESTRATOR", "RELEASE-LOCK"],
-        },
-        {
-            "id": "overseer",
-            "name": "Overseer",
-            "category": "observer",
-            "ui_group": "External Pipeline Observer",
-            "read_only": True,
-            "control_plane": True,
-            "profile": "agents/overseer.md",
-            "description": "External pipeline observer and control-plane supervisor.",
-            "stages": [],
-        },
-        {
-            "id": "designer",
-            "name": "Designer",
-            "category": "execution",
-            "ui_group": "Execution Specialists",
-            "read_only": False,
-            "profile": "agents/designer.md",
-            "description": "Visual direction, look-lock decks, 2D source art, and capture reviews.",
-            "stages": ["REVIEW-DESIGN"],
+            "profile": "agents/planner.md",
+            "description": "Unified milestone planner combining goals, look-lock direction, technical contracts, and cycle-free ticket DAGs.",
+            "stages": ["PLANNER", "PRODUCT-MANAGER", "SOFTWARE-ARCHITECT"],
+            "required_sections": list(DEFAULT_FILLER_KEYS),
         },
         {
             "id": "implementer",
             "name": "Implementer",
             "category": "execution",
-            "ui_group": "Execution Specialists",
+            "ui_group": "Execution Workers",
             "read_only": False,
             "profile": "agents/implementer.md",
             "description": "Scoped implementation tickets, coupling hooks, and automated tests.",
             "stages": [],
+            "required_sections": [
+                "PROJECT_NAME",
+                "ENGINE_AND_TOOLCHAIN",
+                "CODEBASE_LAYOUT",
+                "ARCHITECTURE_RULES",
+                "VERIFICATION_COMMANDS",
+                "QUALITY_GATES",
+                "GOVERNANCE_DOCS",
+            ],
         },
         {
             "id": "technical-artist",
             "name": "Technical Artist",
             "category": "execution",
-            "ui_group": "Execution Specialists",
+            "ui_group": "Execution Workers",
             "read_only": False,
             "profile": "agents/technical-artist.md",
-            "description": "3D/procedural asset pipelines, shaders, lighting, VFX, and imports.",
+            "description": "Unified 3D/2D/character/material/VFX/lighting/UI asset execution within contracted budgets.",
             "stages": [],
-        },
-        {
-            "id": "character-artist",
-            "name": "Character Artist",
-            "category": "execution",
-            "ui_group": "Execution Specialists",
-            "read_only": False,
-            "profile": "agents/character-artist.md",
-            "description": "Modular 3D characters, rigs, cloth, shaders, and animations.",
-            "stages": [],
-        },
-        {
-            "id": "art-reviewer",
-            "name": "Art Reviewer",
-            "category": "review",
-            "ui_group": "Review & Quality Gates",
-            "read_only": True,
-            "profile": "agents/art-reviewer.md",
-            "description": "Cold read-only visual likeness, framing, and provenance reviewer.",
-            "stages": ["REVIEW-ART"],
+            "required_sections": [
+                "PROJECT_NAME",
+                "ENGINE_AND_TOOLCHAIN",
+                "ART_DIRECTION_SUMMARY",
+                "ASSET_PIPELINE",
+                "CHARACTER_PIPELINE",
+                "SCALABILITY_AND_PERFORMANCE",
+                "VERIFICATION_COMMANDS",
+                "QUALITY_GATES",
+                "GOVERNANCE_DOCS",
+            ],
         },
         {
             "id": "code-reviewer",
             "name": "Code Reviewer",
             "category": "review",
-            "ui_group": "Review & Quality Gates",
-            "read_only": False,
+            "ui_group": "Cold Read-Only Reviewers",
+            "read_only": True,
             "profile": "agents/code-reviewer.md",
-            "description": "Active single-pass engineering review for correctness and DRY.",
+            "description": "Strictly read-only cold engineering reviewer emitting validated VERDICT_JSON.",
             "stages": ["CODE-REVIEW"],
+            "required_sections": [
+                "PROJECT_NAME",
+                "ENGINE_AND_TOOLCHAIN",
+                "CODEBASE_LAYOUT",
+                "ARCHITECTURE_RULES",
+                "VERIFICATION_COMMANDS",
+                "QUALITY_GATES",
+                "GOVERNANCE_DOCS",
+            ],
         },
         {
-            "id": "art-auditor",
-            "name": "Art Auditor",
-            "category": "audit",
-            "ui_group": "Standalone Audits",
+            "id": "art-reviewer",
+            "name": "Art Reviewer",
+            "category": "review",
+            "ui_group": "Cold Read-Only Reviewers",
             "read_only": True,
-            "profile": "agents/art-auditor.md",
-            "description": "Deep read-only technical art and pipeline gap auditor.",
-            "stages": [],
-        },
-        {
-            "id": "performance-auditor",
-            "name": "Performance Auditor",
-            "category": "audit",
-            "ui_group": "Standalone Audits",
-            "read_only": True,
-            "profile": "agents/performance-auditor.md",
-            "description": "Deep profiling, scalability, and tech-debt auditor.",
-            "stages": [],
+            "profile": "agents/art-reviewer.md",
+            "description": "Unified cold read-only visual likeness, framing, geometry/shader, and provenance reviewer.",
+            "stages": ["REVIEW-ART"],
+            "required_sections": [
+                "PROJECT_NAME",
+                "ART_DIRECTION_SUMMARY",
+                "ASSET_PIPELINE",
+                "SCALABILITY_AND_PERFORMANCE",
+                "REVIEW_AND_RELEASE_ARTIFACTS",
+                "GOVERNANCE_DOCS",
+            ],
         },
     ],
-    "role_aliases": [
-        {
-            "id": "pm-cold-review",
-            "base_role": "product-manager",
-            "name": "PM Cold Reviewer",
-            "category": "review",
-            "ui_group": "Pipeline Leadership",
-            "read_only": True,
-            "stages": ["PM-COLD-REVIEW"],
-            "description": "Read-only cold review pass over a product specification.",
-        },
-        {
-            "id": "architect-cold-review",
-            "base_role": "software-architect",
-            "name": "Architect Cold Reviewer",
-            "category": "review",
-            "ui_group": "Pipeline Leadership",
-            "read_only": True,
-            "stages": ["ARCHITECT-COLD-REVIEW"],
-            "description": "Read-only cold review pass over a technical specification.",
-        },
-        {
-            "id": "overseer-remediator",
-            "base_role": "overseer",
-            "name": "Overseer Remediator",
-            "category": "observer",
-            "ui_group": "External Pipeline Observer",
-            "read_only": False,
-            "stages": [],
-            "description": "Escalation remediation pass triggered by Overseer.",
-        },
-    ],
+    "role_aliases": [],
+    "legacy_role_map": {
+        "product-manager": "planner",
+        "software-architect": "planner",
+        "designer": "art-reviewer",
+        "character-artist": "technical-artist",
+        "art-auditor": "art-reviewer",
+        "performance-auditor": "code-reviewer",
+    },
     "stages": {
         "primary": [
             "PRODUCT-MANAGER",
             "SOFTWARE-ARCHITECT",
             "ORCHESTRATOR",
             "STAGE1-GATES",
-            "REVIEW-DESIGN",
             "REVIEW-ART",
             "CODE-REVIEW",
+            "RELEASE-LOCK",
+        ],
+        "deterministic_stages": [
+            "ORCHESTRATOR",
+            "STAGE1-GATES",
             "RELEASE-LOCK",
         ],
         "post_execution": [
             "STAGE1-GATES",
-            "REVIEW-DESIGN",
             "REVIEW-ART",
             "CODE-REVIEW",
             "RELEASE-LOCK",
         ],
-        "nested_cold_reviews": [
-            "PM-COLD-REVIEW",
-            "ARCHITECT-COLD-REVIEW",
-        ],
+        "nested_cold_reviews": [],
         "remediation_pass_stages": [
-            "REVIEW-DESIGN",
             "REVIEW-ART",
+            "CODE-REVIEW",
         ],
     },
 }
@@ -275,11 +220,18 @@ DEFAULT_PROJECT_PROFILE: dict[str, Any] = {
     },
     "build": {
         "project_file_glob": "",
+        "python_venv": "",
         "verify_script": "tools/verify-all.sh",
         "quality_gates_script": "quality-gates/run_gates.py",
+        "quality_gates_command": [],
+        "art_lint_script": "",
         "perf_profile_script": "tools/perf/run_perf_profile.py",
         "engine_import_script": "",
         "playtest_script": "",
+        "smoke_playtest_command": [],
+        "pre_merge_verify_command": [],
+        "strict_baseline": True,
+        "allow_no_gates": False,
         "mirror_sync_script": "",
         "mirror_dir_env_key": "",
         "mirror_enable_env_key": "",
@@ -303,6 +255,7 @@ DEFAULT_PROJECT_PROFILE: dict[str, Any] = {
     },
     "agents": {
         "enabled_roles": [],
+        "trusted_authors": [],
         "art_pipeline_enabled": False,
         "character_pipeline_enabled": False,
     },
@@ -477,13 +430,16 @@ def load_agents_registry(
         if isinstance(alias, dict) and alias.get("id") and str(alias["id"]) not in all_role_ids:
             all_role_ids.append(str(alias["id"]))
 
+    legacy_role_map = dict(raw.get("legacy_role_map") or FALLBACK_REGISTRY.get("legacy_role_map") or {})
     result = {
         "agents_dir": str(resolved) if resolved is not None else "",
         "source": source,
         "schemaVersion": int(raw.get("schemaVersion", 1) or 1),
+        "hardStrictBaseline": bool(raw.get("hardStrictBaseline", False)),
         "fillerKeys": list(raw.get("fillerKeys") or DEFAULT_FILLER_KEYS),
         "roles": list(raw.get("roles") or []),
         "role_aliases": list(raw.get("role_aliases") or []),
+        "legacy_role_map": legacy_role_map,
         "role_map": role_map,
         "all_role_ids": all_role_ids,
         "stages": dict(raw.get("stages") or FALLBACK_REGISTRY["stages"]),
@@ -573,6 +529,10 @@ def _resolve_role_template_candidate(
     """Locate the first existing role template file without reading its body."""
     reg = load_agents_registry(agents_dir=agents_dir, scan_roots=scan_roots)
     entry = reg["role_map"].get(role_id) or {}
+    if not entry:
+        mapped = (reg.get("legacy_role_map") or {}).get(role_id)
+        if mapped and mapped in reg["role_map"]:
+            entry = dict(reg["role_map"][mapped])
     base_role = str(entry.get("base_role") or role_id).strip()
     profile_path_str = str(entry.get("profile_path") or "")
 
@@ -581,9 +541,13 @@ def _resolve_role_template_candidate(
         candidates.append(Path(profile_path_str))
     if reg.get("agents_dir"):
         candidates.append(Path(reg["agents_dir"]) / "agents" / f"{base_role}.md")
+        if base_role != role_id:
+            candidates.append(Path(reg["agents_dir"]) / "agents" / f"{role_id}.md")
     # Compatibility fallback for legacy/synthetic test fixtures that still ship local agents/<role>.md
     if project_root is not None:
         candidates.append(Path(project_root) / "agents" / f"{base_role}.md")
+        if base_role != role_id:
+            candidates.append(Path(project_root) / "agents" / f"{role_id}.md")
 
     for path in candidates:
         if path.is_file():
@@ -650,11 +614,13 @@ def render_role_profile(
     agents_dir: Path | str | None = None,
     scan_roots: Sequence[Path | str] | None = None,
     project_profile: dict[str, Any] | None = None,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Hydrate an agnostic role template from ``zunsxl/agents`` using ``project-profile.json``.
 
     Returns a dictionary containing ``role_id``, ``meta``, ``source_path``, ``rendered``,
-    and ``missing_keys``. Results are cached by ``(role_key, role_mtime, profile_hash)``.
+    and ``missing_keys``. When ``strict=True`` and required sections are missing, raises ValueError.
+    Results are cached by ``(role_key, role_mtime, profile_hash)``.
     """
     profile = project_profile if project_profile is not None else load_project_profile(project_root)
     profile_hash = _hash_project_profile(profile)
@@ -681,7 +647,10 @@ def render_role_profile(
     with _CACHE_LOCK:
         cached = _RENDER_ROLE_CACHE.get(cache_key)
         if cached is not None:
-            return copy.deepcopy(cached)
+            out = copy.deepcopy(cached)
+            if strict and out.get("missing_keys"):
+                raise ValueError(f"Role '{role_id}' missing required sections: {out['missing_keys']}")
+            return out
 
     meta = dict(entry)
     body = ""
@@ -716,6 +685,10 @@ def render_role_profile(
             return f"_Not specified in project-profile.json (`{key}`); inspect repository docs directly._"
 
         rendered = PLACEHOLDER_RE.sub(_replace, body)
+        for req_key in meta.get("required_sections") or []:
+            rk = str(req_key or "").strip()
+            if rk and rk not in ctx and rk not in missing:
+                missing.append(rk)
         result = {
             "role_id": role_id,
             "meta": meta,
@@ -728,6 +701,8 @@ def render_role_profile(
         if len(_RENDER_ROLE_CACHE) >= 256:
             _RENDER_ROLE_CACHE.clear()
         _RENDER_ROLE_CACHE[cache_key] = copy.deepcopy(result)
+    if strict and result.get("missing_keys"):
+        raise ValueError(f"Role '{role_id}' missing required sections: {result['missing_keys']}")
     return result
 
 

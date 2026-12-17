@@ -1055,17 +1055,16 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                         self.assertEqual(resp.status, 200)
                         return json.loads(resp.read().decode("utf-8"))
 
-                # 1. Verify default for architect-cold-review is antigravity / gemini-4-neon / high
+                # 1. Verify default for planner/software-architect is antigravity / gemini-4-neon / high
                 models_resp = json.loads(urllib.request.urlopen(f"{base}/api/models?project=demo-proj").read().decode("utf-8"))
                 self.assertEqual(
-                    models_resp["defaults"]["architect-cold-review"],
+                    models_resp["defaults"]["planner"],
                     {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
                 )
 
                 # 2. Configure custom models via POST /api/pipeline/overrides for every key stage
                 configured = {
                     "software-architect": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
-                    "architect-cold-review": {"provider": "antigravity", "model": "gemini-4-hydrogen", "thinking": "xhigh"},
                     "orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "low"},
                     "implementer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
                 }
@@ -1084,30 +1083,35 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 arch = nodes_by_id["SOFTWARE-ARCHITECT"]
                 self.assertEqual((arch["provider"], arch["model"], arch["thinking"]), ("openai-codex", "gpt-6.3-astra", "medium"))
                 self.assertEqual(arch["model_source"], "custom")
-                cr = arch["cold_review_stage"]
-                self.assertEqual((cr["provider"], cr["model"], cr["thinking"]), ("antigravity", "gemini-4-hydrogen", "xhigh"))
-                self.assertEqual(cr["model_source"], "custom")
                 orch_n = nodes_by_id["ORCHESTRATOR"]
                 self.assertEqual((orch_n["provider"], orch_n["model"], orch_n["thinking"]), ("antigravity", "gemini-4-neon", "low"))
                 impl_n = nodes_by_id["ARCH-001"]
                 self.assertEqual((impl_n["provider"], impl_n["model"], impl_n["thinking"]), ("openai-codex", "gpt-6.3-astra", "high"))
 
-                # 4. Trigger stage-action Start for ARCHITECT-COLD-REVIEW with a fresh override & verify executed CLI args
+                # 4. Trigger stage-action Start for SOFTWARE-ARCHITECT with a fresh override & verify executed CLI args
                 act_res = post_json(
                     "/api/stage/action",
                     {
                         "project": "demo-proj",
                         "version": "v0.9.0",
-                        "stage_id": "ARCHITECT-COLD-REVIEW",
+                        "stage_id": "SOFTWARE-ARCHITECT",
                         "action": "start",
                         "branch": "v0.9.0-spec",
-                        "role": "architect-cold-review",
+                        "role": "software-architect",
                         "provider": "openai-codex",
                         "model": "gpt-6.3-astra",
                         "thinking": "low",
                     },
                 )
                 self.assertTrue(act_res["ok"])
+
+                # Wait for stage-start fake pipeline.py to finish before launching /api/pipeline/start
+                deadline0 = time.time() + 5.0
+                while time.time() < deadline0:
+                    if capture_path.is_file() and capture_path.read_text(encoding="utf-8").strip():
+                        if server._find_live_stage_pid(orch, "v0.9.0", "SOFTWARE-ARCHITECT", project_dir=repo) is None:
+                            break
+                    time.sleep(0.02)
 
                 # 5. Trigger pipeline/start with empty overrides={} and verify saved run-overrides.json roles are preserved
                 start_res = post_json(
@@ -1135,8 +1139,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
                 stage_rec = next(r for r in records if r["argv"][0] == "stage-start")
                 self.assertIn("--stage", stage_rec["argv"])
-                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--stage") + 1], "ARCHITECT-COLD-REVIEW")
-                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--role") + 1], "architect-cold-review")
+                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--stage") + 1], "SOFTWARE-ARCHITECT")
+                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--role") + 1], "software-architect")
                 self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--provider") + 1], "openai-codex")
                 self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--model") + 1], "gpt-6.3-astra")
                 self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--thinking") + 1], "low")
@@ -1144,8 +1148,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 run_rec = next(r for r in records if r["argv"][0] == "run")
                 self.assertIsInstance(run_rec["overrides_json"], dict)
                 merged_roles = run_rec["overrides_json"]["roles"]
-                self.assertEqual(merged_roles["software-architect"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"})
-                self.assertEqual(merged_roles["architect-cold-review"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"})
+                self.assertEqual(merged_roles["software-architect"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"})
                 self.assertEqual(merged_roles["orchestrator"], {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "low"})
                 self.assertEqual(merged_roles["implementer"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"})
             finally:
@@ -2610,7 +2613,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             cfg = server.MonitorConfig([repo], [])
             prev_env = server.os.environ.get("WORKFLOW_AUTO_START_FILE")
             server.os.environ["WORKFLOW_AUTO_START_FILE"] = str(auto_file)
-            post_stages = ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK")
+            post_stages = ("STAGE1-GATES", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK")
             try:
                 for sid in server.PRIMARY_AUTO_START_STAGES:
                     server.set_stage_auto_start(cfg, sid, False)
@@ -2621,16 +2624,16 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     launched.append(dict(kwargs))
                     return 200, {"ok": True, "pid": 7171}
 
-                # Enable Stage 1: Gates & Visual Review auto-start toggles -> auto-launches ready Stage 1 stages
+                # Enable Stage 1: Gates & Art Review auto-start toggles -> auto-launches ready Stage 1 stages
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
-                    for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+                    for sid in ("STAGE1-GATES", "REVIEW-ART"):
                         code, snap = server.set_stage_auto_start(cfg, sid, True)
                         self.assertEqual(code, 200)
                         self.assertTrue(snap["stages"][sid])
 
                 self.assertEqual(
                     [x["stage_id"] for x in launched],
-                    ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"],
+                    ["STAGE1-GATES", "REVIEW-ART"],
                 )
 
                 # Enable CODE-REVIEW and RELEASE-LOCK while still pending -> persisted but NOT launched yet
@@ -2639,7 +2642,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                         code, snap = server.set_stage_auto_start(cfg, sid, True)
                         self.assertEqual(code, 200)
                         self.assertTrue(snap["stages"][sid])
-                self.assertEqual(len(launched), 3)
+                self.assertEqual(len(launched), 2)
 
                 # Verify persistence across fresh reload
                 reloaded = server._load_persisted_auto_start_stages()
@@ -2647,12 +2650,12 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     self.assertTrue(reloaded[sid], f"Expected {sid} to persist in auto-start.json")
 
                 # Complete Stage 1 stages -> CODE-REVIEW becomes ready and auto-launches
-                for tid in ("QUALITY-GATES-v0.7.0", "DESIGN-REVIEW-v0.7.0", "ART-REVIEW-v0.7.0"):
+                for tid in ("QUALITY-GATES-v0.7.0", "ART-REVIEW-v0.7.0"):
                     _write_run(ver, tid, "20261213-121000", sha, "Overall: PASS")
                 server._CACHE.clear()
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
                     server.check_and_auto_start_handoffs(cfg)
-                self.assertEqual([x["stage_id"] for x in launched], ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW"])
+                self.assertEqual([x["stage_id"] for x in launched], ["STAGE1-GATES", "REVIEW-ART", "CODE-REVIEW"])
 
                 # Complete CODE-REVIEW -> RELEASE-LOCK becomes ready and auto-launches
                 _write_run(ver, "CODE-REVIEW-v0.7.0", "20261213-122000", sha, "Verdict: APPROVED")
@@ -2661,7 +2664,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     server.check_and_auto_start_handoffs(cfg)
                 self.assertEqual(
                     [x["stage_id"] for x in launched],
-                    ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK"],
+                    ["STAGE1-GATES", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK"],
                 )
 
                 for sid in server.PRIMARY_AUTO_START_STAGES:
@@ -2840,7 +2843,6 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 self.assertEqual(by_id["ARCH-002A"]["status"], "merged")
                 self.assertEqual(by_id["ARCH-002A"]["depends_on"], ["ARCH-001"])
                 self.assertEqual(by_id["STAGE1-GATES"]["status"], "ready")
-                self.assertEqual(by_id["REVIEW-DESIGN"]["status"], "ready")
                 self.assertEqual(by_id["REVIEW-ART"]["status"], "ready")
                 self.assertEqual(by_id["CODE-REVIEW"]["status"], "blocked")
                 self.assertEqual(by_id["RELEASE-LOCK"]["status"], "blocked")
@@ -2965,7 +2967,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "quality-gates").mkdir(parents=True)
             (repo / "quality-gates" / "run_gates.py").write_text("# gates\n", encoding="utf-8")
             (repo / "agents").mkdir(parents=True)
-            (repo / "agents" / "designer.md").write_text("# designer\n", encoding="utf-8")
+            (repo / "agents" / "art-reviewer.md").write_text("# art reviewer\n", encoding="utf-8")
             (repo / "docs" / "specs").mkdir(parents=True)
             spec_body = (
                 "## Implementation Tickets\n"
@@ -2982,10 +2984,10 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
 
-            # Create a real worktree & branch matching pipeline.py's REVIEW-DESIGN naming: twom-DESIGN-REVIEW-v0.2.0
-            rev_wt = root / "twom-DESIGN-REVIEW-v0.2.0"
+            # Create a real worktree & branch matching pipeline.py's REVIEW-ART naming: twom-ART-REVIEW-v0.2.0
+            rev_wt = root / "twom-ART-REVIEW-v0.2.0"
             subprocess.run(
-                ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "v0.2.0-impl-DESIGN-REVIEW-v0.2.0", str(rev_wt)],
+                ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "v0.2.0-impl-ART-REVIEW-v0.2.0", str(rev_wt)],
                 check=True,
             )
 
@@ -2994,8 +2996,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 json.dumps({"ticket_id": "ARCH-001", "branch": "v0.1.0-impl-ARCH-001", "pid": os.getpid()}),
                 encoding="utf-8",
             )
-            (active_dir / "DESIGN-REVIEW-v0.2.0.json").write_text(
-                json.dumps({"ticket_id": "DESIGN-REVIEW-v0.2.0", "branch": "v0.2.0-impl-DESIGN-REVIEW-v0.2.0", "pid": os.getpid()}),
+            (active_dir / "ART-REVIEW-v0.2.0.json").write_text(
+                json.dumps({"ticket_id": "ART-REVIEW-v0.2.0", "branch": "v0.2.0-impl-ART-REVIEW-v0.2.0", "pid": os.getpid()}),
                 encoding="utf-8",
             )
             (active_dir / "STALE-DEAD.json").write_text(
@@ -3010,13 +3012,13 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             by_v2 = {n["id"]: n for n in st_v2["nodes"]}
             # ARCH-001 is live on v0.1.0, so it must NOT show as running on v0.2.0
             self.assertEqual(by_v2["ARCH-001"]["status"], "ready")
-            # Mapped REVIEW-DESIGN active marker MUST show REVIEW-DESIGN running on v0.2.0
-            self.assertEqual(by_v2["REVIEW-DESIGN"]["status"], "running")
+            # Mapped REVIEW-ART active marker MUST show REVIEW-ART running on v0.2.0
+            self.assertEqual(by_v2["REVIEW-ART"]["status"], "running")
             # Dead-PID stale active marker must NOT spawn a running node
             self.assertNotIn("STALE-DEAD", by_v2)
 
-            # 2. Duplicate start on REVIEW-DESIGN must be rejected with 409 because DESIGN-REVIEW-v0.2.0.json is live!
-            dup_code, dup_resp = server.run_stage_action(repo, orch, "v0.2.0", "REVIEW-DESIGN", "start", role="designer")
+            # 2. Duplicate start on REVIEW-ART must be rejected with 409 because ART-REVIEW-v0.2.0.json is live!
+            dup_code, dup_resp = server.run_stage_action(repo, orch, "v0.2.0", "REVIEW-ART", "start", role="art-reviewer")
             self.assertEqual(dup_code, 409)
             self.assertEqual(dup_resp["pid"], os.getpid())
 
@@ -3025,15 +3027,15 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 stop_code, stop_resp = server.stop_pipeline_run(repo, "v0.2.0", orch_dir=orch)
             self.assertEqual(stop_code, 200)
             self.assertTrue((active_dir / "ARCH-001.json").is_file(), "v0.1.0 worker must not be touched when stopping v0.2.0")
-            self.assertFalse((active_dir / "DESIGN-REVIEW-v0.2.0.json").exists(), "v0.2.0 worker must be cleaned up")
+            self.assertFalse((active_dir / "ART-REVIEW-v0.2.0.json").exists(), "v0.2.0 worker must be cleaned up")
 
-            # 4. stage-reset on REVIEW-DESIGN must remove mapped worktree twom-DESIGN-REVIEW-v0.2.0 & its branch!
-            res_code, res_resp = server.run_stage_action(repo, orch, "v0.2.0", "REVIEW-DESIGN", "reset", role="designer")
+            # 4. stage-reset on REVIEW-ART must remove mapped worktree twom-ART-REVIEW-v0.2.0 & its branch!
+            res_code, res_resp = server.run_stage_action(repo, orch, "v0.2.0", "REVIEW-ART", "reset", role="art-reviewer")
             self.assertEqual(res_code, 200)
             self.assertTrue(res_resp["reset"])
-            self.assertFalse(rev_wt.exists(), "Mapped review worktree twom-DESIGN-REVIEW-v0.2.0 should be removed on reset")
+            self.assertFalse(rev_wt.exists(), "Mapped review worktree twom-ART-REVIEW-v0.2.0 should be removed on reset")
             br_out = subprocess.run(
-                ["git", "-C", str(repo), "branch", "--list", "v0.2.0-impl-DESIGN-REVIEW-v0.2.0"],
+                ["git", "-C", str(repo), "branch", "--list", "v0.2.0-impl-ART-REVIEW-v0.2.0"],
                 stdout=subprocess.PIPE,
                 text=True,
                 check=True,
@@ -3778,7 +3780,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 encoding="utf-8",
             )
             (repo / "agents").mkdir(parents=True)
-            (repo / "agents" / "designer.md").write_text("# Designer\n", encoding="utf-8")
+            (repo / "agents" / "code-reviewer.md").write_text("# Code Reviewer\n", encoding="utf-8")
             (repo / "agents" / "art-reviewer.md").write_text("# Art Reviewer\n", encoding="utf-8")
             (repo / "quality-gates").mkdir(parents=True)
             (repo / "quality-gates" / "run_gates.py").write_text("print('ok')\n", encoding="utf-8")
@@ -3811,18 +3813,18 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     # 1. Default snapshot
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/automation") as resp:
                         snap = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(snap["remediation_passes"], {"REVIEW-DESIGN": 1, "REVIEW-ART": 1})
+                    self.assertEqual(snap["remediation_passes"], {"CODE-REVIEW": 1, "REVIEW-ART": 1})
 
                     # 2. Single-stage update via POST /api/automation
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}/api/automation",
-                        data=json.dumps({"stage": "REVIEW-DESIGN", "remediation_passes": 3}).encode("utf-8"),
+                        data=json.dumps({"stage": "CODE-REVIEW", "remediation_passes": 3}).encode("utf-8"),
                         headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
                         method="POST",
                     )
                     with urllib.request.urlopen(req) as resp:
                         snap2 = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(snap2["remediation_passes"]["REVIEW-DESIGN"], 3)
+                    self.assertEqual(snap2["remediation_passes"]["CODE-REVIEW"], 3)
                     self.assertEqual(snap2["remediation_passes"]["REVIEW-ART"], 1)
 
                     # 3. Bulk update via POST /api/automation
@@ -3834,34 +3836,33 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     )
                     with urllib.request.urlopen(req_bulk) as resp:
                         snap3 = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(snap3["remediation_passes"], {"REVIEW-DESIGN": 3, "REVIEW-ART": 0})
+                    self.assertEqual(snap3["remediation_passes"], {"CODE-REVIEW": 3, "REVIEW-ART": 0})
 
                     # 4. Persistence survives reload & toggling auto-start preserves remediation_passes
                     self.assertEqual(
                         server._load_persisted_remediation_passes(),
-                        {"REVIEW-DESIGN": 3, "REVIEW-ART": 0},
+                        {"CODE-REVIEW": 3, "REVIEW-ART": 0},
                     )
-                    st_code, snap4 = server.set_stage_auto_start(cfg, "REVIEW-DESIGN", True)
+                    st_code, snap4 = server.set_stage_auto_start(cfg, "CODE-REVIEW", True)
                     self.assertEqual(st_code, 200)
-                    self.assertTrue(snap4["stages"]["REVIEW-DESIGN"])
-                    self.assertEqual(snap4["remediation_passes"], {"REVIEW-DESIGN": 3, "REVIEW-ART": 0})
+                    self.assertTrue(snap4["stages"]["CODE-REVIEW"])
+                    self.assertEqual(snap4["remediation_passes"], {"CODE-REVIEW": 3, "REVIEW-ART": 0})
                     self.assertEqual(
                         server._load_persisted_remediation_passes(),
-                        {"REVIEW-DESIGN": 3, "REVIEW-ART": 0},
+                        {"CODE-REVIEW": 3, "REVIEW-ART": 0},
                     )
 
-                    # 5. Child env propagation
-                    env_design = server._remediation_pass_child_env("REVIEW-DESIGN")
-                    self.assertEqual(env_design["WORKFLOW_REVIEW_DESIGN_REMEDIATION_PASSES"], "3")
-                    self.assertEqual(env_design["WORKFLOW_REVIEW_ART_REMEDIATION_PASSES"], "0")
-                    self.assertEqual(env_design["WORKFLOW_STAGE_REMEDIATION_PASSES"], "3")
+                    # 5. Dead WORKFLOW_*_REMEDIATION_PASSES env vars are no longer injected
+                    env_clean = server._remediation_pass_child_env("CODE-REVIEW")
+                    self.assertNotIn("WORKFLOW_REVIEW_DESIGN_REMEDIATION_PASSES", env_clean)
+                    self.assertNotIn("WORKFLOW_STAGE_REMEDIATION_PASSES", env_clean)
 
                     # 6. Validation errors (unsupported stage, out-of-range, bool)
                     for bad_payload in (
-                        {"stage": "CODE-REVIEW", "remediation_passes": 2},
-                        {"stage": "REVIEW-DESIGN", "remediation_passes": -1},
+                        {"stage": "STAGE1-GATES", "remediation_passes": 2},
+                        {"stage": "CODE-REVIEW", "remediation_passes": -1},
                         {"stage": "REVIEW-ART", "remediation_passes": 6},
-                        {"stage": "REVIEW-DESIGN", "remediation_passes": True},
+                        {"stage": "CODE-REVIEW", "remediation_passes": True},
                     ):
                         bad_req = urllib.request.Request(
                             f"http://127.0.0.1:{port}/api/automation",
@@ -3877,12 +3878,10 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     projects = server.discover_projects([repo], [])
                     st = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.3.0")
                     by_id = {n["id"]: n for n in st["nodes"]}
-                    self.assertEqual(by_id["REVIEW-DESIGN"]["remediation_passes"], 3)
+                    self.assertEqual(by_id["CODE-REVIEW"]["remediation_passes"], 3)
                     self.assertEqual(by_id["REVIEW-ART"]["remediation_passes"], 0)
-                    self.assertEqual(st["automation"]["remediation_passes"], {"REVIEW-DESIGN": 3, "REVIEW-ART": 0})
-                    design_metrics = {m["label"]: m["value"] for m in by_id["REVIEW-DESIGN"]["stage_details"]["metrics"]}
+                    self.assertEqual(st["automation"]["remediation_passes"], {"CODE-REVIEW": 3, "REVIEW-ART": 0})
                     art_metrics = {m["label"]: m["value"] for m in by_id["REVIEW-ART"]["stage_details"]["metrics"]}
-                    self.assertEqual(design_metrics["Remediation Passes"], "3")
                     self.assertEqual(art_metrics["Remediation Passes"], "0")
                 finally:
                     httpd.shutdown()
@@ -4367,201 +4366,32 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     server._MODELS_CACHE = prev_cache
 
     def test_overseer_lifecycle_wake_on_pm_grab_stay_awake_on_failure_and_sleep_only_on_release_and_merge(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "demo-proj"
-            (repo / "tools" / "orchestrator").mkdir(parents=True)
-            orch_dir = repo / "Saved" / "Logs" / "orchestrator"
-            ver_dir = orch_dir / "v0.9.0"
-            ver_dir.mkdir(parents=True)
-            (repo / ".git").mkdir(exist_ok=True)
-
-            # Minimal stub pipeline.py so start_pipeline_run succeeds immediately
-            stub_pipe = repo / "tools" / "orchestrator" / "pipeline.py"
-            stub_pipe.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
-
-            # 1. Verify default models: Overseer = DeepSeek V4.1 Flash (opencode-go/deepseek-v4.1-flash), Remediator = higher-capable
-            with mock.patch.dict(os.environ, {"WORKFLOW_DEFAULT_MODELS_FILE": str(root / "no-defaults.json")}, clear=False):
-                ov_cfg, rem_cfg = server._resolve_overseer_models(repo, orch_dir, "v0.9.0")
-                self.assertEqual(ov_cfg, {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "low"})
-                self.assertEqual(rem_cfg, {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"})
-
-                # 2. Starts sleeping before PM grabs a PR
-                snap0 = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
-                self.assertEqual(snap0["status"], "sleeping")
-
-                # 3. Starting pipeline (PM grabs PR #42) wakes Overseer automatically
-                st_code, start_resp = server.start_pipeline_run(
-                    project_dir=repo,
-                    orch_dir=orch_dir,
-                    version="v0.9.0",
-                    branch="v0.9.0-spec",
-                    pr_number=42,
-                    head_sha="abc1234",
-                    overrides={},
-                )
-                self.assertEqual(st_code, server.HTTPStatus.OK)
-                self.assertTrue(start_resp["started"])
-
-                snap_awake = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
-                self.assertEqual(snap_awake["status"], "awake")
-                self.assertEqual(snap_awake["pr_number"], 42)
-                self.assertEqual(snap_awake["woken_reason"], "product_manager_pr_grab")
-                self.assertEqual(snap_awake["journal"][0]["type"], "wake")
-
-                # 4. Stage failure keeps Overseer AWAKE and triggers deterministic anomaly detection
-                cfg = server.MonitorConfig([repo], [])
-                failed_state = {
-                    "nodes": [
-                        {"id": "PRODUCT-MANAGER", "status": "completed", "runs": [{"run_id": "pm1"}]},
-                        {
-                            "id": "SOFTWARE-ARCHITECT",
-                            "status": "failed",
-                            "exit_reason": "non_zero_exit",
-                            "output_truncated": False,
-                            "stopped_by_user": False,
-                            "runs": [{"run_id": "sa1", "exit_code": 1}],
-                        },
-                        {"id": "RELEASE-LOCK", "status": "blocked", "runs": []},
-                    ],
-                    "automation": {"stages": {}},
-                    "watchdog_health": {"healthy": True},
-                    "alerts": [],
-                    "pipeline_state": {"stages": {"RELEASE-LOCK": {"status": "pending"}}},
-                }
-                with mock.patch.object(server, "collect_state", return_value=failed_state):
-                    evs = server.tick_overseer_watchers(cfg, now_ts=1000.0, spawn_turns=False)
-                self.assertTrue(any(e["event"] == "anomaly_turn" for e in evs))
-                anom_ev = next(e for e in evs if e["event"] == "anomaly_turn")
-                self.assertEqual(anom_ev["trigger"], "anomaly:stage_failed")
-                snap_after_fail = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
-                self.assertEqual(snap_after_fail["status"], "awake")
-                self.assertFalse(snap_after_fail["release_lock_completed"])
-                self.assertFalse(snap_after_fail["pr_merged_confirmed"])
-
-                # 5. RELEASE-LOCK finished BUT GitHub PR NOT merged yet -> MUST STAY AWAKE & raise release_waiting_merge
-                rel_done_state = {
-                    "nodes": [
-                        {"id": "PRODUCT-MANAGER", "status": "completed", "runs": [{"run_id": "pm1"}]},
-                        {"id": "RELEASE-LOCK", "status": "completed", "runs": [{"run_id": "rel1"}]},
-                    ],
-                    "automation": {"stages": {}},
-                    "watchdog_health": {"healthy": True},
-                    "alerts": [],
-                    "pipeline_state": {"stages": {"RELEASE-LOCK": {"status": "completed"}}},
-                }
-                with mock.patch.object(server, "collect_state", return_value=rel_done_state), \
-                     mock.patch.object(
-                         server,
-                         "_check_pr_merged_status",
-                         return_value={"checked": True, "merged": False, "state": "OPEN", "pr_number": 42},
-                     ):
-                    evs_wait = server.tick_overseer_watchers(cfg, now_ts=2000.0, spawn_turns=False)
-                self.assertTrue(any(e["event"] == "anomaly_turn" and e["trigger"] == "anomaly:release_waiting_merge" for e in evs_wait))
-                snap_wait = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
-                self.assertEqual(snap_wait["status"], "awake")
-                self.assertTrue(snap_wait["release_lock_completed"])
-                self.assertFalse(snap_wait["pr_merged_confirmed"])
-
-                # 6. RELEASE-LOCK finished AND GitHub PR confirmed MERGED -> Overseer goes to SLEEP!
-                with mock.patch.object(server, "collect_state", return_value=rel_done_state), \
-                     mock.patch.object(
-                         server,
-                         "_check_pr_merged_status",
-                         return_value={"checked": True, "merged": True, "state": "MERGED", "pr_number": 42, "merged_at": "2026-12-14T20:00:00Z"},
-                     ):
-                    evs_sleep = server.tick_overseer_watchers(cfg, now_ts=2100.0, spawn_turns=False)
-                self.assertTrue(any(e["event"] == "sleep" for e in evs_sleep))
-                snap_slept = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
-                self.assertEqual(snap_slept["status"], "sleeping")
-                self.assertEqual(snap_slept["slept_reason"], "release_lock_completed_and_pr_merged")
-                self.assertTrue(snap_slept["release_lock_completed"])
-                self.assertTrue(snap_slept["pr_merged_confirmed"])
-
-                # 7. Verdict parser & HTTP endpoints (/api/overseer and /api/overseer/action)
-                v1, s1 = server._parse_overseer_verdict(
-                    "### Overseer Report\n- **Verdict:** `DELEGATED`\n- **Observation:** Spawned higher-capable agent for merge conflict."
-                )
-                self.assertEqual(v1, "DELEGATED")
-                self.assertIn("merge conflict", s1)
-
-                prev_cfg = server.WorkflowHandler.config
-                server.WorkflowHandler.config = cfg
-                httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
-                port = httpd.server_address[1]
-                th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-                th.start()
-                try:
-                    base = f"http://127.0.0.1:{port}"
-                    index_html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
-                    csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', index_html).group(1)
-
-                    ov_get = json.loads(
-                        urllib.request.urlopen(f"{base}/api/overseer?project=demo-proj&version=v0.9.0").read().decode("utf-8")
-                    )
-                    self.assertEqual(ov_get["status"], "sleeping")
-
-                    req_wake = urllib.request.Request(
-                        f"{base}/api/overseer/action",
-                        data=json.dumps({"project": "demo-proj", "version": "v0.9.0", "action": "wake", "pr_number": 42}).encode("utf-8"),
-                        headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req_wake) as resp:
-                        body_wake = json.loads(resp.read().decode("utf-8"))
-                    self.assertTrue(body_wake["ok"])
-                    self.assertEqual(body_wake["overseer"]["status"], "awake")
-
-                    st_get = json.loads(
-                        urllib.request.urlopen(f"{base}/api/state?project=demo-proj&version=v0.9.0&refresh=1").read().decode("utf-8")
-                    )
-                    self.assertEqual(st_get["overseer"]["status"], "awake")
-                    self.assertEqual(st_get["overseer"]["model_cfg"]["model"], "deepseek-v4.1-flash")
-
-                    act_get = json.loads(
-                        urllib.request.urlopen(f"{base}/api/activity?project=demo-proj&version=v0.9.0").read().decode("utf-8")
-                    )
-                    self.assertIn("headline", act_get)
-                    self.assertIn("summary", act_get)
-                    self.assertEqual(act_get["overseer"]["badge"], "Watching (idle)")
-                finally:
-                    server._terminate_launched_procs(orch_dir, version="v0.9.0")
-                    httpd.shutdown()
-                    httpd.server_close()
-                    server.WorkflowHandler.config = prev_cfg
+        """Overseer agent is permanently retired under the Hard-Strict Baseline (replaced by deterministic watchdog)."""
+        self.assertNotIn("/api/overseer", server.GET_ROUTES)
+        self.assertNotIn("/api/overseer/action", server.POST_ROUTES)
+        self.assertFalse(hasattr(server, "wake_overseer"))
+        self.assertFalse(hasattr(server, "tick_overseer_watchers"))
 
     def test_activity_requires_current_process_ancestry_and_observed_overseer_commands(self) -> None:
         node = {"id": "ORCHESTRATOR", "kind": "pipeline", "role_key": "orchestrator", "status": "running",
                 "live": {"pid": 50, "run_id": "this"}, "runs": [{"run_id": "this"}]}
-        ov = {"busy": True, "pid": 60, "intervention_count": 3, "delegation_count": 1}
-        state = {"project": {"name": "demo", "version": "v1"}, "nodes": [node], "overseer": ov}
+        state = {"project": {"name": "demo", "version": "v1"}, "nodes": [node], "overseer": {"status": "retired"}}
         rows = [
             {"pid": 50, "ppid": 1, "args": "pi-profile orchestrator"},
             {"pid": 51, "ppid": 50, "args": "pytest"},
             {"pid": 55, "ppid": 1, "args": "pi-profile orchestrator demo v1 --stage ORCHESTRATOR"},
             {"pid": 56, "ppid": 55, "args": "git merge FOREIGN"},
-            {"pid": 60, "ppid": 1, "args": "pi-profile overseer"},
         ]
         act = server.build_pipeline_activity_summary(state, ps_rows=rows)
         self.assertNotIn("FOREIGN", str(act))
         self.assertEqual([s["pid"] for s in act["active_work"][0]["current_steps"]], ["51"])
-        self.assertEqual(act["overseer"]["badge"], "Activity unknown")
+        self.assertEqual(act["overseer"]["status"], "retired")
         node["live"]["run_id"] = "old"
-        rows.append({"pid": 61, "ppid": 60, "args": "git status"})
         act = server.build_pipeline_activity_summary(state, ps_rows=rows)
         self.assertEqual(act["active_work"][0]["current_steps"], [])
-        self.assertTrue(act["overseer"]["is_read_only_inspection"])
         node.pop("live")
-        ov.update(intervention_count=0, delegation_count=0)
-        rows.append({"pid": 62, "ppid": 60, "args": "git merge ARCH-006"})
         act = server.build_pipeline_activity_summary(state, ps_rows=rows)
         self.assertIn("unknown", act["active_work"][0]["what_it_is_doing"])
-        self.assertFalse(act["overseer"]["is_read_only_inspection"])
-        self.assertEqual(act["overseer"]["badge"], "Intervening")
-        self.assertIn("Merging", act["overseer"]["summary"])
-        rows[-1]["args"] = "git merge-base HEAD main"
-        act = server.build_pipeline_activity_summary(state, ps_rows=rows)
-        self.assertEqual(act["overseer"]["badge"], "Activity unknown")
 
     def test_activity_counts_only_tickets_and_lists_all_gates(self) -> None:
         gates = ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK"]
@@ -4629,9 +4459,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         self.assertIn("Rebuilding git worktree for ARCH-003", act["active_work"][0]["what_it_is_doing"])
         self.assertIn("v0.2.2-impl-ARCH-003", act["active_work"][0]["what_it_is_doing"])
         self.assertIn("Git LFS", act["active_work"][0]["what_it_is_doing"])
-        self.assertEqual(act["overseer"]["badge"], "Inspecting (read-only)")
-        self.assertTrue(act["overseer"]["is_read_only_inspection"])
-        self.assertIn("read-only", act["overseer"]["current_steps"][0]["summary"].lower())
+        self.assertEqual(act["overseer"]["status"], "retired")
         # Benign fs_walk timeout should not spam blockers
         self.assertEqual(act["blockers"], [])
 
@@ -5134,8 +4962,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 self.assertEqual(final_status["run"]["pr_number"], 77)
                 self.assertEqual(final_status["run"]["pr_url"], "https://github.com/org/demo-repo/pull/77")
 
-                # Verify pi-profile software-architect invoked with selected provider/model/thinking
-                self.assertEqual(captured_cmd[:2], ["pi-profile", "software-architect"])
+                # Verify canonical pi-profile planner invoked with selected provider/model/thinking
+                self.assertEqual(captured_cmd[:2], ["pi-profile", "planner"])
                 self.assertEqual(captured_cmd[captured_cmd.index("--provider") + 1], "openai-codex")
                 self.assertEqual(captured_cmd[captured_cmd.index("--model") + 1], "gpt-6.3-astra")
                 self.assertEqual(captured_cmd[captured_cmd.index("--thinking") + 1], "medium")

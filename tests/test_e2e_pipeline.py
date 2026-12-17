@@ -208,8 +208,14 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             "def write_state(st):\n"
             "    st['updated_utc'] = utc()\n"
             "    sp = ver_dir / 'pipeline-state.json'\n"
-            "    tmp = sp.with_suffix('.json.tmp')\n"
+            "    tmp = sp.with_name(f'{sp.name}.{os.getpid()}.tmp')\n"
             "    tmp.write_text(json.dumps(st, indent=2), encoding='utf-8')\n"
+            "    for _attempt in range(12):\n"
+            "        try:\n"
+            "            os.replace(tmp, sp)\n"
+            "            return\n"
+            "        except OSError:\n"
+            "            time.sleep(0.02)\n"
             "    os.replace(tmp, sp)\n"
             "def write_log(tid, body, rc=0, br='', base_sha='', dispatched=None):\n"
             "    if not base_sha and stage in ('STAGE1-GATES', 'REVIEW-DESIGN', 'REVIEW-ART', 'CODE-REVIEW', 'RELEASE-LOCK'):\n"
@@ -339,7 +345,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             "            write_log(f'RELEASE-LOCK-{ver}', 'ERROR: received invalid branch main', 2, branch)\n"
             "            sys.exit(2)\n"
             "        git(repo, 'tag', '-f', ver)\n"
-            "        write_log(f'RELEASE-LOCK-{ver}', f'Released {ver} cleanly from {branch}', 0, branch)\n"
+            "        write_log(f'RELEASE-LOCK-{ver}', f'Released {ver} cleanly from {branch}\\nVERDICT: PASS', 0, branch)\n"
             "        sys.exit(0)\n"
             "    # Execution ticket start/resume\n"
             "    wait_hold(stage)\n"
@@ -407,6 +413,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 with (
                     mock.patch.object(server, "_parse_github_slug", return_value="zunsxl/auto-e2e"),
                     mock.patch.object(server, "fetch_github_spec_prs", side_effect=fake_fetch_prs),
+                    mock.patch.object(server.persistence_pipeline, "poll_and_activate_projects", return_value=[]),
                     mock.patch.object(server, "HANDOFF_POLL_SEC", 0.05),
                     mock.patch.object(server, "AUTO_START_POLL_SEC", 0.05),
                 ):
@@ -481,7 +488,6 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                         "ARCH-001",
                         "ARCH-002",
                         "STAGE1-GATES",
-                        "REVIEW-DESIGN",
                         "REVIEW-ART",
                         "CODE-REVIEW",
                         "RELEASE-LOCK",
@@ -501,10 +507,10 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     self.assertEqual(stage_seq[0], "PR_RUN")
                     self.assertEqual(stage_seq[1], "SOFTWARE-ARCHITECT")
                     self.assertEqual(stage_seq[2], "ORCHESTRATOR")
-                    self.assertEqual(set(stage_seq[3:6]), {"STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"})
-                    self.assertEqual(stage_seq[6], "CODE-REVIEW")
-                    self.assertEqual(stage_seq[7], "RELEASE-LOCK")
-                    self.assertEqual(len(stage_seq), 8, f"Expected exactly 8 stage invocations with 0 duplicates: {stage_seq}")
+                    self.assertEqual(set(stage_seq[3:5]), {"STAGE1-GATES", "REVIEW-ART"})
+                    self.assertEqual(stage_seq[5], "CODE-REVIEW")
+                    self.assertEqual(stage_seq[6], "RELEASE-LOCK")
+                    self.assertEqual(len(stage_seq), 7, f"Expected exactly 7 stage invocations with 0 duplicates: {stage_seq}")
                     rel_inv = invocations[-1]
                     self.assertEqual(rel_inv["branch"], "v0.2.0-spec", "RELEASE-LOCK must NOT receive branch='main'")
                     # Verify PR #10 was NEVER invoked
@@ -585,20 +591,19 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     server._CACHE.clear()
                 _, st = _http_get_json(base, "/api/state?project=gate-toggle-repo&version=v0.3.0")
                 by_id = {n["id"]: n for n in st["nodes"]}
-                for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+                for sid in ("STAGE1-GATES", "REVIEW-ART"):
                     self.assertEqual(by_id[sid]["status"], "ready")
                     self.assertEqual(by_id[sid]["runs"], [])
 
-                # Arm Stage 1 (all 3) -> completes; CODE-REVIEW stays paused (toggle OFF)
+                # Arm Stage 1 (both) -> completes; CODE-REVIEW stays paused (toggle OFF)
                 code, _ = _http_post_json(
                     base,
                     "/api/automation",
-                    {"stages": {"STAGE1-GATES": True, "REVIEW-DESIGN": True, "REVIEW-ART": True}},
+                    {"stages": {"STAGE1-GATES": True, "REVIEW-ART": True}},
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(_wait_until(lambda: (
                     len(list((repo / "Saved/Logs/orchestrator/v0.3.0").glob("ART-REVIEW-*.log"))) == 1
-                    and len(list((repo / "Saved/Logs/orchestrator/v0.3.0").glob("DESIGN-REVIEW-*.log"))) == 1
                     and len(list((repo / "Saved/Logs/orchestrator/v0.3.0").glob("QUALITY-GATES-*.log"))) == 1
                 )))
                 self.assertEqual(server.check_and_auto_start_handoffs(cfg), [])
@@ -796,41 +801,31 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     server._CACHE.clear()
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
                     server.check_and_auto_start_handoffs(cfg)
-                self.assertEqual(sorted(launched), ["REVIEW-ART", "REVIEW-DESIGN", "STAGE1-GATES"])
+                self.assertEqual(sorted(launched), ["REVIEW-ART", "STAGE1-GATES"])
                 launched.clear()
 
                 # F5: Stage 1 stages exit 0 BUT report FAIL verdicts -> MUST be marked failed & MUST NOT unlock CODE-REVIEW!
                 pt = repo / "tests" / "playtest"
                 pt.mkdir(parents=True, exist_ok=True)
-                (pt / "v0.4.0-visual-review.md").write_text(
-                    "| PT-01 | ART-1 | View | FAIL | Lighting broken |\nOverall: FAIL\n",
-                    encoding="utf-8",
-                )
                 (pt / "v0.4.0-art-review-v1.md").write_text(
                     "Overall: FAIL\n| PT-01 | ART-1 | View | FAIL | Wrong framing |\n",
                     encoding="utf-8",
                 )
                 _write_run(ver, "QUALITY-GATES-v0.4.0", "20261214-012000", sha, "## Gate: Code Quality\n**Decision:** **FAIL**")
-                for tid in ("DESIGN-REVIEW-v0.4.0", "ART-REVIEW-v0.4.0"):
-                    _write_run(ver, tid, "20261214-012000", sha, "Overall: PASS")  # documents still fail
+                _write_run(ver, "ART-REVIEW-v0.4.0", "20261214-012000", sha, "Overall: PASS")  # document still fails
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
                 st = server.collect_state(repo, "fail-repo", [], requested_version="v0.4.0")
                 by_id = {n["id"]: n for n in st["nodes"]}
                 self.assertEqual(by_id["STAGE1-GATES"]["status"], "failed")
-                self.assertEqual(by_id["REVIEW-DESIGN"]["status"], "failed")
                 self.assertEqual(by_id["REVIEW-ART"]["status"], "failed")
                 self.assertEqual(by_id["CODE-REVIEW"]["status"], "blocked")
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
                     self.assertEqual(server.check_and_auto_start_handoffs(cfg), [])
 
-                # Remediate Stage 1: gates re-run PASS + visual/art post-remediation addendum PASS,
+                # Remediate Stage 1: gates re-run PASS + art post-remediation PASS,
                 # BUT REM1-TA remediation ticket is still failed -> CODE-REVIEW MUST STAY BLOCKED!
                 _write_run(ver, "QUALITY-GATES-v0.4.0", "20261214-012500", sha, "## Gate: Code Quality\n**Decision:** **PASS**")
-                (pt / "v0.4.0-visual-review.md").write_text(
-                    "| PT-01 | ART-1 | View | FAIL | Initial |\n\n## Post-Remediation Addendum\nOverall: PASS\n",
-                    encoding="utf-8",
-                )
                 (pt / "v0.4.0-art-review-v1.md").write_text(
                     "Overall: FAIL\n| PT-01 | ART-1 | View | FAIL | Initial |\n\n## Post-Remediation Addendum\nOverall: PASS\n",
                     encoding="utf-8",
@@ -851,7 +846,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 sha = _merge_ticket(repo, ver, "REM1-TA", "20261214-012700", "rem2")
                 st = server.collect_state(repo, "fail-repo", [], requested_version=ver.name, fresh=True)
                 self.assertEqual(next(n for n in st["nodes"] if n["id"] == "CODE-REVIEW")["status"], "blocked")
-                for tid in ("QUALITY-GATES-v0.4.0", "DESIGN-REVIEW-v0.4.0", "ART-REVIEW-v0.4.0"):
+                for tid in ("QUALITY-GATES-v0.4.0", "ART-REVIEW-v0.4.0"):
                     _write_run(ver, tid, "20261214-012900", sha, "Overall: PASS")
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
@@ -1063,7 +1058,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             # 1. With all tickets merged and ORCHESTRATOR still running, Stage 1 is ready (not blocked).
             snap = by_id()
             self.assertEqual(snap["ORCHESTRATOR"]["status"], "running")
-            for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+            for sid in ("STAGE1-GATES", "REVIEW-ART"):
                 self.assertTrue(snap[sid]["prereqs_met"], f"{sid} prereqs should be met while ORCHESTRATOR is running")
                 self.assertEqual(snap[sid]["status"], "ready")
 
@@ -1075,10 +1070,10 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 launch.assert_not_called()
 
             # 3. Stage 1 reviews pass while ORCHESTRATOR is still running -> completed, CODE-REVIEW ready.
-            for tid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+            for tid in ("STAGE1-GATES", "REVIEW-ART"):
                 _write_run(ver, tid, "20261214-011000", sha, "Overall: PASS")
             snap = by_id()
-            for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+            for sid in ("STAGE1-GATES", "REVIEW-ART"):
                 self.assertEqual(snap[sid]["status"], "completed")
             self.assertEqual(snap["CODE-REVIEW"]["status"], "ready")
             self.assertTrue(snap["CODE-REVIEW"]["prereqs_met"])
@@ -1106,14 +1101,14 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 encoding="utf-8",
             )
             snap = by_id()
-            for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW"):
+            for sid in ("STAGE1-GATES", "REVIEW-ART", "CODE-REVIEW"):
                 self.assertEqual(snap[sid]["status"], "completed", f"{sid} must stay completed after ORCHESTRATOR exits")
             self.assertEqual(snap["RELEASE-LOCK"]["status"], "ready")
 
             # 5. A restarted ORCHESTRATOR run started later supersedes earlier reviews even at the same SHA.
             _write_run(ver, "ORCHESTRATOR", "20261214-020000", sha, "restarted", branch=f"{ver.name}-impl")
             snap = by_id()
-            for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+            for sid in ("STAGE1-GATES", "REVIEW-ART"):
                 self.assertEqual(snap[sid]["status"], "ready", f"{sid} should be superseded by restarted ORCHESTRATOR")
             self.assertEqual(snap["CODE-REVIEW"]["status"], "blocked")
 

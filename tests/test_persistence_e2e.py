@@ -74,6 +74,33 @@ def _rm_readonly(func, path, _exc) -> None:
         pass
 
 
+_BASH_EMIT_VERDICT_FN = """_emit_verdict() {
+  local role="$1" verdict="$2" note="$3"
+  local sha
+  sha="$(git rev-parse --verify HEAD 2>/dev/null || echo 1234567890abcdef)"
+  python3 - "$role" "$verdict" "$sha" "$note" <<'PYEOF'
+import json, sys
+role, verdict, sha, note = sys.argv[1:5]
+issues = [] if verdict in ("PASS", "SKIP") else [{"severity": "HIGH", "path": "src/fix.txt", "summary": note, "fix": "resolve blocking issue"}]
+vj = {"schemaVersion": 1, "role": role, "verdict": verdict, "head_sha": sha, "merge_hold_detected": False, "checks_run": [], "blocking_issues": issues}
+txt = f"{note}\\nVERDICT_JSON:\\n```json\\n{json.dumps(vj)}\\n```\\nVERDICT: {verdict}"
+print(json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": txt}]}}))
+PYEOF
+}
+"""
+
+_PY_EMIT_VERDICT_FN = """
+def _emit_verdict(role, verdict, note):
+    import json as _j, subprocess as _sp
+    _p = _sp.run(["git", "rev-parse", "--verify", "HEAD"], stdout=_sp.PIPE, stderr=_sp.DEVNULL, text=True, check=False)
+    _sha = (_p.stdout.strip() if _p.returncode == 0 and _p.stdout.strip() else "1234567890abcdef")
+    _issues = [] if verdict in ("PASS", "SKIP") else [{"severity": "HIGH", "path": "src/fix.txt", "summary": note, "fix": "resolve blocking issue"}]
+    _vj = {"schemaVersion": 1, "role": role, "verdict": verdict, "head_sha": _sha, "merge_hold_detected": False, "checks_run": [], "blocking_issues": _issues}
+    _txt = f"{note}\\nVERDICT_JSON:\\n```json\\n{_j.dumps(_vj)}\\n```\\nVERDICT: {verdict}"
+    print(_j.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": _txt}]}}))
+"""
+
+
 def _cleanup_git_template() -> None:
     global _TEMPLATE_GIT_DIR, _TEMPLATE_GIT_PAIR
     tpl_dir = _TEMPLATE_GIT_DIR
@@ -394,18 +421,20 @@ sys.exit(0)
             fake_pi = base / "fake-pi-profile.sh"
             _make_executable(
                 fake_pi,
-                """#!/usr/bin/env bash
-set -euo pipefail
-ROLE="$1"
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                + _BASH_EMIT_VERDICT_FN
+                + """ROLE="$1"
 if [[ "$ROLE" == "art-reviewer" ]]; then
-  echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"No art regressions.\\nVERDICT: PASS"}]}}'
+  _emit_verdict "art-reviewer" "PASS" "No art regressions."
   exit 0
 fi
 if [[ "$ROLE" == "code-reviewer" ]]; then
-  echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Clean diff & tests green.\\nVERDICT: PASS"}]}}'
+  _emit_verdict "code-reviewer" "PASS" "Clean diff & tests green."
   exit 0
 fi
-if [[ "$ROLE" == "orchestrator" ]]; then
+if [[ "$ROLE" == "implementer" ]]; then
+  git tag -f v0.2.2 >/dev/null 2>&1 || true
+  git push -f origin refs/tags/v0.2.2 >/dev/null 2>&1 || true
   echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Release build & GitHub Release published.\\nRELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-happy/releases/tag/v0.2.2\\nVERDICT: PASS"}]}}'
   exit 0
 fi
@@ -480,26 +509,28 @@ echo "GATE PASS"
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                f"""#!/usr/bin/env bash
-set -euo pipefail
-ROLE="$1"
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                + _BASH_EMIT_VERDICT_FN
+                + f"""ROLE="$1"
 if [[ "$ROLE" == "art-reviewer" ]]; then
   if [[ ! -f "{art_fix}" ]]; then
-    echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Missing art_fix.txt\\nVERDICT: FAIL"}}]}}}}'
+    _emit_verdict "art-reviewer" "FAIL" "Missing art_fix.txt"
     exit 0
   fi
-  echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Art ok\\nVERDICT: PASS"}}]}}}}'
+  _emit_verdict "art-reviewer" "PASS" "Art ok"
   exit 0
 fi
 if [[ "$ROLE" == "code-reviewer" ]]; then
   if [[ ! -f "{code_fix}" ]]; then
-    echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Missing code_fix.txt\\nVERDICT: FAIL"}}]}}}}'
+    _emit_verdict "code-reviewer" "FAIL" "Missing code_fix.txt"
     exit 0
   fi
-  echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Code ok\\nVERDICT: PASS"}}]}}}}'
+  _emit_verdict "code-reviewer" "PASS" "Code ok"
   exit 0
 fi
-if [[ "$ROLE" == "orchestrator" ]]; then
+if [[ "$ROLE" == "implementer" ]]; then
+  git tag -f v0.2.2 >/dev/null 2>&1 || true
+  git push -f origin refs/tags/v0.2.2 >/dev/null 2>&1 || true
   echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-rem/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}'
   exit 0
 fi
@@ -606,27 +637,29 @@ echo "PASS"
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                f"""#!/usr/bin/env bash
-set -euo pipefail
-ROLE="$1"
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                + _BASH_EMIT_VERDICT_FN
+                + f"""ROLE="$1"
 echo "$ROLE" >> "{call_log}"
 if [[ "$ROLE" == "art-reviewer" ]]; then
-  echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"VERDICT: PASS"}}]}}}}'
+  _emit_verdict "art-reviewer" "PASS" "Art pass"
   exit 0
 fi
 if [[ "$ROLE" == "code-reviewer" ]]; then
   if [[ ! -f "{code_ok}" ]]; then
-    echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Blocking bug\\nVERDICT: FAIL"}}]}}}}'
+    _emit_verdict "code-reviewer" "FAIL" "Blocking bug"
     exit 0
   fi
-  echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"VERDICT: PASS"}}]}}}}'
+  _emit_verdict "code-reviewer" "PASS" "Code pass"
   exit 0
 fi
-if [[ "$ROLE" == "orchestrator" ]]; then
+if [[ "$ROLE" == "implementer" ]]; then
   if [[ ! -f "{rel_ok}" ]]; then
     echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Build failed\\nVERDICT: FAIL"}}]}}}}'
     exit 0
   fi
+  git tag -f v0.2.2 >/dev/null 2>&1 || true
+  git push -f origin refs/tags/v0.2.2 >/dev/null 2>&1 || true
   echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-resume/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}'
   exit 0
 fi
@@ -669,7 +702,7 @@ exit 1
                 self.assertEqual(c, 200)
                 st2 = h.wait_until(lambda s: s["stages"]["orchestrator"]["attempt"] == 2 and s["stages"]["orchestrator"]["status"] == "failed")
                 calls_run2 = [ln.strip() for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                self.assertEqual(calls_run2, ["code-reviewer", "orchestrator"])
+                self.assertEqual(calls_run2, ["code-reviewer", "implementer"])
                 self.assertEqual(st2["stages"]["code-review"]["verdict"], "PASS")
                 self.assertEqual(st2["stages"]["release"]["status"], "failed")
 
@@ -680,7 +713,7 @@ exit 1
                 self.assertEqual(c, 200)
                 st3 = h.wait_until(lambda s: s["stages"]["orchestrator"]["attempt"] == 3 and s["stages"]["orchestrator"]["status"] == "completed")
                 calls_run3 = [ln.strip() for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                self.assertEqual(calls_run3, ["orchestrator"])
+                self.assertEqual(calls_run3, ["implementer"])
                 self.assertEqual(st3["stages"]["release"]["status"], "completed")
                 self.assertEqual(st3["stages"]["release"]["verdict"], "PASS")
 
@@ -766,9 +799,17 @@ sys.exit(0)
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                """#!/usr/bin/env bash
+                "#!/usr/bin/env bash\n"
+                + _BASH_EMIT_VERDICT_FN
+                + """ROLE="$1"
 cat >/dev/null || true
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-prwatch/releases/tag/v0.2.2\\nVERDICT: PASS"}]}}'
+if [[ "$ROLE" == "implementer" ]]; then
+  git tag -f v0.2.2 >/dev/null 2>&1 || true
+  git push -f origin refs/tags/v0.2.2 >/dev/null 2>&1 || true
+  echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-prwatch/releases/tag/v0.2.2\\nVERDICT: PASS"}]}}'
+  exit 0
+fi
+_emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
             )
 
@@ -877,11 +918,18 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
             fake_pi = base / "fake-pi.py"
             _make_executable(
                 fake_pi,
-                f"""#!/usr/bin/env python3
-import json, sys
+                "#!/usr/bin/env python3\n"
+                + _PY_EMIT_VERDICT_FN
+                + f"""import json, subprocess, sys
+role = sys.argv[1]
 with open({str(argv_log)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
-print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-models/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}))
+if role == "implementer":
+    subprocess.run(["git", "tag", "-f", "v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "push", "-f", "origin", "refs/tags/v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-models/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}))
+else:
+    _emit_verdict(role, "PASS", "Reviewed ok.")
 """,
             )
             skill_dir = base / "skill"
@@ -939,8 +987,8 @@ print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "con
                 self.assertIn("medium", code_call)
                 self.assertIn("--tools", code_call)
 
-                # Stage 5 Release uses its per-stage override & full build/release tools (NOT read-only!)
-                self.assertEqual(rel_call[0], "orchestrator")
+                # Stage 5 Release uses its per-stage override & full build/release tools (canonical implementer profile!)
+                self.assertEqual(rel_call[0], "implementer")
                 self.assertIn("antigravity", rel_call)
                 self.assertIn("gemini-4-neon", rel_call)
                 self.assertIn("xhigh", rel_call)
@@ -1082,16 +1130,23 @@ echo "PASS"
             fake_pi = base / "fake-pi.py"
             _make_executable(
                 fake_pi,
-                f"""#!/usr/bin/env python3
-import json, pathlib, sys
+                "#!/usr/bin/env python3\n"
+                + _PY_EMIT_VERDICT_FN
+                + f"""import json, pathlib, subprocess, sys
 role = sys.argv[1]
+prompt_in = sys.stdin.read()
 with open({str(pi_calls_log)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
-if role == "implementer":
+if role == "implementer" and "Stage 5" not in prompt_in:
     pathlib.Path({str(gate_fix)!r}).write_text("fixed by pi-profile implementer\\n", encoding="utf-8")
     print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "Fixed via pi-profile implementer."}}]}}}}))
     sys.exit(0)
-print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-noncodex-rem/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}))
+if role == "implementer":
+    subprocess.run(["git", "tag", "-f", "v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "push", "-f", "origin", "refs/tags/v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-noncodex-rem/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}))
+else:
+    _emit_verdict(role, "PASS", "Reviewed ok.")
 """,
             )
             skill_dir = base / "skill"
@@ -1126,7 +1181,8 @@ print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "con
 
                 calls = [json.loads(ln) for ln in pi_calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 impl_calls = [c for c in calls if c[0] == "implementer"]
-                self.assertEqual(len(impl_calls), 1)
+                # 1 remediation call + 1 Stage 5 Release call (canonical 5-role profile)
+                self.assertEqual(len(impl_calls), 2)
                 self.assertIn("antigravity", impl_calls[0])
                 self.assertIn("gemini-4-neon", impl_calls[0])
 
@@ -1189,9 +1245,11 @@ sys.exit(0)
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                """#!/usr/bin/env bash
+                "#!/usr/bin/env bash\n"
+                + _BASH_EMIT_VERDICT_FN
+                + """ROLE="$1"
 cat >/dev/null || true
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT: PASS"}]}}'
+_emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
             )
 
@@ -1231,8 +1289,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
             fake_pi = base / "fake-pi-large.py"
             _make_executable(
                 fake_pi,
-                f"""#!/usr/bin/env python3
-import json, pathlib, sys
+                "#!/usr/bin/env python3\n"
+                + _PY_EMIT_VERDICT_FN
+                + f"""import json, pathlib, sys
 role = sys.argv[1]
 prompt_from_stdin = sys.stdin.read()
 assert len(prompt_from_stdin.strip()) > 20, "Prompt must be delivered on stdin rather than CLI argv"
@@ -1241,16 +1300,19 @@ pad = "X" * 1024
 for i in range(320):
     print(json.dumps({{"type": "tool_result", "index": i, "content": pad}}))
 if role == "art-reviewer":
-    print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "No visual files modified.\\nVERDICT: SKIP"}}]}}}}))
+    _emit_verdict("art-reviewer", "SKIP", "No visual files modified.")
     sys.exit(0)
 if role == "code-reviewer":
     mode = pathlib.Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
     if mode == "missing-verdict":
         print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "Here are some thoughts with no explicit verdict line."}}]}}}}))
     else:
-        print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "All clear after inspection.\\nVERDICT: PASS"}}]}}}}))
+        _emit_verdict("code-reviewer", "PASS", "All clear after inspection.")
     sys.exit(0)
-if role == "orchestrator":
+if role == "implementer":
+    import subprocess
+    subprocess.run(["git", "tag", "-f", "v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "push", "-f", "origin", "refs/tags/v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "Published release.\\nRELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-large-verdict/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}))
     sys.exit(0)
 sys.exit(1)
@@ -1278,7 +1340,7 @@ sys.exit(1)
                 # Code Review exited 0 with NO VERDICT line -> MUST fail closed and block Release!
                 self.assertEqual(st1["stages"]["code-review"]["status"], "failed")
                 self.assertEqual(st1["stages"]["code-review"]["verdict"], "FAIL")
-                self.assertIn("Missing explicit VERDICT", st1["stages"]["code-review"]["findings_summary"])
+                self.assertIn("Missing required VERDICT_JSON", st1["stages"]["code-review"]["findings_summary"])
                 self.assertEqual(st1["stages"]["release"]["status"], "idle")
                 self.assertEqual(st1["stages"]["orchestrator"]["status"], "failed")
 
@@ -1308,9 +1370,11 @@ sys.exit(1)
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                """#!/usr/bin/env bash
+                "#!/usr/bin/env bash\n"
+                + _BASH_EMIT_VERDICT_FN
+                + """ROLE="$1"
 cat >/dev/null || true
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT: PASS"}]}}'
+_emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
             )
             skill_dir = base / "skill"
@@ -1389,22 +1453,26 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
             fake_pi = base / "fake-pi.py"
             _make_executable(
                 fake_pi,
-                f"""#!/usr/bin/env python3
-import json, pathlib, sys
+                "#!/usr/bin/env python3\n"
+                + _PY_EMIT_VERDICT_FN
+                + f"""import json, pathlib, sys
 role = sys.argv[1]
 _ = sys.stdin.read()
 if role == "art-reviewer":
     with open({str(art_calls_file)!r}, "a", encoding="utf-8") as fh:
         fh.write("art\\n")
-    print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "No art issues.\\nVERDICT: SKIP"}}]}}}}))
+    _emit_verdict("art-reviewer", "SKIP", "No art issues.")
     sys.exit(0)
 if role == "code-reviewer":
     if not pathlib.Path({str(code_fix_file)!r}).is_file() and not pathlib.Path({str(css_fix_file)!r}).is_file():
-        print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "Fix required.\\nVERDICT: FAIL"}}]}}}}))
+        _emit_verdict("code-reviewer", "FAIL", "Fix required.")
     else:
-        print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "Fixed.\\nVERDICT: PASS"}}]}}}}))
+        _emit_verdict("code-reviewer", "PASS", "Fixed.")
     sys.exit(0)
-if role == "orchestrator":
+if role == "implementer":
+    import subprocess
+    subprocess.run(["git", "tag", "-f", "v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "push", "-f", "origin", "refs/tags/v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-rem-smart/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}))
     sys.exit(0)
 sys.exit(1)
@@ -1567,19 +1635,20 @@ sys.exit(0)
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                f"""#!/usr/bin/env bash
-set -euo pipefail
-ROLE="$1"
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                + _BASH_EMIT_VERDICT_FN
+                + f"""ROLE="$1"
 cat >/dev/null || true
-if [[ "$ROLE" == "orchestrator" ]]; then
+if [[ "$ROLE" == "implementer" ]]; then
   BRANCH="$(git rev-parse --abbrev-ref HEAD)"
   echo "branch=$BRANCH" >> "{rel_agent_ran.as_posix()}"
-  # Tag the already-merged main branch
-  git tag v0.2.2
+  # Tag the already-merged main branch and push to origin
+  git tag -f v0.2.2
+  git push -f origin refs/tags/v0.2.2 >/dev/null 2>&1 || true
   echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-premerge/releases/tag/v0.2.2\\nVERDICT: PASS"}}]}}}}'
   exit 0
 fi
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"VERDICT: PASS"}}]}}}}'
+_emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
             )
 
@@ -1678,9 +1747,17 @@ sys.exit(0)
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                """#!/usr/bin/env bash
+                "#!/usr/bin/env bash\n"
+                + _BASH_EMIT_VERDICT_FN
+                + """ROLE="$1"
 cat >/dev/null || true
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-recover/releases/tag/v0.2.2\\nVERDICT: PASS"}]}}'
+if [[ "$ROLE" == "implementer" ]]; then
+  git tag -f v0.2.2 >/dev/null 2>&1 || true
+  git push -f origin refs/tags/v0.2.2 >/dev/null 2>&1 || true
+  echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"RELEASE_TAG: v0.2.2\\nRELEASE_URL: https://github.com/zunsxl/e2e-recover/releases/tag/v0.2.2\\nVERDICT: PASS"}]}}'
+  exit 0
+fi
+_emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
             )
 
@@ -1937,9 +2014,17 @@ echo "LAST_MESSAGE_FILE=$LOG_DIR/run.last.md"
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                """#!/usr/bin/env bash
+                "#!/usr/bin/env bash\n"
+                + _BASH_EMIT_VERDICT_FN
+                + """ROLE="$1"
 cat >/dev/null || true
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"RELEASE_TAG: v0.2.6\\nRELEASE_URL: https://github.com/zunsxl/e2e-worktree/releases/tag/v0.2.6\\nVERDICT: PASS"}]}}'
+if [[ "$ROLE" == "implementer" ]]; then
+  git tag -f v0.2.6 >/dev/null 2>&1 || true
+  git push -f origin refs/tags/v0.2.6 >/dev/null 2>&1 || true
+  echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"RELEASE_TAG: v0.2.6\\nRELEASE_URL: https://github.com/zunsxl/e2e-worktree/releases/tag/v0.2.6\\nVERDICT: PASS"}]}}'
+  exit 0
+fi
+_emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
             )
 
@@ -1970,9 +2055,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
                 self.assertTrue(final["remediations"][0]["pushed"])
 
                 # Remediation commit MUST have pushed to origin's `v0.2.6`, NOT created `origin/persistence/pr-30`!
-                bare_heads = _git(bare, "for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.splitlines()
-                self.assertIn("v0.2.6", bare_heads)
-                self.assertNotIn("persistence/pr-30", bare_heads)
+                bare_heads = _git(bare, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.splitlines()
+                self.assertIn("refs/heads/v0.2.6", bare_heads)
+                self.assertNotIn("refs/heads/persistence/pr-30", bare_heads)
                 bare_v026_sha = _git(bare, "rev-parse", "refs/heads/v0.2.6").stdout.strip()
                 self.assertNotEqual(bare_v026_sha, pr_sha, "Remediation commit must advance origin/v0.2.6")
 
@@ -2079,13 +2164,16 @@ echo "LAST_MESSAGE_FILE=$LOG_DIR/run.last.md"
             fake_pi = base / "fake-pi.sh"
             _make_executable(
                 fake_pi,
-                f"""#!/usr/bin/env bash
-ROLE="$1"
+                "#!/usr/bin/env bash\n"
+                + _BASH_EMIT_VERDICT_FN
+                + f"""ROLE="$1"
 cat >/dev/null || true
-if [[ "$ROLE" == "orchestrator" ]]; then
+if [[ "$ROLE" == "implementer" || "$ROLE" == "orchestrator" ]]; then
   echo "release-invoked" >> "{release_log.as_posix()}"
+  echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"VERDICT: PASS"}}]}}}}'
+  exit 0
 fi
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"VERDICT: PASS"}}]}}}}'
+_emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
             )
 

@@ -14,7 +14,7 @@ from server.services.audit_service import collect_audit_pipeline_state
 from server.services.automation_service import get_automation_snapshot, get_stage_remediation_passes
 from server.services.github_service import _get_cached_github_prs, _parse_github_slug, fetch_github_spec_prs
 from server.services.models_service import get_role_defaults
-from server.services.overseer_service import get_overseer_snapshot
+from orchestrator import strict_baseline
 from server.services.parsers_service import (
     _apply_remediation_rollup,
     _collect_git_refs,
@@ -1744,37 +1744,43 @@ def _collect_state_snapshot(
                         (sub_by_id.get("verdict") or {}).get("status") == "failed"
                         or (sub_by_id.get("gates") or {}).get("status") == "failed"
                     )
-                if stage_id != "RELEASE-LOCK":
-                    # Require an affirmative verdict in THIS log, not just a
-                    # zero exit, inferred substep status or a previous report.
-                    text = _read_latest_run_log(orch_dir, runs).replace("*", "").replace("`", "")
-                    structured_verdicts = re.findall(
-                        r"(?im)^\s*(?:[-*]\s+)?(?:overall|verdict|decision|result|final\s+verdict)\s*:\s*"
-                        r"(PASS|FAIL|BLOCKED|APPROVED|CHANGES APPLIED|REJECTED)\b",
-                        text,
-                    )
-                    standalone_verdicts = re.findall(
-                        r"(?im)^\s*(PASS|FAIL|BLOCKED|APPROVED|CHANGES APPLIED|REJECTED)\s*$",
-                        text,
-                    )
-                    verdicts = structured_verdicts or standalone_verdicts
-                    allowed = {"APPROVED", "CHANGES APPLIED"} if stage_id == "CODE-REVIEW" else {"PASS"}
-                    if stage_id == "STAGE1-GATES" and not verdicts and (md.get("gates") or []):
-                        gate_decs = [str(g.get("decision") or "").upper() for g in md["gates"] if isinstance(g, dict)]
-                        if gate_decs and all(d == "PASS" for d in gate_decs):
-                            verdicts = ["PASS"]
-                    verdict_failed |= not verdicts or verdicts[-1].upper() not in allowed
-                    # For non-remediation stages (STAGE1-GATES, CODE-REVIEW), reject any earlier FAIL/BLOCKED
-                    # unless a later structured verdict supersedes it during an in-stage remediation pass.
-                    if stage_id not in REVIEW_REMEDIATION_PASS_STAGES:
-                        if structured_verdicts:
-                            verdict_failed |= structured_verdicts[-1].upper() in {"BLOCKED", "FAIL", "REJECTED"}
-                        else:
-                            verdict_failed |= any(v.upper() in {"BLOCKED", "FAIL", "REJECTED"} for v in verdicts)
-                    if stage_id == "CODE-REVIEW":
-                        rem_matches = re.findall(r"(?i)Remaining Findings\s*:\s*(\d+)", text)
-                        if rem_matches and int(rem_matches[-1]) > 0:
-                            verdict_failed = True
+                # Hard-Strict Baseline: EVERY post-execution stage (including RELEASE-LOCK) requires an affirmative
+                # verdict outside fenced code blocks, not merely exit code 0.
+                raw_log_text = _read_latest_run_log(orch_dir, runs)
+                text = strict_baseline.strip_fenced_blocks(raw_log_text).replace("*", "").replace("`", "")
+                structured_verdicts = re.findall(
+                    r"(?im)^\s*(?:[-*]\s+)?(?:overall|verdict|decision|result|final\s+verdict)\s*:\s*"
+                    r"(PASS|FAIL|BLOCKED|APPROVED|CHANGES APPLIED|REJECTED)\b",
+                    text,
+                )
+                standalone_verdicts = re.findall(
+                    r"(?im)^\s*(PASS|FAIL|BLOCKED|APPROVED|CHANGES APPLIED|REJECTED)\s*$",
+                    text,
+                )
+                verdicts = structured_verdicts or standalone_verdicts
+                allowed = (
+                    {"APPROVED", "CHANGES APPLIED", "PASS"}
+                    if stage_id == "CODE-REVIEW"
+                    else {"PASS", "APPROVED"}
+                )
+                if stage_id == "STAGE1-GATES" and not verdicts and (md.get("gates") or []):
+                    gate_decs = [str(g.get("decision") or "").upper() for g in md["gates"] if isinstance(g, dict)]
+                    if gate_decs and all(d == "PASS" for d in gate_decs):
+                        verdicts = ["PASS"]
+                if stage_id == "RELEASE-LOCK" and not verdicts and version in (git_tags or set()):
+                    verdicts = ["PASS"]
+                verdict_failed |= not verdicts or verdicts[-1].upper() not in allowed
+                # For non-remediation stages (STAGE1-GATES, CODE-REVIEW, RELEASE-LOCK), reject any earlier FAIL/BLOCKED
+                # unless a later structured verdict supersedes it during an in-stage remediation pass.
+                if stage_id not in REVIEW_REMEDIATION_PASS_STAGES:
+                    if structured_verdicts:
+                        verdict_failed |= structured_verdicts[-1].upper() in {"BLOCKED", "FAIL", "REJECTED"}
+                    else:
+                        verdict_failed |= any(v.upper() in {"BLOCKED", "FAIL", "REJECTED"} for v in verdicts)
+                if stage_id == "CODE-REVIEW":
+                    rem_matches = re.findall(r"(?i)Remaining Findings\s*:\s*(\d+)", text)
+                    if rem_matches and int(rem_matches[-1]) > 0:
+                        verdict_failed = True
                 if verdict_failed:
                     st = "failed"
                     node_obj["status"] = st
@@ -2059,14 +2065,7 @@ def _collect_state_snapshot(
     }
 
     token_summary = collect_token_telemetry(orch_dir if has_local else None, version)
-    overseer_snapshot = get_overseer_snapshot(
-        project_id=project_id,
-        project_dir=effective_dir if has_local else None,
-        orch_dir=orch_dir if has_local else None,
-        version=version,
-        token_summary=token_summary,
-        role_defaults=role_defaults,
-    )
+    overseer_snapshot = {"status": "retired", "retired": True, "busy": False, "anomalies": []}
 
     proj_name = project_name_override or (effective_dir.name if has_local else (gh_slug.split("/")[-1] if gh_slug else project_id))
     payload = {

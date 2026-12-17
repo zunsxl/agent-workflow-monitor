@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from server.services.github_service import _parse_github_slug, fetch_github_spec_prs
-from server.services.overseer_service import tick_overseer_watchers
 from server.services.pipeline_service import (
     _find_live_stage_pid,
     _get_live_launched_pid,
@@ -28,7 +27,6 @@ from server.state import (
     HANDOFF_POLL_SEC,
     MAX_REMEDIATION_PASSES,
     MIN_REMEDIATION_PASSES,
-    OVERSEER_HEARTBEAT_SEC,
     POST_EXEC_AUTO_START_STAGES,
     PR_CACHE_TTL_SEC,
     PRIMARY_AUTO_START_STAGES,
@@ -130,14 +128,7 @@ def get_stage_remediation_passes(stage_id: str) -> int:
 
 
 def _remediation_pass_child_env(stage_id: str | None = None) -> dict[str, str]:
-    env = _clean_pi_child_env()
-    design_passes = get_stage_remediation_passes("REVIEW-DESIGN")
-    art_passes = get_stage_remediation_passes("REVIEW-ART")
-    env["WORKFLOW_REVIEW_DESIGN_REMEDIATION_PASSES"] = str(design_passes)
-    env["WORKFLOW_REVIEW_ART_REMEDIATION_PASSES"] = str(art_passes)
-    if stage_id in REVIEW_REMEDIATION_PASS_STAGES:
-        env["WORKFLOW_STAGE_REMEDIATION_PASSES"] = str(get_stage_remediation_passes(stage_id))
-    return env
+    return _clean_pi_child_env()
 
 
 def get_automation_snapshot() -> dict[str, Any]:
@@ -602,7 +593,7 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
 
 
 def _automation_watcher_loop(config: MonitorConfig, stop_event: threading.Event) -> None:
-    """Decoupled background loops: fast 5s local handoffs + overseer never stall behind 30s GitHub `gh` polls."""
+    """Decoupled background loops: fast 5s local handoffs never stall behind 30s GitHub `gh` polls."""
 
     def _pr_poll_worker() -> None:
         last_pr_poll = 0.0
@@ -632,20 +623,12 @@ def _automation_watcher_loop(config: MonitorConfig, stop_event: threading.Event)
     pr_thread = threading.Thread(target=_pr_poll_worker, name="automation-pr-poller", daemon=True)
     pr_thread.start()
 
-    last_overseer_hb = 0.0
     try:
         while not stop_event.wait(srv_attr("HANDOFF_POLL_SEC", HANDOFF_POLL_SEC)):
-            now = time.monotonic()
             try:
                 srv_attr("check_and_auto_start_handoffs", check_and_auto_start_handoffs)(config)
             except Exception as exc:
                 print(f"[watcher] handoff check error: {exc}", file=sys.stderr, flush=True)
-            if (now - last_overseer_hb) >= OVERSEER_HEARTBEAT_SEC:
-                last_overseer_hb = now
-                try:
-                    srv_attr("tick_overseer_watchers", tick_overseer_watchers)(config)
-                except Exception as exc:
-                    print(f"[watcher] overseer heartbeat error: {exc}", file=sys.stderr, flush=True)
     finally:
         pr_thread.join(timeout=1.5)
 

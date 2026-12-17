@@ -653,26 +653,7 @@ _PLAN_UPLOAD_ACTIVE: dict[str, dict[str, Any]] = {}
 PLAN_UPLOAD_MAX_BYTES = 1024 * 1024
 PLAN_UPLOAD_TIMEOUT_SEC = 1800.0
 
-_OVERSEER_LOCK = threading.RLock()
-_OVERSEER_ACTIVE: dict[tuple[str, str], dict[str, Any]] = {}
-_OVERSEER_READY_SINCE: dict[tuple[str, str, str], float] = {}
-_OVERSEER_FAILED_SINCE: dict[tuple[str, str, str], float] = {}
-_OVERSEER_PR_MERGE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
-_OVERSEER_HB_FLUSH_TS: dict[tuple[str, str], float] = {}
 _SERVER_BASE_URL: str = ""
-OVERSEER_HEARTBEAT_SEC = 15.0
-OVERSEER_HB_DISK_FLUSH_SEC = 60.0
-OVERSEER_ANOMALY_COOLDOWN_SEC = 180.0
-OVERSEER_WARNING_COOLDOWN_SEC = 1800.0
-OVERSEER_CRITICAL_COOLDOWN_SEC = 300.0
-OVERSEER_ORCH_RETRY_GRACE_SEC = 45.0
-OVERSEER_HANDOFF_GRACE_SEC = 60.0
-OVERSEER_STALL_IDLE_SEC = 900.0
-OVERSEER_PERIODIC_CHECK_SEC = 0.0
-OVERSEER_TURN_TIMEOUT_SEC = 900.0
-OVERSEER_SESSION_MAX_TURNS = 6
-OVERSEER_SESSION_MAX_BYTES = 192 * 1024
-OVERSEER_PR_MERGE_CACHE_TTL_SEC = 20.0
 
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, tuple[Any, ...], dict[str, Any]] | None = None
@@ -707,47 +688,37 @@ PIPELINE_ROLE_ALIASES: dict[str, str] = {
     "cold reviewer": "architect-cold-review",
     "cold-reviewer": "architect-cold-review",
     "orchestrator": "orchestrator",
+    "planner": "planner",
+    "lead planner": "planner",
+    "lead-planner": "planner",
     "implementer": "implementer",
     "technical artist": "technical-artist",
     "technical-artist": "technical-artist",
-    "character artist": "character-artist",
-    "character-artist": "character-artist",
-    "designer": "designer",
+    "character artist": "technical-artist",
+    "character-artist": "technical-artist",
+    "designer": "art-reviewer",
     "art reviewer": "art-reviewer",
     "art-reviewer": "art-reviewer",
-    "art auditor": "art-auditor",
-    "art-auditor": "art-auditor",
-    "performance auditor": "performance-auditor",
-    "performance-auditor": "performance-auditor",
-    "perf auditor": "performance-auditor",
-    "perf-auditor": "performance-auditor",
+    "art auditor": "art-reviewer",
+    "art-auditor": "art-reviewer",
+    "performance auditor": "code-reviewer",
+    "performance-auditor": "code-reviewer",
+    "perf auditor": "code-reviewer",
+    "perf-auditor": "code-reviewer",
     "code reviewer": "code-reviewer",
     "code-reviewer": "code-reviewer",
-    "overseer": "overseer",
-    "pipeline overseer": "overseer",
-    "pipeline-overseer": "overseer",
-    "pipeline supervisor": "overseer",
-    "pipeline-supervisor": "overseer",
-    "overseer remediator": "overseer-remediator",
-    "overseer-remediator": "overseer-remediator",
-    "remediator": "overseer-remediator",
 }
 FALLBACK_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
-    "product-manager": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "pm-cold-review": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "software-architect": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "architect-cold-review": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "planner": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "implementer": {"provider": "antigravity", "model": "gemini-4-hydrogen", "thinking": "high"},
     "technical-artist": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
-    "character-artist": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "designer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
     "art-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "art-auditor": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "performance-auditor": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "code-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "overseer": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "low"},
-    "overseer-remediator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    # Compatibility defaults for existing per-stage UI overrides
+    "product-manager": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "software-architect": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "designer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
 }
 
 DEFAULT_ORCH_REL_CANDIDATES: tuple[str, ...] = (

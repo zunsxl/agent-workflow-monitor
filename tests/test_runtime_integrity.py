@@ -66,7 +66,7 @@ class RuntimeIntegrity(unittest.TestCase):
     def test_worker_receives_run_pinned_packet_and_fresh_attempts(self):
         text = "packet\n" + "π" * 90000 + "\nverification map\n"
         argv = ["launch", *self.args, "--ticket", "REM0-TA", "--mode", "qg-fix", "--role", "implementer",
-                "--runtime", "agy", "--spec", "test.md", "--worktree", str(self.worker), "--base-sha", "abcdef0",
+                "--runtime", "pi-profile", "--spec", "test.md", "--worktree", str(self.worker), "--base-sha", "abcdef0",
                 "--parent-id", "REM0-IMP", "--downstream-owner", "ARCH-009"]
         with (
             mock.patch.object(dispatch, "_preflight_launch_guards"),
@@ -106,7 +106,7 @@ class RuntimeIntegrity(unittest.TestCase):
         args = dispatch.argparse.ArgumentParser()
         dispatch._add_launch_parser(args.add_subparsers())
         parsed = args.parse_args(["launch", *self.args, "--ticket", "REM0-TA", "--mode", "qg-fix", "--role", "implementer",
-                                  "--runtime", "agy", "--spec", "test.md", "--worktree", str(self.worker), "--base-sha", "abcdef0"])
+                                  "--runtime", "pi-profile", "--spec", "test.md", "--worktree", str(self.worker), "--base-sha", "abcdef0"])
         ctx = dispatch._resolve_launch_context(parsed, self.repo)
         ctx.brief_sha256 = hashlib.sha256(b"packet").hexdigest()
         marker = self.runtime / "active/REM0-TA.exit.json"

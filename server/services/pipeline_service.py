@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 from server.services.models_service import get_role_defaults
-from server.services.overseer_service import wake_overseer
 from server.services.projects_service import get_worktrees, is_git_repo, resolve_orch_dir
 from server.state import (
     EXIT_FOOTER_RE,
@@ -348,6 +347,8 @@ def start_pipeline_run(
             cmd.extend(["--head-sha", head_sha])
         if skip_architect:
             cmd.append("--skip-architect")
+        if (os.environ.get("WORKFLOW_DETERMINISTIC_WAVES") or "1").strip().lower() not in ("0", "false", "no", "off"):
+            cmd.append("--wave-controller")
 
         runner_log = ver_dir / "pipeline-runner.log"
         with runner_log.open("a", encoding="utf-8") as fh:
@@ -362,19 +363,6 @@ def start_pipeline_run(
                 **_popen_session_kwargs(),
             )
         _register_launched_proc(orch_dir, version, "__PIPELINE__", proc, project_dir=project_dir)
-
-    try:
-        wake_overseer(
-            project_id=project_id or project_dir.name,
-            project_dir=project_dir,
-            orch_dir=orch_dir,
-            version=version,
-            pr_number=pr_number,
-            branch=branch or f"{version}-spec",
-            reason="product_manager_pr_grab",
-        )
-    except Exception:
-        pass
 
     _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
     return HTTPStatus.OK, {
@@ -548,10 +536,6 @@ def _live_role_keys_for_version(orch_dir: Path, version: str) -> set[str]:
                 rk = PIPELINE_ROLE_ALIASES.get(str(entry.get("role") or "").strip().lower())
                 if rk:
                     live_roles.add(rk)
-    ov_st = safe_read_json(orch_dir / version / "overseer" / "state.json")
-    if isinstance(ov_st, dict) and str(ov_st.get("status") or "").lower() in ("awake", "intervening"):
-        live_roles.add("overseer")
-        live_roles.add("overseer-remediator")
     return live_roles
 
 
@@ -1549,19 +1533,6 @@ def run_stage_action(
                 **_popen_session_kwargs(),
             )
         _register_launched_proc(orch_dir, version, stage_id, proc, role=role, project_dir=project_dir)
-    if stage_id == "PRODUCT-MANAGER" and action in ("start", "resume"):
-        try:
-            wake_overseer(
-                project_id=project_id or project_dir.name,
-                project_dir=project_dir,
-                orch_dir=orch_dir,
-                version=version,
-                pr_number=pr_number,
-                branch=branch or f"{version}-spec",
-                reason="product_manager_stage_start",
-            )
-        except Exception:
-            pass
     _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
     return HTTPStatus.OK, {
         "ok": True,

@@ -713,46 +713,18 @@ class TestSecurityAndTransport(unittest.TestCase):
             self.assertEqual(s_pr, 200)
             self.assertEqual(json.loads(b_pr.decode("utf-8"))["prs"], [])
 
-        # POST /api/overseer/action: sleep, check, stop, reset + invalid 400
-        for action in ("sleep", "stop", "reset"):
+        # Retired Overseer routes must cleanly return 404 (replaced by deterministic watchdog + Python spine)
+        s_ov_get, _, _ = self._request("GET", f"/api/overseer?project={self.project_id}&version=v0.2.0")
+        self.assertEqual(s_ov_get, 404)
+        for action in ("sleep", "stop", "reset", "check"):
             with self.subTest(overseer_action=action):
-                s_ov, _, b_ov = self._request(
+                s_ov, _, _ = self._request(
                     "POST",
                     "/api/overseer/action",
                     body={"project": self.project_id, "version": "v0.2.0", "action": action},
                     csrf=True,
                 )
-                self.assertEqual(s_ov, 200, f"Overseer {action} failed: {b_ov!r}")
-
-        with mock.patch.object(
-            server,
-            "trigger_overseer_turn",
-            return_value=(HTTPStatus.OK, {"ok": True, "triggered": True}),
-            create=True,
-        ):
-            s_chk, _, b_chk = self._request(
-                "POST",
-                "/api/overseer/action",
-                body={"project": self.project_id, "version": "v0.2.0", "action": "check"},
-                csrf=True,
-            )
-            self.assertEqual(s_chk, 200, f"Overseer check failed: {b_chk!r}")
-
-        s_inv, _, _ = self._request(
-            "POST",
-            "/api/overseer/action",
-            body={"project": self.project_id, "version": "v0.2.0", "action": "invalid-action"},
-            csrf=True,
-        )
-        self.assertEqual(s_inv, 400)
-
-        s_bad_ver, _, _ = self._request(
-            "POST",
-            "/api/overseer/action",
-            body={"project": self.project_id, "version": "../../evil", "action": "sleep"},
-            csrf=True,
-        )
-        self.assertEqual(s_bad_ver, 400)
+                self.assertEqual(s_ov, 404)
 
 
 class TestOrchestratorAndToolSecurity(unittest.TestCase):

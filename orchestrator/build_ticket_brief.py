@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import asdict, dataclass, field
@@ -496,6 +497,8 @@ def _select_overview_sections(
 
     anchor_set = {re.sub(r"-+", "-", a.lower()) for a in anchors}
     matched: list[str] = []
+    # Always preserve §1 / scope-boundary / prohibition subsections so global ticket guardrails are never silently dropped.
+    boundary_re = re.compile(r"^(?:1(?:\.0)?\b|.*(?:scope|boundar|prohibition|invariant|ownership|baseline))", re.I)
     for sec in overview_secs:
         title_s = sec.title.strip()
         sec_minor = re.match(r"^(\d+\.\d+)\b", title_s)
@@ -504,11 +507,13 @@ def _select_overview_sections(
             sec_minor.group(1) in minor_nums or sec_minor.group(1).split(".")[0] in major_nums
         )
         major_hit = sec_major is not None and sec_major.group(1) in major_nums
+        boundary_hit = bool(boundary_re.search(title_s))
         if (
             sec.slug in anchor_set
             or any(a in sec.slug for a in anchor_set)
             or minor_hit
             or major_hit
+            or boundary_hit
         ):
             matched.append(sec.body)
     return matched if matched else [s.body for s in overview_secs]
@@ -591,15 +596,11 @@ def _filter_table_lines_by_ids(section_body: str, wanted_ids: set[str]) -> str:
     if not wanted_ids:
         return ""
     lines = section_body.splitlines()
-    headings: list[str] = []
+    preserved_prose: list[str] = []
     table_outputs: list[list[str]] = []
     idx = 0
     while idx < len(lines):
         line = lines[idx]
-        if line.startswith("#"):
-            headings.append(line)
-            idx += 1
-            continue
         if line.strip().startswith("|") and idx + 1 < len(lines) and _MD_TABLE_SEP_RE.match(lines[idx + 1].strip()):
             header_line = line
             sep_line = lines[idx + 1]
@@ -616,10 +617,15 @@ def _filter_table_lines_by_ids(section_body: str, wanted_ids: set[str]) -> str:
             if matched_table_rows:
                 table_outputs.append([header_line, sep_line, *matched_table_rows])
             continue
+        # Preserve section headings AND contract prose/bullets (e.g. Part 1/Part 2 rules) so rules are never silently stripped.
+        if line.strip() or (preserved_prose and preserved_prose[-1] != ""):
+            preserved_prose.append(line)
         idx += 1
     if not table_outputs:
         return ""
-    out: list[str] = list(headings)
+    while preserved_prose and not preserved_prose[-1].strip():
+        preserved_prose.pop()
+    out: list[str] = list(preserved_prose)
     for t_idx, tbl in enumerate(table_outputs):
         if t_idx > 0 or out:
             out.append("")
@@ -753,6 +759,22 @@ def _slice_product_spec_for_review(product_spec_path: Path, repo_root: Path) -> 
     return "\n\n".join(chunks) if kept_any else text
 
 
+MAX_BRIEF_BYTES = max(16_384, int(os.environ.get("WORKFLOW_MAX_BRIEF_BYTES") or 196_608))
+
+
+def _enforce_brief_byte_cap(text: str, max_bytes: int = MAX_BRIEF_BYTES) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    notice = (
+        f"\n\n> [BRIEF TRUNCATED at {max_bytes} bytes from {len(encoded)} bytes to enforce context hygiene. "
+        "Consult the canonical source spec file on disk for omitted trailing sections.]\n"
+    )
+    budget = max(4096, max_bytes - len(notice.encode("utf-8")))
+    clipped = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return clipped + notice
+
+
 def build_ticket_brief_markdown(
     repo_root: Path,
     tech_spec_path: Path,
@@ -816,7 +838,7 @@ def build_ticket_brief_markdown(
         parts.extend(["", "## Linked Art Delivery Contracts", *art_blocks])
     if test_blocks:
         parts.extend(["", "## Linked Test Plan & Verification Map", *test_blocks])
-    return "\n".join(p for p in parts if p is not None).strip() + "\n"
+    return _enforce_brief_byte_cap("\n".join(p for p in parts if p is not None).strip() + "\n")
 
 
 def build_review_brief_markdown(
@@ -894,7 +916,7 @@ def build_review_brief_markdown(
             parts.extend(["", "## Test Plan Protocols", *test_prose])
         if pt_secs:
             parts.extend(["", "## Automated Playtest Capture Scenarios", *pt_secs])
-    return "\n".join(parts).strip() + "\n"
+    return _enforce_brief_byte_cap("\n".join(parts).strip() + "\n")
 
 
 def build_remediation_brief_markdown(

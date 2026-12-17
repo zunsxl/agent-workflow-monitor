@@ -129,6 +129,7 @@ def run_streaming_agent(
     provider: str,
     model: str,
     thinking: str,
+    prompt_stdin_text: str | None = None,
     on_spawn: Callable[[Any], None] | None = None,
     popen_fn: Any = subprocess.Popen,
 ) -> dict[str, Any]:
@@ -164,6 +165,8 @@ def run_streaming_agent(
     detected_error_reason = ""
     detected_truncated = False
     last_flush_mono = 0.0
+    prev_call_ctx_tokens = 0
+    prev_cumulative_total = 0
 
     def _flush_usage(*, force: bool = False) -> None:
         nonlocal last_flush_mono
@@ -187,137 +190,164 @@ def run_streaming_agent(
     child_env.setdefault("PYTHONUTF8", "1")
     child_env.setdefault("PYTHONIOENCODING", "utf-8")
     spawn_cmd = _resolve_windows_shebang_cmd(cmd, child_env) if use_pipe else cmd
-    with log_path.open("a", encoding="utf-8", buffering=1) as log_fh:
-        proc = popen_fn(
-            spawn_cmd,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if use_pipe else log_fh,
-            stderr=subprocess.STDOUT,
-            env=child_env,
-            start_new_session=True,
-        )
-        if on_spawn is not None:
-            on_spawn(proc)
+    stdin_fh = None
+    try:
+        if prompt_stdin_text is not None and use_pipe:
+            import tempfile
 
-        if use_pipe and getattr(proc, "stdout", None) is not None:
-            with proc.stdout as pipe_out:
-                while True:
-                    raw_line = pipe_out.readline()
-                    if not raw_line:
-                        break
-                    line_str = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                    if not line_str:
-                        continue
+            stdin_fh = tempfile.TemporaryFile(mode="w+b")
+            stdin_fh.write(prompt_stdin_text.encode("utf-8"))
+            stdin_fh.seek(0)
+        with log_path.open("a", encoding="utf-8", buffering=1) as log_fh:
+            proc = popen_fn(
+                spawn_cmd,
+                cwd=str(cwd),
+                stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE if use_pipe else log_fh,
+                stderr=subprocess.STDOUT,
+                env=child_env,
+                start_new_session=True,
+            )
+            if on_spawn is not None:
+                on_spawn(proc)
 
-                    parsed: dict[str, Any] | None = None
-                    if line_str.startswith("{") and line_str.endswith("}"):
-                        try:
-                            obj = json.loads(line_str)
-                            if isinstance(obj, dict) and isinstance(obj.get("type"), str):
-                                parsed = obj
-                        except json.JSONDecodeError:
-                            parsed = None
+            if use_pipe and getattr(proc, "stdout", None) is not None:
+                with proc.stdout as pipe_out:
+                    while True:
+                        raw_line = pipe_out.readline()
+                        if not raw_line:
+                            break
+                        line_str = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if not line_str:
+                            continue
 
-                    if parsed is None:
-                        log_fh.write(line_str + "\n")
-                        if MEDIA_BUDGET_RE.search(line_str):
-                            detected_error_reason = "media_budget_exceeded"
-                        elif EXECUTOR_ERROR_RE.search(line_str) and not detected_error_reason:
-                            detected_error_reason = "executor_error"
-                        if TRUNCATION_RE.search(line_str):
-                            detected_truncated = True
-                        continue
+                        parsed: dict[str, Any] | None = None
+                        if line_str.startswith("{") and line_str.endswith("}"):
+                            try:
+                                obj = json.loads(line_str)
+                                if isinstance(obj, dict) and isinstance(obj.get("type"), str):
+                                    parsed = obj
+                            except json.JSONDecodeError:
+                                parsed = None
 
-                    saw_json_events = True
-                    ev_type = parsed["type"]
-
-                    if ev_type == "turn_start":
-                        usage_rec["turns"] += 1
-                        _flush_usage(force=False)
-                    elif ev_type == "tool_execution_start":
-                        usage_rec["tool_calls"] += 1
-                        tname = str(parsed.get("toolName") or "tool")
-                        brief_arg = _summarize_tool_args(tname, parsed.get("args"))
-                        log_fh.write(f"[turn {usage_rec['turns']}] tool={tname}" + (f" {brief_arg}" if brief_arg else "") + "\n")
-                        _flush_usage(force=False)
-                    elif ev_type == "message_end":
-                        msg = parsed.get("message")
-                        if isinstance(msg, dict) and msg.get("role") == "assistant":
-                            u = msg.get("usage")
-                            if isinstance(u, dict):
-                                inp = int(u.get("input") or 0)
-                                out = int(u.get("output") or 0)
-                                cr = int(u.get("cacheRead") or 0)
-                                cw = int(u.get("cacheWrite") or 0)
-                                reas = int(u.get("reasoning") or 0)
-                                tot = int(u.get("totalTokens") or (inp + out + cr + cw))
-                                cost_obj = u.get("cost")
-                                cost = (
-                                    float(cost_obj.get("total") or 0.0)
-                                    if isinstance(cost_obj, dict)
-                                    else float(cost_obj or 0.0)
-                                )
-                                ctx_size = inp + cr + cw
-                                usage_rec["input"] += inp
-                                usage_rec["output"] += out
-                                usage_rec["cache_read"] += cr
-                                usage_rec["cache_write"] += cw
-                                usage_rec["reasoning"] += reas
-                                usage_rec["total_tokens"] += tot
-                                usage_rec["cost_usd"] = round(float(usage_rec["cost_usd"]) + cost, 6)
-                                usage_rec["calls"] += 1
-                                if ctx_size > usage_rec["max_context_tokens"]:
-                                    usage_rec["max_context_tokens"] = ctx_size
-                            if msg.get("provider"):
-                                usage_rec["provider"] = str(msg["provider"])
-                            if msg.get("model"):
-                                usage_rec["model"] = str(msg["model"])
-                            sr = str(msg.get("stopReason") or "")
-                            if sr:
-                                usage_rec["stop_reason"] = sr
-                            err_msg = str(msg.get("errorMessage") or "")
-                            if err_msg:
-                                usage_rec["error_message"] = err_msg[:400]
-                                log_fh.write(f"[agent error] {err_msg}\n")
-                                if MEDIA_BUDGET_RE.search(err_msg):
-                                    detected_error_reason = "media_budget_exceeded"
-                                elif not detected_error_reason:
-                                    detected_error_reason = "executor_error"
-                            if sr == "length":
+                        if parsed is None:
+                            log_fh.write(line_str + "\n")
+                            if MEDIA_BUDGET_RE.search(line_str):
+                                detected_error_reason = "media_budget_exceeded"
+                            elif EXECUTOR_ERROR_RE.search(line_str) and not detected_error_reason:
+                                detected_error_reason = "executor_error"
+                            if TRUNCATION_RE.search(line_str):
                                 detected_truncated = True
-                            txt = _extract_assistant_text(msg).strip()
-                            if txt:
-                                last_assistant_text = txt
-                                if MEDIA_BUDGET_RE.search(txt):
-                                    detected_error_reason = "media_budget_exceeded"
-                                elif EXECUTOR_ERROR_RE.search(txt) and not detected_error_reason:
-                                    detected_error_reason = "executor_error"
-                            _flush_usage(force=True)
-                    elif ev_type == "agent_settled" and parsed.get("aborted"):
-                        if not detected_error_reason:
-                            detected_error_reason = "aborted"
+                            continue
 
-        raw_rc = proc.wait()
+                        saw_json_events = True
+                        ev_type = parsed["type"]
 
-        if saw_json_events and last_assistant_text:
-            log_fh.write("\n" + last_assistant_text + "\n")
+                        if ev_type == "turn_start":
+                            usage_rec["turns"] += 1
+                            _flush_usage(force=False)
+                        elif ev_type == "tool_execution_start":
+                            usage_rec["tool_calls"] += 1
+                            tname = str(parsed.get("toolName") or "tool")
+                            brief_arg = _summarize_tool_args(tname, parsed.get("args"))
+                            log_fh.write(f"[turn {usage_rec['turns']}] tool={tname}" + (f" {brief_arg}" if brief_arg else "") + "\n")
+                            _flush_usage(force=False)
+                        elif ev_type == "message_end":
+                            msg = parsed.get("message")
+                            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                                u = msg.get("usage")
+                                if isinstance(u, dict):
+                                    inp = int(u.get("input") or 0)
+                                    out = int(u.get("output") or 0)
+                                    cr = int(u.get("cacheRead") or 0)
+                                    cw = int(u.get("cacheWrite") or 0)
+                                    reas = int(u.get("reasoning") or 0)
+                                    tot = int(u.get("totalTokens") or (inp + out + cr + cw))
+                                    cost_obj = u.get("cost")
+                                    cost = (
+                                        float(cost_obj.get("total") or 0.0)
+                                        if isinstance(cost_obj, dict)
+                                        else float(cost_obj or 0.0)
+                                    )
+                                    # Compute true single-turn context window size, never cumulative session total.
+                                    # Some ACP providers emit an aggregate session summary on final message_end where
+                                    # (inp + cr + cw) equals cumulative multi-turn token sums (>1M across dozens of turns).
+                                    raw_ctx = inp + cr + cw
+                                    turns_so_far = max(1, int(usage_rec["turns"] or usage_rec["calls"] + 1))
+                                    if usage_rec["calls"] == 0 and turns_so_far > 1 and raw_ctx > 1_000_000:
+                                        # Single summary event emitted at session end across many turns: estimate per-turn peak
+                                        per_turn_ctx = raw_ctx // turns_so_far
+                                    elif prev_call_ctx_tokens > 0 and raw_ctx > max(1_000_000, prev_cumulative_total):
+                                        per_turn_ctx = max(0, raw_ctx - prev_cumulative_total)
+                                    else:
+                                        per_turn_ctx = raw_ctx
+                                    prev_call_ctx_tokens = per_turn_ctx
+                                    prev_cumulative_total += tot
+                                    usage_rec["input"] += inp
+                                    usage_rec["output"] += out
+                                    usage_rec["cache_read"] += cr
+                                    usage_rec["cache_write"] += cw
+                                    usage_rec["reasoning"] += reas
+                                    usage_rec["total_tokens"] += tot
+                                    usage_rec["cost_usd"] = round(float(usage_rec["cost_usd"]) + cost, 6)
+                                    usage_rec["calls"] += 1
+                                    if per_turn_ctx > usage_rec["max_context_tokens"]:
+                                        usage_rec["max_context_tokens"] = per_turn_ctx
+                                if msg.get("provider"):
+                                    usage_rec["provider"] = str(msg["provider"])
+                                if msg.get("model"):
+                                    usage_rec["model"] = str(msg["model"])
+                                sr = str(msg.get("stopReason") or "")
+                                if sr:
+                                    usage_rec["stop_reason"] = sr
+                                err_msg = str(msg.get("errorMessage") or "")
+                                if err_msg:
+                                    usage_rec["error_message"] = err_msg[:400]
+                                    log_fh.write(f"[agent error] {err_msg}\n")
+                                    if MEDIA_BUDGET_RE.search(err_msg):
+                                        detected_error_reason = "media_budget_exceeded"
+                                    elif not detected_error_reason:
+                                        detected_error_reason = "executor_error"
+                                if sr == "length":
+                                    detected_truncated = True
+                                txt = _extract_assistant_text(msg).strip()
+                                if txt:
+                                    last_assistant_text = txt
+                                    if MEDIA_BUDGET_RE.search(txt):
+                                        detected_error_reason = "media_budget_exceeded"
+                                    elif EXECUTOR_ERROR_RE.search(txt) and not detected_error_reason:
+                                        detected_error_reason = "executor_error"
+                                _flush_usage(force=True)
+                        elif ev_type == "agent_settled" and parsed.get("aborted"):
+                            if not detected_error_reason:
+                                detected_error_reason = "aborted"
 
-        # Promote silent rc=0 fatal executor/media/truncation failures to non-zero exit codes
-        rc = raw_rc
-        exit_reason = ""
-        if detected_error_reason and (raw_rc != 0 or usage_rec["stop_reason"] in ("error", "aborted", "") or not last_assistant_text):
-            exit_reason = detected_error_reason
-            if rc == 0:
-                rc = 1
-        elif detected_truncated and (raw_rc != 0 or usage_rec["stop_reason"] == "length"):
-            exit_reason = "output_token_limit"
-            if rc == 0 and usage_rec["stop_reason"] == "length":
-                rc = 1
+            raw_rc = proc.wait()
 
-        done = _utc_now()
-        log_fh.write(f"\n=== ORCHESTRATOR CHILD EXIT code={rc} utc={done} ===\n")
-        log_fh.flush()
+            if saw_json_events and last_assistant_text:
+                log_fh.write("\n" + last_assistant_text + "\n")
+
+            # Promote silent rc=0 fatal executor/media/truncation failures to non-zero exit codes
+            rc = raw_rc
+            exit_reason = ""
+            if detected_error_reason and (raw_rc != 0 or usage_rec["stop_reason"] in ("error", "aborted", "") or not last_assistant_text):
+                exit_reason = detected_error_reason
+                if rc == 0:
+                    rc = 1
+            elif detected_truncated and (raw_rc != 0 or usage_rec["stop_reason"] == "length"):
+                exit_reason = "output_token_limit"
+                if rc == 0 and usage_rec["stop_reason"] == "length":
+                    rc = 1
+
+            done = _utc_now()
+            log_fh.write(f"\n=== ORCHESTRATOR CHILD EXIT code={rc} utc={done} ===\n")
+            log_fh.flush()
+    finally:
+        if stdin_fh is not None:
+            try:
+                stdin_fh.close()
+            except OSError:
+                pass
 
     usage_rec["exit_code"] = rc
     usage_rec["exit_reason"] = exit_reason
@@ -354,7 +384,29 @@ def _cli_main(argv: list[str]) -> int:
     attempt = int(argv[10])
     provider, model, thinking = argv[11], argv[12], argv[13]
     prompt = prompt_file.read_text(encoding="utf-8")
-    cmd = [prompt if a == "__PROMPT_PLACEHOLDER__" else a for a in argv[14:]]
+    raw_cmd = list(argv[14:])
+    use_stdin_prompt = "__PROMPT_STDIN__" in raw_cmd or (
+        os.name == "nt" and len(prompt.encode("utf-8")) > 20_000 and "__PROMPT_PLACEHOLDER__" in raw_cmd
+    )
+    if use_stdin_prompt:
+        # Remove `-- __PROMPT_PLACEHOLDER__` / `__PROMPT_STDIN__` and pipe prompt cleanly over stdin
+        cleaned: list[str] = []
+        skip_next = False
+        for idx, tok in enumerate(raw_cmd):
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "--" and idx + 1 < len(raw_cmd) and raw_cmd[idx + 1] in ("__PROMPT_PLACEHOLDER__", "__PROMPT_STDIN__"):
+                skip_next = True
+                continue
+            if tok in ("__PROMPT_PLACEHOLDER__", "__PROMPT_STDIN__"):
+                continue
+            cleaned.append(tok)
+        cmd = cleaned
+        prompt_stdin_text: str | None = prompt
+    else:
+        cmd = [prompt if a == "__PROMPT_PLACEHOLDER__" else a for a in raw_cmd]
+        prompt_stdin_text = None
 
     received = ""
     if packet:
@@ -386,6 +438,7 @@ def _cli_main(argv: list[str]) -> int:
             provider=provider,
             model=model,
             thinking=thinking,
+            prompt_stdin_text=prompt_stdin_text,
         )
         rc = int(res["exit_code"])
         done = str(res["completed_utc"])

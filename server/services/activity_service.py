@@ -282,65 +282,17 @@ def build_pipeline_activity_summary(
             "log_rel_path": latest_run.get("rel_path") or "",
         })
 
-    # 2. Translate Overseer state into plain English
-    ov_status = str(overseer.get("status") or "sleeping")
-    ov_busy = bool(overseer.get("busy"))
-    ov_pid = int(overseer["pid"]) if str(overseer.get("pid")).isdigit() else 0
-    ov_trigger = str(overseer.get("active_trigger") or "")
-    ov_elapsed = _humanize_duration(overseer.get("elapsed_sec")) if ov_busy else ""
-    ov_steps = _collect_descendant_activities({ov_pid} if ov_pid else set(), rows, is_overseer=True) if ov_busy else []
-
-    trigger_map = {
-        "anomaly:watchdog_alert": "a watchdog alert",
-        "anomaly:stage_failed": "a failed pipeline stage",
-        "anomaly:failed_stage": "a failed pipeline stage",
-        "anomaly:stage_truncated": "a truncated agent output",
-        "anomaly:truncated_output": "a truncated agent output",
-        "anomaly:stalled_stage": "a stalled stage",
-        "anomaly:missed_handoff": "a missed stage handoff",
-        "anomaly:dead_pid": "a dead worker process",
-        "anomaly:watchdog_unhealthy": "an unhealthy watchdog daemon",
-        "anomaly:release_waiting_merge": "a completed release awaiting PR merge",
-        "manual_check": "a manual check request",
-        "periodic_health_check": "a scheduled health check-in",
-        "periodic_checkin": "a scheduled health check-in",
-    }
-    trigger_human = trigger_map.get(ov_trigger, ov_trigger.replace("_", " ") if ov_trigger else "")
-
-    is_read_only_inspection = bool(ov_steps) and all(s["category"] == "inspect" for s in ov_steps)
-    if ov_busy:
-        ov_summary = f"Current turn: {trigger_human or 'trigger unknown'} ({ov_elapsed or 'just started'}). "
-        changes = [s for s in ov_steps if s["category"] in ("git", "dispatch", "sync")]
-        if changes:
-            ov_badge = "Intervening"
-            ov_summary += changes[0]["summary"]
-        elif is_read_only_inspection:
-            ov_badge = "Inspecting (read-only)"
-            ov_summary += "Only inspection commands observed in this snapshot."
-        else:
-            ov_badge = "Activity unknown"
-            ov_summary += "Current activity cannot be determined from the process snapshot."
-    elif ov_status == "awake":
-        ov_badge = "Watching (idle)"
-        ov_summary = "Awake and monitoring the pipeline at zero token cost; will only run a turn if an anomaly occurs."
-    else:
-        ov_badge = "Sleeping"
-        ov_summary = "Asleep — not actively monitoring this run."
-
-    ov_findings = str(overseer.get("last_summary") or "").strip()
-    if ov_findings.startswith("(Overseer exited with code -9"):
-        ov_findings = ""
-
+    # 2. Overseer retired in favor of deterministic watchdog + Python spine
     overseer_info = {
-        "status": ov_status,
-        "busy": ov_busy,
-        "badge": ov_badge,
-        "summary": ov_summary,
-        "trigger_human": trigger_human,
-        "is_read_only_inspection": is_read_only_inspection,
-        "current_steps": ov_steps[:6],
-        "last_findings": ov_findings[:320],
-        "log_rel_path": str(overseer.get("log_rel_path") or ""),
+        "status": "retired",
+        "busy": False,
+        "badge": "Retired (Deterministic Watchdog)",
+        "summary": "Overseer agent retired; deterministic watchdog and Python pipeline enforce health and retries.",
+        "trigger_human": "",
+        "is_read_only_inspection": False,
+        "current_steps": [],
+        "last_findings": "",
+        "log_rel_path": "",
     }
 
     # 3. Progress & Up Next

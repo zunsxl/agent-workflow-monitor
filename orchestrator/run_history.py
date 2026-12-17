@@ -131,17 +131,24 @@ def _scan_review_log_bounded(log_path: Path) -> tuple[bool, list[str], bool]:
     has_remaining_findings = False
     last_non_empty = ""
 
+    in_fence = False
     with log_path.open("rb") as fh:
         if size > _REVIEW_LOG_MAX_SCAN_BYTES:
             fh.seek(size - _REVIEW_LOG_MAX_SCAN_BYTES)
             # Discard partial first line after mid-file seek
             fh.readline()
         for raw_line in fh:
-            line = raw_line.decode("utf-8", errors="replace").replace("*", "").replace("`", "")
-            stripped = line.strip()
-            if not stripped:
+            raw_str = raw_line.decode("utf-8", errors="replace")
+            raw_stripped = raw_str.strip()
+            if not raw_stripped:
                 continue
-            last_non_empty = stripped
+            last_non_empty = raw_stripped.replace("*", "").replace("`", "")
+            if raw_stripped.startswith("```") or raw_stripped.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            line = raw_str.replace("*", "").replace("`", "")
             if _REMAINING_FINDINGS_RE.search(line):
                 has_remaining_findings = True
             m = _VERDICT_LABELED_RE.match(line)
@@ -165,7 +172,6 @@ def check_review_chain(directory: Path, sha: str, *, release: bool) -> None:
     v = directory.name
     required = {
         "STAGE1-GATES": ["STAGE1-GATES", f"STAGE1-GATES-{v}", f"QUALITY-GATES-{v}"],
-        "REVIEW-DESIGN": ["REVIEW-DESIGN", f"DESIGN-REVIEW-{v}", f"REVIEW-DESIGN-{v}"],
         "REVIEW-ART": ["REVIEW-ART", f"ART-REVIEW-{v}", f"REVIEW-ART-{v}"],
     }
     if release:

@@ -74,8 +74,8 @@ def _collect_audit_fs_metadata(project_dir: Path, orch_dir: Path | None) -> dict
     """Cached filesystem/git probe for audit pipeline metadata (avoids per-poll git & rglob overhead)."""
     prof = get_project_profile(project_dir)
     perf_rel = str((prof.get("build") or {}).get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
-    has_perf_auditor = _project_role_available(project_dir, "performance-auditor")
-    has_art_auditor = _project_role_available(project_dir, "art-auditor")
+    has_perf_auditor = _project_role_available(project_dir, "code-reviewer") or _project_role_available(project_dir, "performance-auditor")
+    has_art_auditor = _project_role_available(project_dir, "art-reviewer") or _project_role_available(project_dir, "art-auditor")
     perf_script = (project_dir / perf_rel) if perf_rel else None
     has_perf_harness = bool(
         perf_script is not None
@@ -336,29 +336,29 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
             py = sys.executable
         cmd = [py, str(script), "--markdown"]
     elif kind == "perf-audit":
-        if not _project_role_available(project_dir, "performance-auditor"):
-            return HTTPStatus.BAD_REQUEST, {"error": "performance-auditor profile not enabled or available for this project."}
-        rcfg = role_defaults.get("performance-auditor") or FALLBACK_ROLE_DEFAULTS["performance-auditor"]
+        if not (_project_role_available(project_dir, "code-reviewer") or _project_role_available(project_dir, "performance-auditor")):
+            return HTTPStatus.BAD_REQUEST, {"error": "code-reviewer profile not enabled or available for this project."}
+        rcfg = role_defaults.get("code-reviewer") or role_defaults.get("performance-auditor") or FALLBACK_ROLE_DEFAULTS["code-reviewer"]
         built_cmd, eff_provider, err = _build_audit_agent_cmd(
-            "performance-auditor",
+            "code-reviewer",
             project_dir,
             rendered_dir,
             rcfg,
-            "Run Mode A read-only performance & MEDIUM tech-debt audit per {doc_ref} and open a PR with docs/perf_audit_findings_vX.Y.Z.md.",
+            "Run read-only performance & MEDIUM tech-debt audit per {doc_ref} and report findings for docs/perf_audit_findings_vX.Y.Z.md.",
         )
         if built_cmd is None:
             return HTTPStatus.BAD_REQUEST, {"error": err}
         cmd = built_cmd
     else:
-        if not _project_role_available(project_dir, "art-auditor"):
-            return HTTPStatus.BAD_REQUEST, {"error": "art-auditor profile not enabled or available for this project."}
-        rcfg = role_defaults.get("art-auditor") or FALLBACK_ROLE_DEFAULTS["art-auditor"]
+        if not (_project_role_available(project_dir, "art-reviewer") or _project_role_available(project_dir, "art-auditor")):
+            return HTTPStatus.BAD_REQUEST, {"error": "art-reviewer profile not enabled or available for this project."}
+        rcfg = role_defaults.get("art-reviewer") or role_defaults.get("art-auditor") or FALLBACK_ROLE_DEFAULTS["art-reviewer"]
         built_cmd, eff_provider, err = _build_audit_agent_cmd(
-            "art-auditor",
+            "art-reviewer",
             project_dir,
             rendered_dir,
             rcfg,
-            "Run read-only art & rendering pipeline audit per {doc_ref} and open a PR with docs/art_audit_findings_vX.Y.Z.md.",
+            "Run read-only art & rendering pipeline audit per {doc_ref} and report findings for docs/art_audit_findings_vX.Y.Z.md.",
         )
         if built_cmd is None:
             return HTTPStatus.BAD_REQUEST, {"error": err}

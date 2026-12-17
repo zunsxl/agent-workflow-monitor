@@ -43,13 +43,10 @@ if str(SCRIPT_DIR) not in sys.path:
 
 BUNDLED_SKILL = SCRIPT_DIR.parent / "skills" / "codex-persistent-exec"
 sys.path.insert(0, str(BUNDLED_SKILL / "scripts"))
+import agent_registry  # noqa: E402
 import codex_guard  # noqa: E402
 import platform_proc  # noqa: E402
-
-try:
-    import common as orch_common  # noqa: E402
-except Exception:  # pragma: no cover
-    orch_common = None
+import strict_baseline  # noqa: E402
 
 PIPELINE_ID = "persistence"
 PIPELINE_NAME = "Persistence"
@@ -701,8 +698,15 @@ def _extract_session_id_from_log(log_path: Path | None) -> str:
 
 
 def is_persistence_pr_title(title: str) -> bool:
-    """Return True if the pull request title contains the [PERSISTENT] marker."""
-    return PR_TITLE_MARKER.lower() in str(title or "").lower()
+    """Return True if the pull request title carries a pipeline activation marker
+    ([PERSISTENT], [PERSISTENCE], [AUTO-RELEASE], or [VERIFY] review-only mode)."""
+    low = str(title or "").lower()
+    if PR_TITLE_MARKER.lower() in low:
+        return True
+    for marker in (*strict_baseline.AUTO_RELEASE_MARKERS, *strict_baseline.VERIFY_ONLY_MARKERS):
+        if marker.lower() in low:
+            return True
+    return False
 
 
 def _format_active_pr_context(active_pr: dict[str, Any] | None) -> str:
@@ -921,6 +925,45 @@ def _git_branch_and_base(project_dir: Path, active_pr: dict[str, Any] | None = N
     return branch, base or "main"
 
 
+def _categorize_changed_files(files: list[str]) -> str:
+    """Format a complete categorized file manifest so large diffs never truncate scripts/code out of review context."""
+    if not files:
+        return ""
+    buckets: dict[str, list[str]] = {
+        "Code & Scripts": [],
+        "Art, Meshes & Textures": [],
+        "Engine Content (.uasset/.umap)": [],
+        "Config, Data & Docs": [],
+        "Other": [],
+    }
+    code_exts = (".py", ".cpp", ".h", ".hpp", ".c", ".cs", ".js", ".mjs", ".ts", ".sh", ".ps1", ".bat", ".hlsl", ".usf", ".ush")
+    cfg_exts = (".json", ".ini", ".toml", ".yaml", ".yml", ".md", ".txt", ".uproject", ".gitignore")
+    for f in files:
+        low = f.replace("\\", "/").lower()
+        if low.endswith((".uasset", ".umap")):
+            buckets["Engine Content (.uasset/.umap)"].append(f)
+        elif low.endswith(code_exts):
+            buckets["Code & Scripts"].append(f)
+        elif _touches_art_or_ui_files([f]):
+            buckets["Art, Meshes & Textures"].append(f)
+        elif low.endswith(cfg_exts) or os.path.basename(low) == "version":
+            buckets["Config, Data & Docs"].append(f)
+        else:
+            buckets["Other"].append(f)
+
+    lines: list[str] = [f"Categorized changed files ({len(files)} total):"]
+    for label, items in buckets.items():
+        if not items:
+            continue
+        cap = 120 if label == "Code & Scripts" else (40 if label != "Engine Content (.uasset/.umap)" else 20)
+        lines.append(f"- {label} ({len(items)}):")
+        for item in items[:cap]:
+            lines.append(f"  - {item}")
+        if len(items) > cap:
+            lines.append(f"  - ... (+{len(items) - cap} more {label.lower()} files)")
+    return "\n".join(lines)
+
+
 def _collect_git_change_context(project_dir: Path, base_branch: str, *, cur_branch: str = "") -> str:
     parts: list[str] = []
     try:
@@ -931,13 +974,18 @@ def _collect_git_change_context(project_dir: Path, base_branch: str, *, cur_bran
         if st:
             parts.append("Working tree status:\n" + st[:4000])
         if cur_branch and base_branch and cur_branch != base_branch and platform_proc.valid_git_ref(base_branch):
+            diff_files = _git_diff_files_from_base(project_dir, base_branch)
+            if diff_files:
+                parts.append(_categorize_changed_files(diff_files))
             stat_out = _run_cmd(
                 ["git", "-C", str(project_dir), "diff", "--stat", f"{base_branch}...HEAD", "--"],
                 cwd=project_dir,
                 timeout=20,
             ).stdout.strip()
             if stat_out:
-                parts.append(f"Diff stat ({base_branch}...HEAD):\n" + stat_out[:4000])
+                if len(stat_out) > 4000:
+                    stat_out = stat_out[:2500] + "\n... [middle truncated; see categorized list above] ...\n" + stat_out[-1200:]
+                parts.append(f"Diff stat ({base_branch}...HEAD):\n" + stat_out)
         else:
             log_out = _run_cmd(["git", "-C", str(project_dir), "log", "-n", "5", "--oneline"], cwd=project_dir, timeout=15).stdout.strip()
             if log_out:
@@ -1040,10 +1088,41 @@ def _quality_gate_fs_sig(project_dir: Path) -> tuple[Any, ...]:
     )
 
 
+def _resolve_project_python(project_dir: Path, profile: dict[str, Any] | None = None) -> str:
+    """Resolve the project's provisioned Python interpreter (supports project-profile.json build.python_venv, Windows & POSIX)."""
+    prof = profile if isinstance(profile, dict) else agent_registry.load_project_profile(project_dir)
+    venv_cfg = str((prof.get("build") or {}).get("python_venv") or "").strip()
+    candidates: list[Path] = []
+    if venv_cfg:
+        vp = Path(venv_cfg)
+        base = vp if vp.is_absolute() else (project_dir / vp)
+        if base.is_file():
+            candidates.append(base)
+        else:
+            candidates.extend([base / "Scripts" / "python.exe", base / "bin" / "python", base / "bin" / "python3"])
+    candidates.extend([
+        project_dir / ".venv" / "Scripts" / "python.exe",
+        project_dir / ".venv" / "bin" / "python",
+        project_dir / ".venv" / "bin" / "python3",
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return sys.executable
+
+
 def detect_quality_gate_command(project_dir: Path, base_branch: str = "") -> tuple[list[str] | None, str]:
-    """Choose the deterministic quality-gate command for a project repository (cached with short TTL + fs/HEAD sig)."""
+    """Choose the deterministic quality-gate command for a project repository (cached with short TTL + fs/HEAD sig).
+
+    Precedence:
+    1. project-profile.json `build.quality_gates_command` (when explicitly configured)
+    2. `quality-gates/run_gates.py` (using project's provisioned venv + `--run-tests` + diff base/head)
+    3. `tools/verify-all.sh`
+    4. `package.json` `scripts.test` (resolving `npm`/`npm.cmd` via shutil.which on Windows)
+    5. `tests/` unittest discovery
+    """
     cache_key = (str(project_dir), str(base_branch or ""))
-    fs_sig = _quality_gate_fs_sig(project_dir)
+    fs_sig = (_quality_gate_fs_sig(project_dir), _stat_sig(project_dir / "project-profile.json"))
     now = time.monotonic()
     with _CACHE_LOCK:
         cached = _QUALITY_GATE_CACHE.get(cache_key)
@@ -1052,37 +1131,74 @@ def detect_quality_gate_command(project_dir: Path, base_branch: str = "") -> tup
             if (now - ts) < _QUALITY_GATE_CACHE_TTL_SECONDS and prev_sig == fs_sig:
                 return (list(cmd_cached) if cmd_cached is not None else None), label_cached
 
+    prof = agent_registry.load_project_profile(project_dir)
+    build_cfg = prof.get("build") or {}
+    exe = _resolve_project_python(project_dir, prof)
     result: tuple[list[str] | None, str] = (None, "none")
-    gate_script = project_dir / "quality-gates" / "run_gates.py"
-    if gate_script.is_file():
-        py_bin = project_dir / ".venv" / "bin" / "python"
-        exe = str(py_bin) if py_bin.is_file() else sys.executable
-        cmd = [exe, str(gate_script), "code-quality", "correctness-maintainability", "security-privacy"]
-        if base_branch and platform_proc.valid_git_ref(base_branch):
-            try:
-                cur = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=10).stdout.strip()
-                if cur and cur != base_branch:
-                    ver = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify", base_branch], cwd=project_dir, timeout=10)
-                    if ver.returncode == 0:
-                        cmd.extend(["--base", base_branch, "--head", "HEAD"])
-            except Exception:
-                pass
-        result = (cmd, "quality-gates/run_gates.py")
-    else:
-        verify_sh = project_dir / "tools" / "verify-all.sh"
-        if verify_sh.is_file():
-            result = ([_bash(), str(verify_sh)], "tools/verify-all.sh")
-        else:
-            pkg_json = project_dir / "package.json"
-            if pkg_json.is_file():
+
+    configured_cmd = build_cfg.get("quality_gates_command")
+    if isinstance(configured_cmd, list) and configured_cmd:
+        raw_parts = [str(tok) for tok in configured_cmd if str(tok).strip()]
+        if raw_parts:
+            first = raw_parts[0]
+            if first.endswith(".py") and (project_dir / first).is_file():
+                cmd = [exe, str(project_dir / first), *raw_parts[1:]]
+            elif first in ("python", "python3"):
+                cmd = [exe, *raw_parts[1:]]
+            else:
+                resolved_bin = shutil.which(first) or (shutil.which(f"{first}.cmd") if os.name == "nt" else None)
+                cmd = [resolved_bin or first, *raw_parts[1:]]
+            if (
+                base_branch
+                and platform_proc.valid_git_ref(base_branch)
+                and any("run_gates.py" in tok for tok in cmd)
+                and "--base" not in cmd
+            ):
                 try:
-                    pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-                    if isinstance(pkg.get("scripts"), dict) and pkg["scripts"].get("test"):
-                        result = (["npm", "test"], "npm test")
+                    cur = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=10).stdout.strip()
+                    if cur and cur != base_branch:
+                        ver = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify", base_branch], cwd=project_dir, timeout=10)
+                        if ver.returncode == 0:
+                            cmd.extend(["--base", base_branch, "--head", "HEAD"])
                 except Exception:
                     pass
-            if result[0] is None and (project_dir / "tests").is_dir():
-                result = ([sys.executable, "-m", "unittest", "discover", "-s", "tests"], "python3 -m unittest discover -s tests")
+            result = (cmd, "project-profile:quality_gates_command")
+
+    if result[0] is None:
+        gate_script = project_dir / "quality-gates" / "run_gates.py"
+        if gate_script.is_file():
+            cmd = [exe, str(gate_script), "code-quality", "correctness-maintainability", "security-privacy"]
+            if (os.environ.get("PERSISTENCE_SKIP_GATE_TESTS") or "").strip().lower() not in ("1", "true", "yes"):
+                cmd.append("--run-tests")
+            if base_branch and platform_proc.valid_git_ref(base_branch):
+                try:
+                    cur = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=10).stdout.strip()
+                    if cur and cur != base_branch:
+                        ver = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify", base_branch], cwd=project_dir, timeout=10)
+                        if ver.returncode == 0:
+                            cmd.extend(["--base", base_branch, "--head", "HEAD"])
+                except Exception:
+                    pass
+            result = (cmd, "quality-gates/run_gates.py")
+        else:
+            verify_sh = project_dir / "tools" / "verify-all.sh"
+            if verify_sh.is_file():
+                result = ([_bash(), str(verify_sh)], "tools/verify-all.sh")
+            else:
+                pkg_json = project_dir / "package.json"
+                if pkg_json.is_file():
+                    try:
+                        pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+                        if isinstance(pkg.get("scripts"), dict) and pkg["scripts"].get("test"):
+                            npm_bin = shutil.which("npm") or (shutil.which("npm.cmd") if os.name == "nt" else None) or "npm"
+                            if os.name == "nt" and npm_bin.lower().endswith((".cmd", ".bat")):
+                                result = (["cmd.exe", "/c", npm_bin, "test"], "npm test")
+                            else:
+                                result = ([npm_bin, "test"], "npm test")
+                    except Exception:
+                        pass
+                if result[0] is None and (project_dir / "tests").is_dir():
+                    result = ([exe, "-m", "unittest", "discover", "-s", "tests"], "python3 -m unittest discover -s tests")
 
     with _CACHE_LOCK:
         if len(_QUALITY_GATE_CACHE) >= _MAX_CACHE_ENTRIES:
@@ -1195,8 +1311,74 @@ def extract_pi_assistant_text_from_file(log_path: Path | None) -> str:
     return joined_tail[-8000:]
 
 
+def _extract_usage_from_pi_log(log_path: Path) -> dict[str, Any]:
+    """Extract real token/cost telemetry from Pi JSONL logs so Persistence runs record usage.json."""
+    rec: dict[str, Any] = {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "calls": 0,
+        "turns": 0,
+        "provider": "",
+        "model": "",
+    }
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not (s.startswith("{") and s.endswith("}")):
+                    continue
+                if '"turn_start"' not in s and '"message_end"' not in s:
+                    continue
+                try:
+                    ev = json.loads(s)
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                et = ev.get("type")
+                if et == "turn_start":
+                    rec["turns"] += 1
+                elif et == "message_end":
+                    msg = ev.get("message")
+                    if isinstance(msg, dict) and msg.get("role") == "assistant":
+                        u = msg.get("usage")
+                        if isinstance(u, dict):
+                            inp = int(u.get("input") or 0)
+                            out = int(u.get("output") or 0)
+                            cr = int(u.get("cacheRead") or 0)
+                            cw = int(u.get("cacheWrite") or 0)
+                            reas = int(u.get("reasoning") or 0)
+                            tot = int(u.get("totalTokens") or (inp + out + cr + cw))
+                            cost_obj = u.get("cost")
+                            cost = (
+                                float(cost_obj.get("total") or 0.0)
+                                if isinstance(cost_obj, dict)
+                                else float(cost_obj or 0.0)
+                            )
+                            rec["input"] += inp
+                            rec["output"] += out
+                            rec["cache_read"] += cr
+                            rec["cache_write"] += cw
+                            rec["reasoning"] += reas
+                            rec["total_tokens"] += tot
+                            rec["cost_usd"] = round(float(rec["cost_usd"]) + cost, 6)
+                            rec["calls"] += 1
+                        if msg.get("provider"):
+                            rec["provider"] = str(msg["provider"])
+                        if msg.get("model"):
+                            rec["model"] = str(msg["model"])
+    except OSError:
+        pass
+    return rec
+
+
 def _verdict_passed(verdict: str | None) -> bool:
-    return str(verdict or "").strip().upper() in ("PASS", "SKIP", "SKIPPED")
+    return str(verdict or "").strip().upper() in ("PASS", "SKIP", "SKIPPED", "VERIFIED_HOLD")
 
 
 _FENCED_CODE_BLOCK_RE = re.compile(
@@ -1214,15 +1396,42 @@ _BLOCKING_FINDINGS_RE = re.compile(
 )
 
 
-def parse_review_verdict(text: str, returncode: int) -> tuple[str, str]:
+def parse_review_verdict(
+    text: str,
+    returncode: int,
+    *,
+    expected_role: str = "",
+    expected_head_sha: str = "",
+    require_json: bool = False,
+) -> tuple[str, str]:
     """Return (verdict, summary) where verdict is PASS | SKIP | FAIL.
-    Strips fenced code blocks before matching, prioritizes explicit VERDICT / REVIEW VERDICT
-    over generic STATUS, supports colon inside bold (`**VERDICT:** PASS`), and fails closed
-    when no explicit verdict line is emitted.
+    Enforces Hard-Strict Baseline:
+    1. When a VERDICT_JSON block is present (or require_json=True), strictly validates schema,
+       rejects contradictory PASS with non-empty blocking_issues, and checks head_sha/role match.
+    2. Strips fenced code blocks before matching explicit VERDICT / STATUS lines and fails closed
+       when no explicit verdict line is emitted.
     """
     if returncode != 0:
         tail = "\n".join(text.splitlines()[-20:]).strip()
         return "FAIL", tail or f"Reviewer exited with code {returncode}"
+
+    vjson, vj_err = strict_baseline.extract_verdict_json(text)
+    if vjson is not None:
+        ok, errs = strict_baseline.validate_verdict_payload(
+            vjson,
+            expected_role=expected_role,
+            expected_head_sha=expected_head_sha,
+        )
+        if not ok:
+            return "FAIL", "Invalid VERDICT_JSON (hard-strict baseline): " + "; ".join(errs)
+        v_norm = str(vjson.get("verdict") or "").strip().upper()
+        if v_norm == "PASS":
+            return "PASS", "VERDICT_JSON: PASS"
+        if v_norm == "SKIP":
+            return "SKIP", "VERDICT_JSON: SKIP"
+        return "FAIL", text[-4000:].strip()
+    if require_json:
+        return "FAIL", f"Missing required VERDICT_JSON block (hard-strict baseline): {vj_err}\n\n{text[-2000:].strip()}"
 
     stripped = _FENCED_CODE_BLOCK_RE.sub("", text)
     matches = _EXPLICIT_VERDICT_RE.findall(stripped)
@@ -1361,20 +1570,38 @@ def _git_tree_fingerprint(project_dir: Path) -> tuple[bool, str]:
 
 
 def _stage_all_changes(project_dir: Path) -> subprocess.CompletedProcess[str]:
-    """Stage workspace changes while excluding internal .orchestrator metadata."""
+    """Stage workspace changes while strictly excluding local harness state (.workflow-monitor, .orchestrator, .env.local, Saved, caches, locks)."""
+    excludes = [
+        ":!.orchestrator",
+        ":!.workflow-monitor",
+        ":!.env.local",
+        ":!Saved",
+        ":!Intermediate",
+        ":!DerivedDataCache",
+        ":!Binaries",
+    ]
     proc = _run_cmd(
-        ["git", "-C", str(project_dir), "add", "-A", "--", ".", ":!.orchestrator"],
+        ["git", "-C", str(project_dir), "add", "-A", "--", ".", *excludes],
         cwd=project_dir,
         timeout=60,
     )
     if proc.returncode != 0:
         proc = _run_cmd(["git", "-C", str(project_dir), "add", "-A"], cwd=project_dir, timeout=60)
-        if proc.returncode == 0:
-            _run_cmd(
-                ["git", "-C", str(project_dir), "reset", "-q", "--", ".orchestrator"],
-                cwd=project_dir,
-                timeout=30,
-            )
+    if proc.returncode == 0:
+        staged_p = _run_cmd(
+            ["git", "-C", str(project_dir), "diff", "--cached", "--name-only"],
+            cwd=project_dir,
+            timeout=30,
+        )
+        if staged_p.returncode == 0:
+            for rel_path in staged_p.stdout.splitlines():
+                rp = rel_path.strip()
+                if rp and strict_baseline.is_forbidden_harness_path(rp):
+                    _run_cmd(
+                        ["git", "-C", str(project_dir), "reset", "-q", "--", rp],
+                        cwd=project_dir,
+                        timeout=30,
+                    )
     return proc
 
 
@@ -1434,13 +1661,28 @@ def _resolve_github_slug(project: dict[str, Any], project_dir: Path | None = Non
     return resolved
 
 
-def _check_pr_trust(pr: dict[str, Any]) -> tuple[bool, str]:
+def _check_pr_trust(pr: dict[str, Any], *, project_dir: Path | None = None) -> tuple[bool, str]:
     """Reject auto-activation of untrusted external/fork PRs unless manually forced."""
     if pr.get("is_cross_repository") is True or pr.get("isCrossRepository") is True:
         return False, "Auto-activation blocked for cross-repository (fork) PR; activate manually with force=True after review."
     assoc = str(pr.get("author_association") or pr.get("authorAssociation") or "").strip().upper()
     if assoc in _UNTRUSTED_AUTHOR_ASSOCIATIONS:
         return False, f"Auto-activation blocked for untrusted PR authorAssociation={assoc}; activate manually with force=True after review."
+    if project_dir is not None:
+        prof = agent_registry.load_project_profile(project_dir)
+        trusted = [str(a).strip().lower() for a in ((prof.get("agents") or {}).get("trusted_authors") or []) if str(a).strip()]
+        if trusted:
+            author_raw = pr.get("author")
+            author_login = (
+                str(author_raw.get("login") or "").strip().lower()
+                if isinstance(author_raw, dict)
+                else str(author_raw or "").strip().lower()
+            )
+            if not author_login or author_login not in trusted:
+                return (
+                    False,
+                    f"Auto-activation blocked: PR author '{author_login or 'unknown'}' is not in project-profile.json agents.trusted_authors {trusted}.",
+                )
     return True, ""
 
 
@@ -2330,7 +2572,7 @@ def get_persistence_state(
             and int(active_pr_copy.get("number") or 0) == pr_num
         )
         proc_entry = processed_prs_copy.get(str(pr_num))
-        trusted, _ = _check_pr_trust(item)
+        trusted, _ = _check_pr_trust(item, project_dir=project_dir)
         if is_this_active:
             item["watch_status"] = "active"
         elif item.get("is_draft"):
@@ -2472,7 +2714,32 @@ def _execute_quality_gates_sync(
         _save_project_state(orch_dir, st)
 
     if gate_cmd is None:
-        msg = "No deterministic quality-gate script or test suite detected in this repository; marked PASS."
+        prof = agent_registry.load_project_profile(project_dir)
+        allow_no_gates = bool((prof.get("build") or {}).get("allow_no_gates", False)) or (
+            (os.environ.get("PERSISTENCE_ALLOW_NO_GATES") or "").strip().lower() in ("1", "true", "yes")
+        )
+        if not allow_no_gates:
+            msg = (
+                "No deterministic quality-gate script or test suite detected in this repository; "
+                "hard-strict baseline refuses auto-PASS (configure build.quality_gates_command or add quality-gates/tests)."
+            )
+            log_path.write_text(msg + "\n", encoding="utf-8")
+            report_path.write_text(f"VERDICT: FAIL\n\n{msg}\n", encoding="utf-8")
+            with _get_project_lock(project_id):
+                st = _load_project_state(orch_dir)
+                r = st["stages"][QUALITY_GATES_STAGE_ID]
+                r["status"] = "failed"
+                r["verdict"] = "FAIL"
+                r["exit_code"] = 1
+                r["finished_utc"] = _utc_now()
+                r["elapsed_seconds"] = 0
+                r["findings_summary"] = msg
+                r["error"] = msg
+                st["runs"] = ([_archive_run_entry(r)] + st["runs"])[:MAX_HISTORY_RUNS]
+                _save_project_state(orch_dir, st)
+            return "FAIL", msg
+
+        msg = "No deterministic quality-gate script or test suite detected (allow_no_gates enabled); marked PASS."
         log_path.write_text(msg + "\n", encoding="utf-8")
         report_path.write_text(f"VERDICT: PASS\n\n{msg}\n", encoding="utf-8")
         head_sha = (git_context or {}).get("head_sha") or _git_head_sha(project_dir)
@@ -2540,6 +2807,31 @@ def _execute_quality_gates_sync(
         _unregister_active_proc(active_ctx, QUALITY_GATES_STAGE_ID)
 
     stopped = bool(active_ctx.get("stop_requested"))
+
+    # Hard-Strict Stage 2 Art Lint: when primary gates pass and diff touches art/UI files,
+    # also run repo's deterministic art lint script (project-profile.json build.art_lint_script or tools/art/lint_art.py).
+    if not stopped and rc == 0:
+        prof_art = agent_registry.load_project_profile(project_dir)
+        art_lint_rel = str((prof_art.get("build") or {}).get("art_lint_script") or "").strip()
+        art_lint_path = (project_dir / art_lint_rel) if art_lint_rel else (project_dir / "tools" / "art" / "lint_art.py")
+        diff_files_art = _git_diff_files_from_base(project_dir, base_branch) if base_branch else None
+        if art_lint_path.is_file() and diff_files_art and _touches_art_or_ui_files(diff_files_art):
+            art_py = _resolve_project_python(project_dir, prof_art)
+            art_cmd = [art_py, str(art_lint_path)]
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n$ {' '.join(shlex.quote(c) for c in art_cmd)}\n")
+            try:
+                art_proc = _run_cmd(art_cmd, cwd=project_dir, timeout=GATE_TIMEOUT_SECONDS)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write((art_proc.stdout or "") + (art_proc.stderr or "") + f"\n[art-lint] exit={art_proc.returncode}\n")
+                if art_proc.returncode != 0:
+                    rc = art_proc.returncode
+                    label = f"{label} + {art_lint_path.name}"
+            except Exception as exc:
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"\nERROR: Failed to run art lint ({art_lint_path.name}): {exc}\n")
+                rc = 1
+
     tail = _safe_read_tail(log_path, max_lines=120)
     verdict = "STOPPED" if stopped else ("PASS" if rc == 0 else "FAIL")
     summary = (
@@ -2597,29 +2889,43 @@ def _build_reviewer_prompt(
         )
         delta_section = "\n\n".join(delta_parts) + "\n"
 
+    role_key = "art-reviewer" if stage_id == ART_REVIEWER_STAGE_ID else "code-reviewer"
+    hydrated = (agent_registry.render_role_profile(role_key, project_dir).get("rendered") or "").strip()
+    role_block = (
+        f"## Hydrated Role Profile Instructions ({role_key})\n"
+        "(Single-source hydrated instructions — do NOT re-read role markdown or project-profile.json from disk.)\n\n"
+        f"{hydrated}\n\n---\n\n"
+        if hydrated
+        else ""
+    )
+
     if stage_id == ART_REVIEWER_STAGE_ID:
         return (
-            "You are running as Stage 3 (Art Reviewer) in the Persistence Pipeline.\n"
+            f"{role_block}"
+            "You are running as Stage 3 (Art Reviewer) in the Hard-Strict PR Verification Pipeline.\n"
             f"{goal_section}\n"
             f"Repository context:\n{git_ctx}\n"
             f"{delta_section}\n"
             "Instructions:\n"
-            "1. Inspect the repository diff/changes strictly read-only. NEVER edit, create, or delete files.\n"
+            "1. Inspect the repository diff/changes strictly read-only. NEVER edit, create, or delete files (any mutation is a hard failure).\n"
             "2. Check any art assets, shaders, textures, meshes, UI visuals, or art-pipeline scripts modified in this change.\n"
             "3. If NO art, visual, UI, or asset files were touched, output `VERDICT: SKIP` with a brief note.\n"
             "4. Otherwise evaluate visual/art quality and art-direction conformance and list any concrete blocking issues.\n"
-            "5. End your report with an explicit final line: `VERDICT: PASS`, `VERDICT: SKIP`, or `VERDICT: FAIL`.\n"
+            "5. If the PR requests a merge hold (`Review only`, `Hold merge`, `DO NOT MERGE`), set `\"merge_hold_detected\": true` in VERDICT_JSON.\n"
+            "6. End your report with a valid `VERDICT_JSON:` fenced JSON block AND an explicit final line: `VERDICT: PASS`, `VERDICT: SKIP`, or `VERDICT: FAIL`.\n"
         )
     return (
-        "You are running as Stage 4 (Code Reviewer) in the Persistence Pipeline.\n"
+        f"{role_block}"
+        "You are running as Stage 4 (Code Reviewer) in the Hard-Strict PR Verification Pipeline.\n"
         f"{goal_section}\n"
         f"Repository context:\n{git_ctx}\n"
         f"{delta_section}\n"
         "Instructions:\n"
-        "1. Review the repository diff/changes thoroughly (strictly read-only; do NOT modify files or commit).\n"
-        "2. Check correctness, regressions, edge cases, security/error handling, and test coverage.\n"
+        "1. Review the repository diff/changes thoroughly (strictly read-only; NEVER edit, create, delete, or commit files — any mutation is a hard failure).\n"
+        "2. Check correctness, regressions, edge cases, security/error handling, repo hygiene (reject accidental `.workflow-monitor`/local state commits), and test coverage.\n"
         "3. List any blocking issues clearly with file paths and concrete fixes required.\n"
-        "4. End your report with an explicit final line: `VERDICT: PASS` (if no blocking issues) or `VERDICT: FAIL`.\n"
+        "4. If the PR requests a merge hold (`Review only`, `Hold merge`, `DO NOT MERGE`), set `\"merge_hold_detected\": true` in VERDICT_JSON.\n"
+        "5. End your report with a valid `VERDICT_JSON:` fenced JSON block AND an explicit final line: `VERDICT: PASS` (if no blocking issues) or `VERDICT: FAIL`.\n"
     )
 
 
@@ -2734,6 +3040,7 @@ def _execute_review_stage_sync(
         encoding="utf-8",
     )
 
+    pre_is_git, pre_fp = _git_tree_fingerprint(project_dir)
     rc = 1
     proc: subprocess.Popen[str] | None = None
     try:
@@ -2785,13 +3092,50 @@ def _execute_review_stage_sync(
     stopped = bool(active_ctx.get("stop_requested"))
     assistant_text = extract_pi_assistant_text_from_file(log_path)
     tail_fallback = _safe_read_tail(log_path, max_lines=200)
+    final_head = head_sha or _git_head_sha(project_dir)
+
+    # Record token/cost telemetry into run_dir/usage.json
+    usage_data = _extract_usage_from_pi_log(log_path)
+    usage_data.update({"stage_id": stage_id, "run_id": run_id, "role": role_key})
+    try:
+        platform_proc.atomic_write_json(run_dir / "usage.json", usage_data)
+    except OSError:
+        pass
+
+    # Hard-Strict Read-Only Enforcement: fail immediately if a read-only reviewer mutated the repository
+    post_is_git, post_fp = _git_tree_fingerprint(project_dir)
+    read_only_violated = bool(pre_is_git and post_is_git and pre_fp and post_fp and pre_fp != post_fp)
+
+    prof_strict = agent_registry.load_project_profile(project_dir)
+    profile_strict_flag = bool((prof_strict.get("build") or {}).get("strict_baseline", True))
+    strict_env_raw = os.environ.get("PERSISTENCE_STRICT_VERDICT_JSON")
+    if strict_env_raw is None or not strict_env_raw.strip():
+        require_json = profile_strict_flag
+    else:
+        require_json = strict_env_raw.strip().lower() not in ("0", "false", "no", "off")
+    reviewer_hold_detected = False
     if stopped:
         verdict, summary = "STOPPED", "Stopped by user."
+    elif read_only_violated:
+        verdict = "FAIL"
+        summary = (
+            f"READ_ONLY_VIOLATION: {spec['name']} ({role_key}) mutated the repository working tree or HEAD "
+            "despite strict read-only policy."
+        )
     else:
-        verdict, summary = parse_review_verdict(assistant_text or tail_fallback, rc)
+        raw_out = assistant_text or tail_fallback
+        vjson, _ = strict_baseline.extract_verdict_json(raw_out)
+        if isinstance(vjson, dict) and vjson.get("merge_hold_detected") is True:
+            reviewer_hold_detected = True
+        verdict, summary = parse_review_verdict(
+            raw_out,
+            rc,
+            expected_role=role_key,
+            expected_head_sha=final_head,
+            require_json=require_json,
+        )
 
     report_path.write_text(assistant_text or tail_fallback, encoding="utf-8")
-    final_head = head_sha or _git_head_sha(project_dir)
 
     with _get_project_lock(project_id):
         st = _load_project_state(orch_dir)
@@ -2807,12 +3151,14 @@ def _execute_review_stage_sync(
         r["findings_summary"] = summary[:4000]
         r["reviewed_head_sha"] = final_head
         r["passed_head_sha"] = final_head if _verdict_passed(verdict) else ""
+        r["merge_hold_detected"] = reviewer_hold_detected
+        r["usage"] = usage_data
         if verdict == "FAIL" and not stopped:
-            r["error"] = f"{spec['name']} reported issues (exit {rc})."
+            r["error"] = summary[:400] if read_only_violated else f"{spec['name']} reported issues (exit {rc})."
         st["runs"] = ([_archive_run_entry(r)] + st["runs"])[:MAX_HISTORY_RUNS]
         _save_project_state(orch_dir, st)
 
-    return verdict, (assistant_text or summary)
+    return verdict, (summary if read_only_violated else (assistant_text or summary))
 
 
 def _execute_remediation_sync(
@@ -3343,20 +3689,25 @@ def _extract_release_metadata(text: str, fallback_tag: str = "") -> tuple[str, s
 
 
 def _verify_release_tag(project_dir: Path, parsed_tag: str) -> tuple[bool, str]:
-    """Verify release tag locally (must be ancestor of HEAD) and on `origin` if present.
-    Returns (tag_verified, fatal_error).
-    Preserves compatibility with stub release tests that emit RELEASE_TAG without running `git tag`,
-    unless the tag exists on a stale/mismatched commit or PERSISTENCE_STRICT_TAG_VERIFY=1.
+    """Verify release tag locally (must be ancestor of HEAD), on `origin`, and on GitHub Releases when applicable.
+    Hard-Strict Baseline: defaults strict tag verification ON (disable explicitly only via PERSISTENCE_STRICT_TAG_VERIFY=0).
     """
-    strict = (os.environ.get("PERSISTENCE_STRICT_TAG_VERIFY") or "").strip().lower() in ("1", "true", "yes")
+    strict_env = (os.environ.get("PERSISTENCE_STRICT_TAG_VERIFY") or "1").strip().lower()
+    strict = strict_env not in ("0", "false", "no", "off")
     if not parsed_tag:
         return False, ("Missing release tag in strict verification mode." if strict else "")
     if not platform_proc.valid_git_ref(parsed_tag):
         return False, f"Invalid release tag ref format: {parsed_tag}"
 
+    # Non-git directories or empty repos with no HEAD commit cannot carry git tags
+    head_chk = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify", "HEAD"], cwd=project_dir, timeout=10)
+    if head_chk.returncode != 0:
+        return False, ""
+
     local_sha = ""
     remote_sha = ""
     has_origin = False
+    origin_url = ""
     try:
         tv = _run_cmd(
             ["git", "-C", str(project_dir), "rev-parse", "--verify", f"refs/tags/{parsed_tag}^{{commit}}"],
@@ -3377,18 +3728,13 @@ def _verify_release_tag(project_dir: Path, parsed_tag: str) -> tuple[bool, str]:
                 )
 
         orig_p = _run_cmd(["git", "-C", str(project_dir), "remote", "get-url", "origin"], cwd=project_dir, timeout=10)
-        has_origin = orig_p.returncode == 0 and bool(orig_p.stdout.strip())
+        origin_url = orig_p.stdout.strip() if orig_p.returncode == 0 else ""
+        has_origin = bool(origin_url)
         if has_origin:
             ls_p = _run_cmd(
                 [
-                    "git",
-                    "-C",
-                    str(project_dir),
-                    "ls-remote",
-                    "--tags",
-                    "origin",
-                    f"refs/tags/{parsed_tag}",
-                    f"refs/tags/{parsed_tag}^{{}}",
+                    "git", "-C", str(project_dir), "ls-remote", "--tags", "origin",
+                    f"refs/tags/{parsed_tag}", f"refs/tags/{parsed_tag}^{{}}",
                 ],
                 cwd=project_dir,
                 timeout=30,
@@ -3437,9 +3783,61 @@ def _verify_release_tag(project_dir: Path, parsed_tag: str) -> tuple[bool, str]:
             return False, f"Strict tag verification failed: local tag refs/tags/{parsed_tag} not found."
         if has_origin and not remote_sha:
             return False, f"Strict tag verification failed: remote tag refs/tags/{parsed_tag} not pushed to origin."
+        # On real GitHub remotes (or when PERSISTENCE_STRICT_GH_RELEASE_VIEW=1), also deterministically verify the GitHub Release exists
+        force_gh_rel = (os.environ.get("PERSISTENCE_STRICT_GH_RELEASE_VIEW") or "").strip().lower() in ("1", "true", "yes")
+        if "github.com" in origin_url.lower() or force_gh_rel:
+            gh_bin = shutil.which("gh")
+            if gh_bin:
+                rv = _run_cmd([gh_bin, "release", "view", parsed_tag], cwd=project_dir, timeout=30)
+                if rv.returncode != 0:
+                    return False, f"Strict release verification failed: `gh release view {parsed_tag}` returned exit {rv.returncode}."
         return True, ""
 
     return bool(local_sha or remote_sha), ""
+
+
+def _run_pre_merge_verify_on_pr_branch(
+    project_dir: Path,
+    log_path: Path,
+) -> tuple[bool, str]:
+    """Run configured pre-merge build/import/smoke verification ON THE PR BRANCH BEFORE merging into main."""
+    prof = agent_registry.load_project_profile(project_dir)
+    build_cfg = prof.get("build") or {}
+    raw_cmd = build_cfg.get("pre_merge_verify_command") or build_cfg.get("smoke_playtest_command")
+    if not isinstance(raw_cmd, list) or not raw_cmd:
+        return True, ""
+    parts = [str(tok) for tok in raw_cmd if str(tok).strip()]
+    if not parts:
+        return True, ""
+
+    exe = _resolve_project_python(project_dir, prof)
+    first = parts[0]
+    if first.endswith(".py") and (project_dir / first).is_file():
+        cmd = [exe, str(project_dir / first), *parts[1:]]
+    elif first in ("python", "python3"):
+        cmd = [exe, *parts[1:]]
+    elif first == "bash":
+        cmd = [_bash(), *parts[1:]]
+    else:
+        resolved = shutil.which(first) or (shutil.which(f"{first}.cmd") if os.name == "nt" else None)
+        cmd = [resolved or first, *parts[1:]]
+
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"\n[pre-merge] Verifying on PR branch BEFORE merge: {' '.join(shlex.quote(c) for c in cmd)}\n")
+    try:
+        proc = _run_cmd(cmd, cwd=project_dir, timeout=RELEASE_TIMEOUT_SECONDS)
+    except Exception as exc:
+        msg = f"Pre-merge verification failed to launch on PR branch (merge aborted): {exc}"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[pre-merge] FAIL: {msg}\n")
+        return False, msg
+
+    out_tail = "\n".join(((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()[-60:]).strip()
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(out_tail + f"\n[pre-merge] exit={proc.returncode}\n")
+    if proc.returncode != 0:
+        return False, f"Pre-merge verification failed on PR branch (exit {proc.returncode}; PR NOT merged into main):\n{out_tail[-2000:]}"
+    return True, "Pre-merge verification passed on PR branch."
 
 
 def _execute_release_stage_sync(
@@ -3450,7 +3848,7 @@ def _execute_release_stage_sync(
     *,
     is_resume: bool = False,
 ) -> tuple[str, str]:
-    """Execute Stage 5 (Release — PR Merge, Build & GitHub Release) via pi-profile orchestrator."""
+    """Execute Stage 5 (Hard-Strict Release: Hold Check -> Pre-Merge Verify on PR Branch -> Merge -> Build/Tag/GH Release)."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = f"release-{stamp}-{uuid.uuid4().hex[:6]}"
     run_dir = _state_dir(orch_dir) / "runs" / run_id
@@ -3465,6 +3863,48 @@ def _execute_release_stage_sync(
         active_pr = dict(st["active_pr"]) if isinstance(st.get("active_pr"), dict) else {}
         pr_url = str(active_pr.get("url") or "")
         pr_title = str(active_pr.get("title") or "")
+        pr_body = str(active_pr.get("body") or "")
+        reviewer_hold = bool(
+            (st["stages"].get(ART_REVIEWER_STAGE_ID) or {}).get("merge_hold_detected")
+            or (st["stages"].get(CODE_REVIEW_STAGE_ID) or {}).get("merge_hold_detected")
+        )
+
+    # Hard-Strict Step 0: Honor explicit PR merge holds ([VERIFY], Review only, Hold merge, DO NOT MERGE)
+    hold_from_pr, hold_reason = strict_baseline.detect_pr_merge_hold(pr_title, pr_body)
+    if hold_from_pr or reviewer_hold:
+        reason = hold_reason or "Cold reviewer detected a merge hold (merge_hold_detected=true)."
+        msg = f"VERIFIED_HOLD: All verification stages passed, but merge/release is held ({reason}). PR left unmerged."
+        log_path.write_text(msg + "\n", encoding="utf-8")
+        report_path.write_text(f"VERDICT: VERIFIED_HOLD\n\n{msg}\n", encoding="utf-8")
+        head_sha = _git_head_sha(project_dir)
+        with _get_project_lock(project_id):
+            st = _load_project_state(orch_dir)
+            rec = _default_stage_record(RELEASE_STAGE_ID)
+            now_utc = _utc_now()
+            rec.update(
+                {
+                    "status": "completed",
+                    "verdict": "VERIFIED_HOLD",
+                    "attempt": prev_attempt + 1,
+                    "run_id": run_id,
+                    "started_utc": now_utc,
+                    "finished_utc": now_utc,
+                    "elapsed_seconds": 0,
+                    "exit_code": 0,
+                    "raw_log_path": str(log_path),
+                    "last_message_path": str(report_path),
+                    "pr_url": pr_url,
+                    "pr_merged": False,
+                    "tag_verified": False,
+                    "passed_head_sha": head_sha,
+                    "findings_summary": msg,
+                    "command_label": "verified-hold (merge/release skipped)",
+                }
+            )
+            st["stages"][RELEASE_STAGE_ID] = rec
+            st["runs"] = ([_archive_run_entry(rec)] + st["runs"])[:MAX_HISTORY_RUNS]
+            _save_project_state(orch_dir, st)
+        return "VERIFIED_HOLD", msg
 
     branch_name, default_branch = _git_branch_and_base(project_dir, active_pr)
     release_tag = ""
@@ -3509,22 +3949,45 @@ def _execute_release_stage_sync(
                 "pr_merged": False,
                 "branch_name": branch_name,
                 "default_branch": default_branch,
-                "command_label": f"pi-profile orchestrator ({routing['provider']}/{routing['model']} {routing['thinking']})",
+                "command_label": f"release ({routing['provider']}/{routing['model']} {routing['thinking']})",
             }
         )
         st["stages"][RELEASE_STAGE_ID] = rec
         _save_project_state(orch_dir, st)
 
     log_path.write_text(
-        f"Stage: Release (Build & GitHub Release)\n"
-        f"Role:  orchestrator ({routing['provider']}/{routing['model']} thinking={routing['thinking']})\n"
+        f"Stage: Release (Verify-Before-Merge, Merge, Tag & GitHub Release)\n"
+        f"Model: {routing['provider']}/{routing['model']} thinking={routing['thinking']}\n"
         f"Tag:   {release_tag or '(auto)'}  Branch: {branch_name or 'HEAD'} -> {default_branch}\n"
         f"CWD:   {project_dir}\n\n",
         encoding="utf-8",
     )
 
-    # Step 1: Deterministically merge the active PR / feature branch into default_branch BEFORE running
-    # build, tagging, and GitHub Release so tags/releases are never created on an unmerged branch.
+    # Hard-Strict Step 1: Run deterministic pre-merge verification ON THE PR BRANCH BEFORE merging into default_branch!
+    pre_ok, pre_err = _run_pre_merge_verify_on_pr_branch(project_dir, log_path)
+    if not pre_ok:
+        report_path.write_text(f"VERDICT: FAIL\n\n{pre_err}\n", encoding="utf-8")
+        with _get_project_lock(project_id):
+            st = _load_project_state(orch_dir)
+            r = st["stages"][RELEASE_STAGE_ID]
+            r["pid"] = None
+            r["pid_starttime"] = ""
+            r["exit_code"] = 1
+            r["verdict"] = "FAIL"
+            r["status"] = "failed"
+            r["finished_utc"] = _utc_now()
+            if r.get("started_epoch"):
+                r["elapsed_seconds"] = max(0, int(time.time() - float(r["started_epoch"])))
+            r["release_tag"] = release_tag
+            r["pr_url"] = pr_url
+            r["pr_merged"] = False
+            r["findings_summary"] = pre_err[:4000]
+            r["error"] = pre_err[:400]
+            st["runs"] = ([_archive_run_entry(r)] + st["runs"])[:MAX_HISTORY_RUNS]
+            _save_project_state(orch_dir, st)
+        return "FAIL", pre_err
+
+    # Hard-Strict Step 2: Merge PR into default_branch ONLY AFTER pre-merge verification succeeded.
     pr_merged = False
     if pr_url or (branch_name and default_branch and branch_name != default_branch):
         merge_ok, pr_merged, merge_note = _ensure_pr_merged(
@@ -3572,9 +4035,11 @@ def _execute_release_stage_sync(
     )
     prompt_path = run_dir / "release.prompt.md"
     prompt_path.write_text(prompt_text, encoding="utf-8")
+    # Use canonical `implementer` profile (retired `orchestrator` profile is removed in the 5-role baseline)
+    release_profile = (os.environ.get("PERSISTENCE_RELEASE_PROFILE") or "implementer").strip() or "implementer"
     cmd = [
         *_pi_profile_command(),
-        "orchestrator",
+        release_profile,
         "--",
         "-p",
         "--mode",
@@ -3679,6 +4144,13 @@ def _execute_release_stage_sync(
     report_path.write_text(assistant_text or tail_fallback, encoding="utf-8")
     final_head = _git_head_sha(project_dir) if verdict == "PASS" else ""
 
+    rel_usage = _extract_usage_from_pi_log(log_path)
+    rel_usage.update({"stage_id": RELEASE_STAGE_ID, "run_id": run_id, "role": release_profile})
+    try:
+        platform_proc.atomic_write_json(run_dir / "usage.json", rel_usage)
+    except OSError:
+        pass
+
     with _get_project_lock(project_id):
         st = _load_project_state(orch_dir)
         r = st["stages"][RELEASE_STAGE_ID]
@@ -3696,6 +4168,7 @@ def _execute_release_stage_sync(
         r["pr_merged"] = pr_merged
         r["tag_verified"] = tag_verified
         r["passed_head_sha"] = final_head
+        r["usage"] = rel_usage
         r["findings_summary"] = summary[:4000]
         if verdict == "FAIL" and not stopped:
             r["error"] = merge_err or tag_err or f"Release stage failed (exit {rc})."
@@ -3802,7 +4275,17 @@ def _run_orchestrator_loop_sync(
 
     def _handle_stage_failure(failed_sid: str, failed_findings: str) -> tuple[bool, str, str, str]:
         """Handle remediation for `failed_sid`.
+        Hard-Strict Baseline: fails fast on infrastructure/environment errors without wasting AI remediation runs.
         Returns (should_reverify, final_status, final_verdict, final_error)."""
+        infra_err, infra_reason = strict_baseline.is_infra_or_env_error(failed_findings)
+        if infra_err:
+            err_msg = (
+                f"INFRA_ERROR in {STAGE_SPEC_BY_ID[failed_sid]['name']} ({infra_reason}); "
+                "halting immediately without spawning AI remediation."
+            )
+            _append_orch_log(orch_log, f"FAIL (INFRA): {err_msg}")
+            return False, "failed", "FAIL", err_msg
+
         with _get_project_lock(project_id):
             st_lim = _load_project_state(orch_dir)
             cur_limits = dict(st_lim["stage_remediation_passes"])
@@ -4016,8 +4499,17 @@ def _run_orchestrator_loop_sync(
                 stage_idx = len(POST_EXEC_STAGE_IDS)
                 continue
 
-            # If both fail, remediate art-reviewer first (preserving per-stage budget & E2E contract)
-            if not _verdict_passed(art_verdict):
+            # If BOTH reviewers fail in parallel, merge BOTH sets of blocking findings into one remediation pass
+            # so neither art nor code findings are silently dropped.
+            if not _verdict_passed(art_verdict) and not _verdict_passed(code_verdict):
+                failed_sid = ART_REVIEWER_STAGE_ID
+                failed_findings = (
+                    "=== Blocking Findings from Stage 3 (Art Reviewer) ===\n"
+                    f"{art_findings}\n\n"
+                    "=== Blocking Findings from Stage 4 (Code Review) ===\n"
+                    f"{code_findings}"
+                )
+            elif not _verdict_passed(art_verdict):
                 failed_sid, failed_findings = ART_REVIEWER_STAGE_ID, art_findings
             else:
                 failed_sid, failed_findings = CODE_REVIEW_STAGE_ID, code_findings
@@ -4079,15 +4571,22 @@ def _run_orchestrator_loop_sync(
         if active_ctx.get("stop_requested") or rel_verdict == "STOPPED":
             final_status = "stopped"
             final_verdict = "STOPPED"
+        elif rel_verdict == "VERIFIED_HOLD":
+            final_status = "completed"
+            final_verdict = "VERIFIED_HOLD"
         elif rel_verdict != "PASS":
             final_status = "failed"
             final_verdict = "FAIL"
             final_error = f"Release stage failed: {rel_summary[:400]}"
 
     summary_msg = (
-        "All verification stages passed and Release (PR merge, build & GitHub Release) completed."
-        if final_status == "completed"
-        else (final_error or "Orchestrator stopped by user.")
+        "All verification stages passed; merge and release held cleanly per PR hold directive (VERIFIED_HOLD)."
+        if final_verdict == "VERIFIED_HOLD"
+        else (
+            "All verification stages passed and Release (PR merge, build & GitHub Release) completed."
+            if final_status == "completed"
+            else (final_error or "Orchestrator stopped by user.")
+        )
     )
     total_passes_used = sum(passes_by_stage.values())
     _append_orch_log(orch_log, f"Orchestrator finished: status={final_status} verdict={final_verdict}. {summary_msg}")
@@ -4161,7 +4660,7 @@ def activate_pr(
     if not force and not is_persistence_pr_title(pr_title):
         return 400, {"error": f"PR #{pr_num} title does not contain {PR_TITLE_MARKER}."}
     if not force:
-        trusted, trust_err = _check_pr_trust(pr)
+        trusted, trust_err = _check_pr_trust(pr, project_dir=project_dir)
         if not trusted:
             return 403, {"error": f"PR #{pr_num}: {trust_err}"}
 
@@ -4392,7 +4891,7 @@ def poll_project_prs(
             for candidate in matches:
                 if candidate.get("is_draft"):
                     continue
-                trusted, _ = _check_pr_trust(candidate)
+                trusted, _ = _check_pr_trust(candidate, project_dir=project_dir)
                 if not trusted:
                     continue
                 cand_num = int(candidate.get("number") or 0)

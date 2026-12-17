@@ -24,6 +24,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from build_ticket_brief import parse_technical_spec_tickets  # noqa: E402
+from strict_baseline import (  # noqa: E402
+    extract_completion_report_json,
+    extract_verdict_json,
+    is_forbidden_harness_path,
+    strip_fenced_blocks,
+    validate_completion_report_payload,
+    validate_verdict_payload,
+)
 from common import (  # noqa: E402
     FORBIDDEN_COMMIT_PREFIXES,
     OUTPUT_TRUNCATED_RE,
@@ -86,6 +94,7 @@ class AuditConfig:
     spec_path: Path | None = None
     allow_baselines: bool = False
     run_gates: bool = False
+    strict_schema: bool = False
 
 
 @dataclass
@@ -145,10 +154,36 @@ def _check_transcript(cfg: AuditConfig, exit_marker: dict[str, Any] | None) -> t
     if output_truncated and rc != 0 and not info["exit_reason"]:
         info["exit_reason"] = "output_token_limit"
 
-    has_report = bool(REPORT_MARKERS_RE.search(text))
+    is_ro = _is_readonly_role(cfg.role_key)
+    verdict_json, vj_err = extract_verdict_json(text) if is_ro else (None, "")
+    comp_json, cj_err = extract_completion_report_json(text) if not is_ro else (None, "")
+    info["structured_schema_present"] = bool(verdict_json is not None or comp_json is not None)
+    info["structured_schema_valid"] = False
+
+    if verdict_json is not None:
+        v_ok, v_errs = validate_verdict_payload(verdict_json)
+        info["structured_schema_valid"] = v_ok
+        if not v_ok:
+            failures.extend(v_errs)
+        elif str(verdict_json.get("verdict") or "").upper() == "FAIL":
+            failures.append("Structured VERDICT_JSON reported verdict=FAIL.")
+    elif comp_json is not None:
+        c_ok, c_errs = validate_completion_report_payload(comp_json, expected_ticket=cfg.ticket_id)
+        info["structured_schema_valid"] = c_ok
+        if not c_ok:
+            failures.extend(c_errs)
+    elif cfg.strict_schema:
+        failures.append(f"HARD_STRICT_SCHEMA_MISSING: {vj_err or cj_err}")
+
+    stripped_text = strip_fenced_blocks(text)
+    has_report = bool(info["structured_schema_present"] or REPORT_MARKERS_RE.search(stripped_text))
     info["report_present"] = has_report
-    info["approved_clean"] = bool(CODE_REVIEW_APPROVED_RE.search(text)) and not bool(
-        CODE_REVIEW_NOT_APPROVED_RE.search(text)
+    info["approved_clean"] = bool(
+        (verdict_json is not None and str(verdict_json.get("verdict") or "").upper() == "PASS")
+        or (
+            bool(CODE_REVIEW_APPROVED_RE.search(stripped_text))
+            and not bool(CODE_REVIEW_NOT_APPROVED_RE.search(stripped_text))
+        )
     )
 
     if rc is not None and rc != 0 and not (rc == 1 and output_truncated):
@@ -216,7 +251,7 @@ def _check_file_boundaries(cfg: AuditConfig, changed_files: Sequence[str]) -> li
     is_readonly = _is_readonly_role(cfg.role_key)
     for rel in changed_files:
         norm = rel.replace("\\", "/")
-        if any(norm == pref.rstrip("/") or norm.startswith(pref) for pref in FORBIDDEN_COMMIT_PREFIXES):
+        if is_forbidden_harness_path(norm) or any(norm == pref.rstrip("/") or norm.startswith(pref) for pref in FORBIDDEN_COMMIT_PREFIXES):
             failures.append(f"Forbidden local/cache path committed: {norm}")
             continue
         if norm.startswith("tests/playtest/baselines/") and not cfg.allow_baselines:
@@ -371,6 +406,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         spec_path=spec_path,
         allow_baselines=bool(args.allow_baselines),
         run_gates=bool(args.run_gates),
+        strict_schema=bool(getattr(args, "strict_schema", False)),
     )
     res = run_ticket_audit(cfg)
     payload = {
@@ -468,6 +504,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--log-file", type=Path, default=None)
     pa.add_argument("--allow-baselines", action="store_true")
     pa.add_argument("--run-gates", action="store_true")
+    pa.add_argument("--strict-schema", action="store_true")
 
     pm = sub.add_parser("merge", help="Merge an audited ticket branch into vX.Y.Z-impl conflict-free and prune worktree")
     pm.add_argument("--repo-root", type=Path, default=None)

@@ -68,19 +68,6 @@ from server.state import (  # noqa: E402
     MODEL_OVERRIDE_HEADING_RE,
     MODELS_CACHE_TTL_SEC,
     OUTPUT_TRUNCATED_RE,
-    OVERSEER_ANOMALY_COOLDOWN_SEC,
-    OVERSEER_CRITICAL_COOLDOWN_SEC,
-    OVERSEER_HANDOFF_GRACE_SEC,
-    OVERSEER_HB_DISK_FLUSH_SEC,
-    OVERSEER_HEARTBEAT_SEC,
-    OVERSEER_ORCH_RETRY_GRACE_SEC,
-    OVERSEER_PERIODIC_CHECK_SEC,
-    OVERSEER_PR_MERGE_CACHE_TTL_SEC,
-    OVERSEER_SESSION_MAX_BYTES,
-    OVERSEER_SESSION_MAX_TURNS,
-    OVERSEER_STALL_IDLE_SEC,
-    OVERSEER_TURN_TIMEOUT_SEC,
-    OVERSEER_WARNING_COOLDOWN_SEC,
     PIPELINE_ROLE_ALIASES,
     PathLRUCache,
     PLAN_UPLOAD_MAX_BYTES,
@@ -138,12 +125,6 @@ from server.state import (  # noqa: E402
     _MODELS_CACHE_LOCK,
     _ORCH_MODS_CACHE,
     _ORCH_MODS_LOCK,
-    _OVERSEER_ACTIVE,
-    _OVERSEER_FAILED_SINCE,
-    _OVERSEER_HB_FLUSH_TS,
-    _OVERSEER_LOCK,
-    _OVERSEER_PR_MERGE_CACHE,
-    _OVERSEER_READY_SINCE,
     _OVERRIDES_LOCK,
     _PLAN_UPLOAD_ACTIVE,
     _PLAN_UPLOAD_LOCK,
@@ -244,7 +225,6 @@ from server.routes import dashboard as dashboard_routes  # noqa: E402
 from server.routes import files as files_routes  # noqa: E402
 from server.routes import github as github_routes  # noqa: E402
 from server.routes import models as models_routes  # noqa: E402
-from server.routes import overseer as overseer_routes  # noqa: E402
 from server.routes import persistence as persistence_routes  # noqa: E402
 from server.routes import pipeline as pipeline_routes  # noqa: E402
 from server.routes import plan as plan_routes  # noqa: E402
@@ -410,42 +390,6 @@ from server.services.projects_service import (  # noqa: E402
     looks_like_monitored_project,
     make_project_id,
     resolve_orch_dir,
-)
-from server.services.overseer_service import (  # noqa: E402
-    _append_overseer_journal,
-    _build_overseer_turn_prompt,
-    _cancel_overseer_turn,
-    _check_pr_merged_status,
-    _default_overseer_state,
-    _find_overseer_profile_json,
-    _find_overseer_spec_md,
-    _finish_overseer_turn,
-    _is_release_lock_completed,
-    _load_overseer_profile_instructions,
-    _overseer_busy,
-    _overseer_check_interval_sec,
-    _overseer_child_env,
-    _overseer_claim_log,
-    _overseer_command,
-    _overseer_dir,
-    _overseer_process_start,
-    _overseer_rate_limited,
-    _overseer_turn_timeout_sec,
-    _overseer_watchdog_incidents,
-    _parse_overseer_verdict,
-    _read_overseer_journal,
-    _read_overseer_state,
-    _resolve_overseer_models,
-    _strip_quoted_markdown_blocks,
-    _write_overseer_state,
-    detect_overseer_anomalies,
-    get_overseer_snapshot,
-    reset_overseer_state,
-    sleep_overseer,
-    stop_overseer_turn,
-    tick_overseer_watchers,
-    trigger_overseer_turn,
-    wake_overseer,
 )
 from server.services.plan_service import (  # noqa: E402
     _SEMVER_CORE_RE,
@@ -775,10 +719,6 @@ def _dispatch_plan_get(handler: WorkflowHandler, path: str, qs: dict[str, list[s
     return plan_routes.handle_get(handler, path, project_id)
 
 
-def _dispatch_overseer_get(handler: WorkflowHandler, path: str, qs: dict[str, list[str]], project_id: str | None) -> bool:
-    return overseer_routes.handle_get(handler, path, qs, project_id)
-
-
 def _dispatch_dashboard_get(handler: WorkflowHandler, path: str, qs: dict[str, list[str]], project_id: str | None) -> bool:
     return dashboard_routes.handle_get(handler, path, qs, project_id)
 
@@ -856,17 +796,6 @@ def _dispatch_plan_post(
     return plan_routes.handle_post(handler, path, body, proj, project_dir, orch_dir)
 
 
-def _dispatch_overseer_post(
-    handler: WorkflowHandler,
-    path: str,
-    body: dict[str, Any],
-    proj: dict[str, Any],
-    project_dir: Path,
-    orch_dir: Path,
-) -> bool:
-    return overseer_routes.handle_post(handler, path, body, proj, project_dir, orch_dir)
-
-
 def _dispatch_pipeline_post(
     handler: WorkflowHandler,
     path: str,
@@ -910,7 +839,6 @@ GET_ROUTES: dict[str, Callable[..., bool]] = {
     "/api/automation": _dispatch_automation_get,
     "/api/pm-chat": _dispatch_pm_chat_get,
     "/api/plan/status": _dispatch_plan_get,
-    "/api/overseer": _dispatch_overseer_get,
     "/api/state": _dispatch_dashboard_get,
     "/api/activity": _dispatch_dashboard_get,
     "/api/github/prs": _dispatch_github_get,
@@ -944,7 +872,6 @@ POST_ROUTES: dict[str, tuple[str, Callable[..., bool]]] = {
     "/api/persistence/settings": ("project", _dispatch_persistence_post),
     "/api/plan/upload": ("project", _dispatch_plan_post),
     "/api/plan/stop": ("project", _dispatch_plan_post),
-    "/api/overseer/action": ("project", _dispatch_overseer_post),
     "/api/pipeline/start": ("project", _dispatch_pipeline_post),
     "/api/pipeline/stop": ("project", _dispatch_pipeline_post),
     "/api/pipeline/overrides": ("project", _dispatch_pipeline_post),

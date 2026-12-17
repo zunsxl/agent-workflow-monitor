@@ -27,6 +27,17 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = REPO_ROOT / "tests"
 
@@ -57,6 +68,7 @@ TIER2_SECURITY_MODULES: tuple[str, ...] = ("test_security.py",)
 
 TIER3_E2E_MODULES: tuple[str, ...] = (
     "test_persistence_e2e.py",
+    "test_hard_strict_baseline_e2e.py",
     "test_persistence_pipeline.py",
     "test_e2e_pipeline.py",
     "test_server.py",
@@ -71,12 +83,12 @@ HEAVIEST_FIRST_WEIGHT: dict[str, int] = {
     "test_server.py": 950,
     "test_persistence_pipeline.py": 900,
     "test_persistence_e2e.py": 850,
+    "test_hard_strict_baseline_e2e.py": 830,
     "test_e2e_pipeline.py": 800,
     "test_orchestrator.py": 750,
     "test_codex_worker.py": 700,
     "test_look_lock_pdf.py": 650,
     "test_security.py": 600,
-    "test_overseer.py": 500,
     "test_runtime_integrity.py": 450,
     "test_reverification.py": 400,
     "test_state_cache.py": 350,

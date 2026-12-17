@@ -2164,7 +2164,7 @@
     if (!els.overseerStrip) return;
     const proj = (d && d.project) || {};
     const ov = (d && d.overseer) || null;
-    if (!ov || proj.local_cloned === false) {
+    if (!ov || ov.retired || proj.local_cloned === false) {
       if (state._renderKeys.overseerStrip !== "hidden") {
         state._renderKeys.overseerStrip = "hidden";
         els.overseerStrip.style.display = "none";

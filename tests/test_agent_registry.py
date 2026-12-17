@@ -178,9 +178,13 @@ class TestAgentRegistryAndHydration(unittest.TestCase):
         if not ((sibling_agents / "registry.json").is_file() and (sibling_twom / "project-profile.json").is_file()):
             self.skipTest("Sibling zunsxl/agents or the-winds-of-murim checkout not present")
         reg = agent_registry.load_agents_registry(agents_dir=sibling_agents)
-        self.assertEqual(len(reg["roles"]), 12)
+        self.assertEqual(len(reg["roles"]), 5)
+        self.assertEqual(
+            {r["id"] for r in reg["roles"]},
+            {"planner", "implementer", "technical-artist", "code-reviewer", "art-reviewer"},
+        )
         for role in reg["roles"]:
-            res = agent_registry.render_role_profile(role["id"], sibling_twom, agents_dir=sibling_agents)
+            res = agent_registry.render_role_profile(role["id"], sibling_twom, agents_dir=sibling_agents, strict=True)
             self.assertTrue(res["rendered"].strip(), f"Empty render for {role['id']}")
             self.assertEqual(res["missing_keys"], [], f"Missing keys for {role['id']}: {res['missing_keys']}")
             self.assertIn("The Winds of Murim", res["rendered"])

@@ -50,6 +50,7 @@ from common import (  # noqa: E402
     terminate_process_tree,
     utc_now_iso,
 )
+from strict_baseline import sanitize_command_line  # noqa: E402
 
 VERSION = "5.1.0"
 DEFAULT_INTERVAL_SEC = 30
@@ -582,21 +583,23 @@ class WatchdogDaemon:
         self.prev_global_win_cpu: dict[int, float] = {}
 
     def log_health(self, msg: str) -> None:
+        safe_msg = sanitize_command_line(msg)
         try:
             if self.health_log.exists() and self.health_log.stat().st_size > HEALTH_LOG_MAX_BYTES:
                 os.replace(self.health_log, self.wd_dir / "health.log.1")
             with self.health_log.open("a", encoding="utf-8") as fh:
-                fh.write(f"{utc_now_iso()} {msg}\n")
+                fh.write(f"{utc_now_iso()} {safe_msg}\n")
         except OSError:
             return
 
     def log_alert(self, msg: str) -> None:
+        safe_msg = sanitize_command_line(msg)
         self.alerts_count += 1
         try:
             if self.alerts_log.exists() and self.alerts_log.stat().st_size > ALERTS_LOG_MAX_BYTES:
                 os.replace(self.alerts_log, self.wd_dir / "alerts.log.1")
             with self.alerts_log.open("a", encoding="utf-8") as fh:
-                fh.write(f"{utc_now_iso()} {msg}\n")
+                fh.write(f"{utc_now_iso()} {safe_msg}\n")
         except OSError:
             return
         self.log_health(f"ALERT {msg}")

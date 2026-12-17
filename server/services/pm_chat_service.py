@@ -53,13 +53,14 @@ def _pm_chat_dir(orch_dir: Path) -> Path:
 
 
 def _find_pm_profile_json(project_dir: Path | None) -> Path | None:
-    if project_dir and project_dir.is_dir():
-        proj_p = project_dir / ".pi" / "profiles" / "product-manager.json"
-        if proj_p.is_file():
-            return proj_p
-    global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / "product-manager.json"
-    if global_p.is_file():
-        return global_p
+    for fname in ("planner.json", "product-manager.json"):
+        if project_dir and project_dir.is_dir():
+            proj_p = project_dir / ".pi" / "profiles" / fname
+            if proj_p.is_file():
+                return proj_p
+        global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / fname
+        if global_p.is_file():
+            return global_p
     return None
 
 
@@ -275,7 +276,7 @@ def send_pm_chat_message(
     instr = _load_pm_profile_instructions(project_dir)
     parts: list[str] = []
     if instr:
-        parts.append(f"## Role Profile Instructions (product-manager)\n\n{instr}")
+        parts.append(f"## Role Profile Instructions (planner)\n\n{instr}")
     parts.append("Note: You are chatting interactively with the project owner inside Agent Workflow Monitor.")
     local_ll = project_dir / "tools" / "art" / "run_look_lock.py"
     monitor_ll = APP_DIR / "tools" / "art" / "run_look_lock.py"
@@ -300,7 +301,7 @@ def send_pm_chat_message(
     if use_pi_profile:
         cmd = [
             "pi-profile",
-            "product-manager",
+            "planner",
             "--",
             "-p",
             "--session",

@@ -34,7 +34,6 @@ if str(SCRIPT_DIR) not in sys.path:
 from build_ticket_brief import (  # noqa: E402
     ParsedTechSpec,
     TicketSpec,
-    build_remediation_brief_markdown,
     build_review_brief_markdown,
     build_ticket_brief_markdown,
     detect_version_label,
@@ -182,6 +181,36 @@ def _load_active_metas(repo_root: Path) -> list[dict[str, Any]]:
 def _ticket_requires_hardware(ticket: TicketSpec) -> bool:
     hint = f"{ticket.hardware_notes} {ticket.verification_cmd}".lower()
     return any(tok in hint for tok in ("gpu", "serialized", "playtest", "ue5 editor", "exclusive", "--suite engine", "--suite playtest", "--suite all"))
+
+
+def validate_ticket_dag_integrity(tickets: Sequence[TicketSpec]) -> list[str]:
+    """Detect unknown/dangling Depends On references and dependency cycles via Kahn's topological sort."""
+    errors: list[str] = []
+    by_id = {t.ticket_id: t for t in tickets}
+    in_degree: dict[str, int] = {t.ticket_id: 0 for t in tickets}
+    dependents: dict[str, list[str]] = {t.ticket_id: [] for t in tickets}
+    for t in tickets:
+        for dep in t.depends_on:
+            if dep == t.ticket_id:
+                errors.append(f"Self-dependency cycle on ticket {t.ticket_id}.")
+            elif dep not in by_id:
+                errors.append(f"Ticket {t.ticket_id} depends on unknown ticket '{dep}'.")
+            else:
+                in_degree[t.ticket_id] += 1
+                dependents[dep].append(t.ticket_id)
+    queue = [tid for tid, deg in in_degree.items() if deg == 0]
+    visited = 0
+    while queue:
+        cur = queue.pop(0)
+        visited += 1
+        for nxt in dependents[cur]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+    if visited < len(tickets):
+        cyclic = sorted(tid for tid, deg in in_degree.items() if deg > 0)
+        errors.append(f"Dependency cycle detected involving ticket(s): {', '.join(cyclic)}.")
+    return errors
 
 
 def compute_dag_plan(
@@ -433,10 +462,10 @@ def build_child_prompt(ctx: LaunchContext) -> str:
     """Assemble the standardized child dispatch prompt with context-packet and shift-left rules."""
     sections: list[str] = []
     role_doc = resolve_role_doc_path(ctx.repo_root, ctx.role.role_key)
-    # Include hydrated role profile instructions in the prompt when running headless providers
-    # that do not forward a project-local profile file.
+    # Single-source prompt hydration: inline hydrated role instructions ONCE for ALL providers
+    # (never rely on stale ~/.pi-profile-switch/profiles/*.json addendums or ask the agent to re-read from disk).
     inlined_role = False
-    if ctx.runtime == "pi-profile" and ctx.provider == "antigravity":
+    if ctx.runtime == "pi-profile":
         instructions = _load_role_instructions(ctx.repo_root, ctx.role.profile_name)
         if instructions:
             sections.append(f"## Role Profile Instructions ({ctx.role.profile_name})\n\n{instructions}")
@@ -456,14 +485,14 @@ def build_child_prompt(ctx: LaunchContext) -> str:
 
     if inlined_role:
         rule_1 = (
-            f"1. Your Role Profile Instructions ({role_doc}) are already inlined above — do NOT re-read {role_doc} on disk. "
+            f"1. Your Role Profile Instructions are already inlined above — do NOT re-read {role_doc} or `project-profile.json` from disk. "
             f"Read the Compiled Ticket Context Packet ({brief}) in full before making any edits; consult full spec/decision files "
-            "and project-profile.json on demand only if a cross-section check is needed."
+            "on demand only if a cross-section check is needed."
         )
     else:
         rule_1 = (
             f"1. Read {role_doc} and the Compiled Ticket Context Packet ({brief}) in full before making any edits; "
-            "consult full spec/decision files and project-profile.json on demand only if a cross-section check is needed."
+            "consult full spec/decision files on demand only if a cross-section check is needed."
         )
 
     rules = [
@@ -522,9 +551,7 @@ def build_child_prompt(ctx: LaunchContext) -> str:
 
 
 def build_dispatch_command(ctx: LaunchContext, prompt_file: Path) -> list[str]:
-    """Build the headless pi-profile or agy invocation argument list (prompt read from file by wrapper)."""
-    if ctx.runtime == "agy":
-        return ["agy", "-p", "__PROMPT_PLACEHOLDER__", "--model", ctx.model]
+    """Build the headless pi-profile invocation argument list (prompt read from file by wrapper)."""
     base = [
         "pi-profile",
         ctx.role.profile_name,
@@ -824,15 +851,10 @@ def _resolve_launch_context(args: argparse.Namespace, repo_root: Path) -> Launch
     )
 
 
-def _lookup_ticket_optional(tech_spec: Path, ticket_id: str) -> TicketSpec | None:
-    tickets = parse_technical_spec_tickets(tech_spec)
-    return next((t for t in tickets if t.ticket_id == ticket_id), None)
-
-
 def _infer_role_key(mode: str, ticket_spec: TicketSpec | None) -> str:
     if ticket_spec is not None:
         return ticket_spec.role_key
-    mode_defaults = {"code-review": "code-reviewer", "art-review": "art-reviewer", "visual-review": "designer"}
+    mode_defaults = {"code-review": "code-reviewer", "art-review": "art-reviewer", "visual-review": "art-reviewer"}
     if mode in mode_defaults:
         return mode_defaults[mode]
     raise ValueError("--role is required when ticket ID is not an ARCH-NNN row in the technical spec.")
@@ -1194,7 +1216,7 @@ def _add_launch_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser])
     p.add_argument("--worktree", type=Path, default=None)
     p.add_argument("--profile", choices=tuple(WATCHDOG_PROFILES), default=None)
     p.add_argument("--hardware", choices=("GRANTED", "DEFERRED"), default="DEFERRED")
-    p.add_argument("--runtime", choices=("pi-profile", "agy"), default="pi-profile")
+    p.add_argument("--runtime", choices=("pi-profile",), default="pi-profile")
     p.add_argument("--provider", default=None)
     p.add_argument("--model", default=None)
     p.add_argument("--thinking", default=None)

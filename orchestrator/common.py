@@ -75,6 +75,14 @@ WATCHDOG_PROFILES: dict[str, WatchdogProfile] = {
 }
 
 ROLE_ROUTES: dict[str, RoleRoute] = {
+    "planner": RoleRoute(
+        "planner",
+        "planner",
+        "agents/planner.md",
+        "gemini-4-neon",
+        "high",
+        "gemini-4-neon-high",
+    ),
     "implementer": RoleRoute(
         "implementer",
         "implementer",
@@ -87,23 +95,6 @@ ROLE_ROUTES: dict[str, RoleRoute] = {
         "technical-artist",
         "technical-artist",
         "agents/technical-artist.md",
-        "gpt-6.3-astra",
-        "high",
-        "gemini-4-neon-high",
-        pi_provider="openai-codex",
-    ),
-    "character-artist": RoleRoute(
-        "character-artist",
-        "character-artist",
-        "agents/character-artist.md",
-        "gemini-4-neon",
-        "high",
-        "gemini-4-neon-high",
-    ),
-    "designer": RoleRoute(
-        "designer",
-        "designer",
-        "agents/designer.md",
         "gpt-6.3-astra",
         "high",
         "gemini-4-neon-high",
@@ -125,19 +116,39 @@ ROLE_ROUTES: dict[str, RoleRoute] = {
         "gemini-4-neon",
         "high",
         "gemini-4-neon-high",
+        read_only=True,
+    ),
+    # Legacy compatibility keys routed cleanly onto the 5 canonical roles
+    "character-artist": RoleRoute(
+        "character-artist",
+        "technical-artist",
+        "agents/technical-artist.md",
+        "gpt-6.3-astra",
+        "high",
+        "gemini-4-neon-high",
+        pi_provider="openai-codex",
+    ),
+    "designer": RoleRoute(
+        "designer",
+        "art-reviewer",
+        "agents/art-reviewer.md",
+        "gemini-4-neon",
+        "high",
+        "gemini-4-neon-high",
+        read_only=True,
     ),
     "product-manager": RoleRoute(
         "product-manager",
-        "product-manager",
-        "agents/product-manager.md",
+        "planner",
+        "agents/planner.md",
         "gemini-4-neon",
         "high",
         "gemini-4-neon-high",
     ),
     "pm-cold-review": RoleRoute(
         "pm-cold-review",
-        "product-manager",
-        "agents/product-manager.md",
+        "planner",
+        "agents/planner.md",
         "gemini-4-neon",
         "high",
         "gemini-4-neon-high",
@@ -146,16 +157,16 @@ ROLE_ROUTES: dict[str, RoleRoute] = {
     ),
     "software-architect": RoleRoute(
         "software-architect",
-        "software-architect",
-        "agents/software-architect.md",
+        "planner",
+        "agents/planner.md",
         "gemini-4-neon",
         "high",
         "gemini-4-neon-high",
     ),
     "architect-cold-review": RoleRoute(
         "architect-cold-review",
-        "software-architect",
-        "agents/software-architect.md",
+        "planner",
+        "agents/planner.md",
         "gemini-4-neon",
         "high",
         "gemini-4-neon-high",
@@ -164,8 +175,8 @@ ROLE_ROUTES: dict[str, RoleRoute] = {
     ),
     "orchestrator": RoleRoute(
         "orchestrator",
-        "orchestrator",
-        "agents/orchestrator.md",
+        "planner",
+        "agents/planner.md",
         "gemini-4-neon",
         "high",
         "gemini-4-neon-high",
@@ -173,6 +184,9 @@ ROLE_ROUTES: dict[str, RoleRoute] = {
 }
 
 ROLE_ALIASES: dict[str, str] = {
+    "planner": "planner",
+    "lead planner": "planner",
+    "lead-planner": "planner",
     "product manager": "product-manager",
     "product-manager": "product-manager",
     "pm": "product-manager",
@@ -443,9 +457,9 @@ def resolve_role_routing(
     """
     role = ROLE_ROUTES[role_key]
     ov = (run_overrides or {}).get(role_key, {})
-    user_def = load_user_default_models().get(role_key, {}) if runtime != "agy" else {}
+    user_def = load_user_default_models().get(role_key, {})
     default_provider = user_def.get("provider") or role.pi_provider
-    default_model = role.agy_model if runtime == "agy" else (user_def.get("model") or role.pi_model)
+    default_model = user_def.get("model") or role.pi_model
     default_thinking = user_def.get("thinking") or role.pi_thinking
     if force_cli:
         provider = cli_provider or ov.get("provider") or default_provider
@@ -850,6 +864,8 @@ OUTPUT_TRUNCATED_RE = re.compile(
 WIP_COMMIT_RE = re.compile(r"^WIP(?:\s*[:\-(\[]|\b)", re.I)
 FORBIDDEN_COMMIT_PREFIXES: tuple[str, ...] = (
     ".env.local",
+    ".workflow-monitor",
+    ".orchestrator/",
     "Saved/Logs/orchestrator/",
     "Binaries/",
     "Intermediate/",

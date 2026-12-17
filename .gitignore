@@ -7,3 +7,6 @@ server.log
 .DS_Store
 .env
 .env.local
+Saved/
+.workflow-monitor
+

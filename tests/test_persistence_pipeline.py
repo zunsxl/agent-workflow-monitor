@@ -246,11 +246,14 @@ sys.exit(0)
                 fake_pi,
                 """#!/usr/bin/env bash
 ROLE="$1"
-if [[ "$ROLE" == "orchestrator" ]]; then
+HEAD_SHA="$(git rev-parse --verify HEAD 2>/dev/null || echo 1234567890abcdef)"
+if [[ "$ROLE" == "implementer" ]]; then
+  git tag -f v0.1.1 >/dev/null 2>&1 || true
+  git push -f origin refs/tags/v0.1.1 >/dev/null 2>&1 || true
   echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Released.\\nRELEASE_TAG: v0.1.1\\nRELEASE_URL: https://github.com/zunsxl/demo-repo/releases/tag/v0.1.1\\nVERDICT: PASS"}]}}'
   exit 0
 fi
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"VERDICT: PASS"}]}}'
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Reviewed.\\nVERDICT_JSON:\\n```json\\n{\\"schemaVersion\\":1,\\"role\\":\\"%s\\",\\"verdict\\":\\"PASS\\",\\"head_sha\\":\\"%s\\",\\"merge_hold_detected\\":false,\\"checks_run\\":[],\\"blocking_issues\\":[]}\\n```\\nVERDICT: PASS"}]}}\\n' "$ROLE" "$HEAD_SHA"
 exit 0
 """,
             )
@@ -422,19 +425,32 @@ echo "PASS: all deterministic quality gates green"
                 f"""#!/usr/bin/env bash
 set -euo pipefail
 ROLE="$1"
+HEAD_SHA="$(git rev-parse --verify HEAD 2>/dev/null || echo 1234567890abcdef)"
+emit_verdict() {{
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json, sys
+role, verdict, head_sha, note = sys.argv[1:5]
+issues = [] if verdict == "PASS" else [{{"severity": "HIGH", "path": ".code-fixed", "summary": note, "fix": "create .code-fixed"}}]
+vjson = {{"schemaVersion": 1, "role": role, "verdict": verdict, "head_sha": head_sha, "merge_hold_detected": False, "checks_run": [], "blocking_issues": issues}}
+text = f"{{note}}\\nVERDICT_JSON:\\n```json\\n{{json.dumps(vjson)}}\\n```\\nVERDICT: {{verdict}}"
+print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": text}}]}}}}))
+PY
+}}
 if [[ "$ROLE" == "art-reviewer" ]]; then
-  echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Art check complete.\\nVERDICT: PASS"}}]}}}}'
+  emit_verdict "art-reviewer" "PASS" "$HEAD_SHA" "Art check complete."
   exit 0
 fi
 if [[ "$ROLE" == "code-reviewer" ]]; then
   if [[ ! -f "{code_marker}" ]]; then
-    echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Found bug: missing .code-fixed.\\nVERDICT: FAIL"}}]}}}}'
+    emit_verdict "code-reviewer" "FAIL" "$HEAD_SHA" "Found bug: missing .code-fixed."
     exit 0
   fi
-  echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Code looks solid.\\nVERDICT: PASS"}}]}}}}'
+  emit_verdict "code-reviewer" "PASS" "$HEAD_SHA" "Code looks solid."
   exit 0
 fi
-if [[ "$ROLE" == "orchestrator" ]]; then
+if [[ "$ROLE" == "implementer" ]]; then
+  git tag -f v0.1.0 >/dev/null 2>&1 || true
+  git push -f origin refs/tags/v0.1.0 >/dev/null 2>&1 || true
   echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Built artifacts and published GitHub Release.\\nRELEASE_TAG: v0.1.0\\nRELEASE_URL: https://github.com/zunsxl/orch-demo/releases/tag/v0.1.0\\nVERDICT: PASS"}}]}}}}'
   exit 0
 fi

@@ -58,15 +58,16 @@ class TestCommonBoundaries(unittest.TestCase):
         import agent_registry
 
         reg = agent_registry.load_agents_registry()
-        for role_key in ("designer", "technical-artist"):
-            route = orch_common.ROLE_ROUTES[role_key]
-            self.assertEqual(route.pi_provider, "openai-codex")
-            self.assertEqual(route.pi_model, "gpt-6.3-astra")
-            self.assertEqual(route.pi_thinking, "high")
-            self.assertIn(role_key, reg["role_map"])
+        self.assertEqual(
+            set(reg["role_map"].keys()),
+            {"planner", "implementer", "technical-artist", "code-reviewer", "art-reviewer"},
+        )
+        ta = orch_common.ROLE_ROUTES["technical-artist"]
+        self.assertEqual((ta.pi_provider, ta.pi_model, ta.pi_thinking), ("openai-codex", "gpt-6.3-astra", "high"))
         impl = orch_common.ROLE_ROUTES["implementer"]
         self.assertEqual((impl.pi_provider, impl.pi_model, impl.pi_thinking), ("antigravity", "gemini-4-hydrogen", "high"))
-        self.assertIn("implementer", reg["role_map"])
+        self.assertTrue(orch_common.ROLE_ROUTES["code-reviewer"].read_only)
+        self.assertTrue(orch_common.ROLE_ROUTES["art-reviewer"].read_only)
 
 
 def _make_sample_spec_repo(root: Path) -> tuple[Path, Path]:
@@ -520,7 +521,7 @@ class TestAuditAndMerge(unittest.TestCase):
                 {"run_id": "r2", "exit_code": 0, "log_file": str(log_file)},
             )
             res = orch_audit.run_ticket_audit(
-                orch_audit.AuditConfig(repo, wt, base_sha, "ARCH-002", "designer", ["tests/playtest/baselines/"], [])
+                orch_audit.AuditConfig(repo, wt, base_sha, "ARCH-002", "technical-artist", ["tests/playtest/baselines/"], [])
             )
             self.assertFalse(res.passed)
             self.assertTrue(any("PREMATURE_EXIT_INCOMPLETE" in f for f in res.failures))
@@ -529,7 +530,7 @@ class TestAuditAndMerge(unittest.TestCase):
             orch_common.atomic_write_text(log_file, "## Completion Report\nBaseline promoted.\n")
             allowed_res = orch_audit.run_ticket_audit(
                 orch_audit.AuditConfig(
-                    repo, wt, base_sha, "ARCH-002", "designer", ["tests/playtest/baselines/"], [], allow_baselines=True
+                    repo, wt, base_sha, "ARCH-002", "technical-artist", ["tests/playtest/baselines/"], [], allow_baselines=True
                 )
             )
             self.assertTrue(allowed_res.passed, allowed_res.failures)
@@ -596,6 +597,7 @@ class TestPipelineAndSpecModelOverrides(unittest.TestCase):
             )
 
     def test_verify_architect_handoff_requires_tickets_without_approval_gate(self) -> None:
+        """Hard-Strict Baseline: verify_architect_handoff rejects missing tickets AND unapproved drafts AND DAG overlaps."""
         with tempfile.TemporaryDirectory() as td:
             wt = Path(td)
             spec = wt / "docs" / "specs" / "v0.3.0-technical-spec.md"
@@ -605,8 +607,21 @@ class TestPipelineAndSpecModelOverrides(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("Implementation Tickets", msg)
 
-            # Passes directly without needing `Status: Approved` once tickets & gates are valid
-            spec.write_text("# v0.3.0 Technical Spec\n\n## Implementation Tickets\n", encoding="utf-8")
+            # Unapproved draft MUST be rejected under Hard-Strict Baseline
+            spec.write_text("# v0.3.0 Technical Spec\n**Status:** Draft\n\n## Implementation Tickets\n", encoding="utf-8")
+            ok_draft, msg_draft = orch_pipeline.verify_architect_handoff(wt, "v0.3.0")
+            self.assertFalse(ok_draft)
+            self.assertIn("Status: Approved", msg_draft)
+
+            # Approved spec with valid disjoint ticket table passes
+            spec.write_text(
+                "# v0.3.0 Technical Spec\n**Status:** Approved\n\n"
+                "## Implementation Tickets\n\n"
+                "| ID | Title | Owner | Scope and contract | Depends on | ACs | Checks |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| `ARCH-001` | Core | `Implementer` | `Owns:` `Source/a.cpp` | None | `AC-001` | `T-01` |\n",
+                encoding="utf-8",
+            )
             ok2, _ = orch_pipeline.verify_architect_handoff(wt, "v0.3.0")
             self.assertTrue(ok2)
 
@@ -794,9 +809,9 @@ class TestPipelineAndSpecModelOverrides(unittest.TestCase):
             execs = [json.loads(ln) for ln in exec_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(execs), 4)
 
-            # Assert execution #1 (cold review on antigravity/gemini-4-neon/high, strictly read-only)
+            # Assert execution #1 (cold review on antigravity/gemini-4-neon/high, strictly read-only, canonical planner profile)
             a1 = execs[0]["argv"]
-            self.assertEqual(a1[0], "software-architect")
+            self.assertEqual(a1[0], "planner")
             self.assertEqual(a1[a1.index("--provider") + 1], "antigravity")
             self.assertEqual(a1[a1.index("--model") + 1], "gemini-4-neon")
             self.assertEqual(a1[a1.index("--thinking") + 1], "high")
@@ -812,17 +827,17 @@ class TestPipelineAndSpecModelOverrides(unittest.TestCase):
             self.assertEqual(a2[a2.index("--tools") + 1], "read,grep,find,ls")
             self.assertIsNone(execs[1]["acp_auto"])
 
-            # Assert execution #3 (SOFTWARE-ARCHITECT on openai-codex/gpt-6.3-astra/medium)
+            # Assert execution #3 (SOFTWARE-ARCHITECT routed onto canonical planner profile)
             a3 = execs[2]["argv"]
-            self.assertEqual(a3[0], "software-architect")
+            self.assertEqual(a3[0], "planner")
             self.assertEqual(a3[a3.index("--provider") + 1], "openai-codex")
             self.assertEqual(a3[a3.index("--model") + 1], "gpt-6.3-astra")
             self.assertEqual(a3[a3.index("--thinking") + 1], "medium")
             self.assertNotIn("--tools", a3)
 
-            # Assert execution #4 (ORCHESTRATOR on google-ai-ultra/gemini-2.5-pro/low, subagent + openwiki excluded)
+            # Assert execution #4 (ORCHESTRATOR routed onto canonical planner profile, subagent + openwiki excluded)
             a4 = execs[3]["argv"]
-            self.assertEqual(a4[0], "orchestrator")
+            self.assertEqual(a4[0], "planner")
             self.assertEqual(a4[a4.index("--provider") + 1], "google-ai-ultra")
             self.assertEqual(a4[a4.index("--model") + 1], "gemini-2.5-pro")
             self.assertEqual(a4[a4.index("--thinking") + 1], "low")

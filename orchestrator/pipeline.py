@@ -355,10 +355,10 @@ def build_architect_prompt(
         else f"ROLE PROFILE: Follow {role_doc} strictly (Mode: Autonomous Monitor-Triggered Pipeline Pass — Phase 1: Technical Spec Draft & Pre-Review Quality Gates)."
     )
     step1_line = (
-        f"1. Your Software Architect role instructions ({role_doc}) are already inlined above — do NOT re-read {role_doc} on disk. "
-        f"Read docs/specs/{version}.md, project-profile.json, docs/decisions.md, docs/art-direction.md, and affected repo directories in full."
+        f"1. Your Planner/Architect role instructions and project-profile context are already inlined above — do NOT re-read {role_doc} or `project-profile.json` on disk. "
+        f"Read docs/specs/{version}.md (if present), docs/decisions.md, docs/art-direction.md, and affected repo directories."
         if instructions
-        else f"1. Read {role_doc}, docs/specs/{version}.md, project-profile.json, docs/decisions.md, docs/art-direction.md, and affected repo directories in full."
+        else f"1. Read {role_doc}, docs/specs/{version}.md (if present), docs/decisions.md, docs/art-direction.md, and affected repo directories."
     )
     body = "\n".join(
         [
@@ -560,7 +560,7 @@ def build_release_lock_prompt(
             f"2. Push `{version}-impl`, open/update PR to `main`, and merge `{branch}` and `{version}-impl` into `main`.",
             f"3. Run Win64 `Shipping` build + `T-TOOL-06` notices verification (if applicable to this repo).",
             f"4. Tag `{version}` on `main`, publish the GitHub Release (`gh release create {version}`), and clean up temporary milestone worktrees and merged local branches.",
-            "5. Output a concise Stage 3 Release Completion Report and exit 0.",
+            f"5. Output a concise Stage 3 Release Completion Report ending with `RELEASE_TAG: {version}` and `VERDICT: PASS` (or `VERDICT: FAIL` on any error) and exit 0.",
         ]
     )
     if instructions:
@@ -859,7 +859,9 @@ def _run_stage_agent(
         cmd.extend(["--tools", "read,grep,find,ls"])
     elif not allow_subagent:
         cmd.extend(["--exclude-tools", "subagent,openwiki_*"])
-    cmd.extend(["--", prompt_text])
+    use_stdin_prompt = os.name == "nt" and len(prompt_text.encode("utf-8")) > 20_000
+    if not use_stdin_prompt:
+        cmd.extend(["--", prompt_text])
 
     cmd_display = " ".join(
         shlex.quote(tok if tok != prompt_text else "__PROMPT_PLACEHOLDER__") for tok in cmd
@@ -953,6 +955,7 @@ def _run_stage_agent(
         provider=provider,
         model=model,
         thinking=thinking,
+        prompt_stdin_text=(prompt_text if use_stdin_prompt else None),
         on_spawn=_on_spawn,
         popen_fn=subprocess.Popen,
     )
@@ -1035,6 +1038,19 @@ def _handoff_gate_disk_cache_path(worktree: Path) -> Path | None:
         return None
 
 
+def _resolve_repo_python(worktree: Path) -> str:
+    """Prefer the project's provisioned Python venv (Windows or POSIX) before falling back to sys.executable."""
+    for rel in (
+        Path(".venv") / "Scripts" / "python.exe",
+        Path(".venv") / "bin" / "python",
+        Path(".venv") / "bin" / "python3",
+    ):
+        cand = worktree / rel
+        if cand.is_file():
+            return str(cand)
+    return sys.executable
+
+
 def _run_handoff_quality_gates(
     worktree: Path,
     gates: tuple[str, ...],
@@ -1059,8 +1075,7 @@ def _run_handoff_quality_gates(
                 _HANDOFF_GATE_PASS_CACHE[cache_key] = True
                 return True, ""
 
-    py_bin = worktree / ".venv" / "bin" / "python"
-    exe = str(py_bin) if py_bin.is_file() else sys.executable
+    exe = _resolve_repo_python(worktree)
     proc = subprocess.run(
         [exe, str(gate_script), *gates_tuple, "--spec", spec_rel],
         cwd=str(worktree),
@@ -1109,13 +1124,29 @@ def verify_pm_handoff(worktree: Path, version: str) -> tuple[bool, str]:
 
 
 def verify_architect_handoff(worktree: Path, version: str) -> tuple[bool, str]:
-    """Deterministic post-architect sanity gate before handing off directly to Orchestrator."""
+    """Hard-Strict deterministic post-plan gate: requires Status: Approved, valid DAG, zero overlaps, and passing gates."""
     tech_spec = worktree / "docs" / "specs" / f"{version}-technical-spec.md"
     if not tech_spec.is_file():
         return False, f"Missing companion technical spec: {tech_spec.name}"
     text = tech_spec.read_text(encoding="utf-8", errors="replace")
     if "## Implementation Tickets" not in text:
         return False, f"{tech_spec.name} is missing `## Implementation Tickets`."
+    if not STATUS_APPROVED_RE.search(text):
+        return False, f"{tech_spec.name} is missing `Status: Approved` (hard-strict baseline refuses unapproved drafts)."
+
+    # Deterministic DAG & disjoint parallel Owns pre-flight validation
+    try:
+        parsed_tickets = parse_technical_spec_tickets(tech_spec)
+        if parsed_tickets:
+            dag_errors = orch_dispatch.validate_ticket_dag_integrity(parsed_tickets)
+            if dag_errors:
+                return False, f"{tech_spec.name} failed DAG pre-flight: {'; '.join(dag_errors[:3])}"
+            dag_plan = orch_dispatch.compute_dag_plan(parsed_tickets, set(), set(), {})
+            overlaps = dag_plan.get("spec_same_group_overlaps") or dag_plan.get("spec_dag_incomparable_overlaps") or []
+            if overlaps:
+                return False, f"{tech_spec.name} failed DAG pre-flight: parallel Owns overlap detected ({overlaps[:3]})."
+    except Exception as exc:
+        return False, f"{tech_spec.name} failed deterministic DAG validation: {exc}"
 
     ok, err = _run_handoff_quality_gates(
         worktree,
@@ -1125,7 +1156,7 @@ def verify_architect_handoff(worktree: Path, version: str) -> tuple[bool, str]:
     )
     if not ok:
         return False, err
-    return True, "Technical spec verified (quality gates PASS) — handing off to Orchestrator."
+    return True, "Technical spec verified (Status: Approved, DAG clean, quality gates PASS) — handing off to Orchestrator."
 
 
 def _find_live_stage_pid(repo_root: Path, version: str, stage_id: str) -> int | None:
@@ -2547,8 +2578,7 @@ def cmd_stage_start(args: argparse.Namespace) -> int:
         run_cwd = impl_wt if impl_wt else repo_root
         gate_script = run_cwd / "quality-gates" / "run_gates.py"
         if gate_script.is_file():
-            py_bin = run_cwd / ".venv" / "bin" / "python"
-            exe = str(py_bin) if py_bin.is_file() else sys.executable
+            exe = _resolve_repo_python(run_cwd)
             gate_cmd = [
                 exe,
                 str(gate_script),
@@ -2556,6 +2586,7 @@ def cmd_stage_start(args: argparse.Namespace) -> int:
                 "correctness-maintainability",
                 "security-privacy",
                 "art-quality",
+                "--run-tests",
                 "--spec",
                 str(tech_spec),
             ]
@@ -3087,7 +3118,10 @@ def run_deterministic_wave_controller(
                     "--ticket", tid,
                     "--worktree", str(wt_path),
                     "--base-sha", ticket_base,
+                    "--run-gates",
                 ]
+                if os.environ.get("WORKFLOW_STRICT_SCHEMA", "1").strip().lower() not in ("0", "false", "no", "off"):
+                    audit_argv.append("--strict-schema")
                 if log_file_str:
                     audit_argv.extend(["--log-file", log_file_str])
                 a_buf = io.StringIO()

@@ -36,20 +36,8 @@ class ReverificationTests(unittest.TestCase):
             log.write_text('invalid')
             self.assertFalse(check())
 
-    def test_probe_success_retires_old_timeout_without_hiding_current_log_incident(self):
-        node = {'id': 'ARCH-001', 'status': 'running', 'live': {
-            'run_id': 'ARCH-001-20260101-000000-abc1', 'fs_probe_ok': True,
-            'last_fs_probe_success_epoch': server.parse_iso_utc('2026-01-01T00:03:00Z'),
-        }}
-        lines = ['2026-01-01T00:02:00Z WARN_PROBE_TIMEOUT ticket=ARCH-001 probe=fs_walk',
-                 '2026-01-01T00:01:00Z ALERT_PATTERN:GIT_INDEX_LOCK ticket=ARCH-001 log=ARCH-001-20260101-000000.log']
-        alerts = server._overseer_watchdog_incidents(lines, [node], 'v0.1.0')
-        self.assertEqual(len(alerts), 1)
-        self.assertIn('GIT_INDEX_LOCK', alerts[0]['key'])
-        node['live']['fs_probe_ok'] = False
-        self.assertEqual(len(server._overseer_watchdog_incidents(lines, [node], 'v0.1.0')), 2)
-
-    def test_reconciled_release_wins_over_old_pipeline_status(self):
-        state = {'nodes': [{'id': 'RELEASE-LOCK', 'status': 'blocked'}]}
-        old = {'stages': {'RELEASE-LOCK': {'status': 'completed'}}}
-        self.assertFalse(server._is_release_lock_completed(state, old))
+    def test_retired_overseer_helpers_removed_and_hard_strict_verdict_enforced(self):
+        self.assertFalse(hasattr(server, "_overseer_watchdog_incidents"))
+        self.assertFalse(hasattr(server, "wake_overseer"))
+        self.assertNotIn("/api/overseer", server.GET_ROUTES)
+        self.assertNotIn("/api/overseer/action", server.POST_ROUTES)

@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -101,13 +102,14 @@ def _write_plan_status_disk(orch_dir: Path, payload: dict[str, Any]) -> None:
 
 
 def _find_architect_profile_json(project_dir: Path | None) -> Path | None:
-    if project_dir and project_dir.is_dir():
-        proj_p = project_dir / ".pi" / "profiles" / "software-architect.json"
-        if proj_p.is_file():
-            return proj_p
-    global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / "software-architect.json"
-    if global_p.is_file():
-        return global_p
+    for fname in ("planner.json", "software-architect.json"):
+        if project_dir and project_dir.is_dir():
+            proj_p = project_dir / ".pi" / "profiles" / fname
+            if proj_p.is_file():
+                return proj_p
+        global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / fname
+        if global_p.is_file():
+            return global_p
     return None
 
 
@@ -385,10 +387,11 @@ def _build_plan_to_tech_spec_prompt(
             f"- Technical Spec Output: `docs/specs/{version}-technical-spec.md`",
             "",
             "STEPS:",
-            f"1. READ INPUTS: Read `{plan_path}` in full, along with `{doc_ref}`, `project-profile.json` (if present), `docs/decisions.md` (if present), and relevant codebase files referenced by the plan.",
-            f"2. WRITE TECHNICAL SPEC ONLY: Create `docs/specs/{version}-technical-spec.md` translating the uploaded plan into a complete, deterministic, proportionate technical specification covering Overview & architecture, 3-part `ART-XXX` Contracts (if applicable), worktree-safe `ARCH-NNN` tickets under `## Implementation Tickets` with non-overlapping `Owns:` globs and `### Execution Plan`, traceable Test Plan, Version, and Risks & Technical Decisions. IMPORTANT — CHUNKED WRITING (ANTI-TRUNCATION): If the spec exceeds ~15 KB, build it incrementally across bounded turns (`write` then `edit`/append) so you never hit output token limits. CRITICAL: Do NOT create `docs/specs/{version}.md` (product spec) — leave it absent so the Product Manager pipeline watcher recognizes this as a technical-spec PR and hands it directly to Software Architect.",
-            f"3. COMMIT, PUSH & OPEN PR: Stage and commit `docs/specs/{version}-technical-spec.md` (and `docs/decisions.md` only if material technical decisions were added) on branch `{branch}`, push `git push -u origin {branch}`, and open a GitHub Pull Request targeting `{base_branch}` (`gh pr create --base {base_branch} --head {branch} --title \"{version}: Technical Spec — <concise summary>\" --body ...`).",
-            "4. STOP CLEANLY: Do NOT write implementation code, do NOT run implementation tickets, and do NOT merge the PR. Once pushed and the PR is open, report the PR URL and stop.",
+            f"1. READ INPUTS: Your Planner role instructions and project-profile context are already provided in the system prompt — do NOT re-read `{doc_ref}` or `project-profile.json` from disk. Read `{plan_path}` in full, plus `docs/decisions.md` (if present) and relevant codebase files referenced by the plan.",
+            f"2. WRITE TECHNICAL SPEC ONLY: Create `docs/specs/{version}-technical-spec.md` translating the uploaded plan into a complete, deterministic, proportionate technical specification covering Header (`Status: Approved` once gates pass), Overview & architecture, 3-part `ART-XXX` Contracts (if applicable), worktree-safe `ARCH-NNN` tickets under `## Implementation Tickets` assigning only canonical owners (`Implementer` or `Technical Artist`) with non-overlapping `Owns:` globs and `### Execution Plan`, traceable Test Plan, Version, and Risks & Technical Decisions. IMPORTANT — CHUNKED WRITING (ANTI-TRUNCATION): If the spec exceeds ~15 KB, build it incrementally across bounded turns (`write` then `edit`/append) so you never hit output token limits.",
+            f"3. DETERMINISTIC PRE-FLIGHT GATES: Run quality gates (`requirements-architecture`, `security-privacy`) and DAG pre-flight (`dispatch.py plan`) on `docs/specs/{version}-technical-spec.md` before committing.",
+            f"4. COMMIT, PUSH & OPEN PR: Stage and commit `docs/specs/{version}-technical-spec.md` (and `docs/decisions.md` only if material technical decisions were added) on branch `{branch}`, push `git push -u origin {branch}`, and open a GitHub Pull Request targeting `{base_branch}` (`gh pr create --base {base_branch} --head {branch} --title \"{version}: Technical Spec — <concise summary>\" --body ...`).",
+            "5. STOP CLEANLY: Do NOT write implementation code, do NOT run implementation tickets, and do NOT merge the PR. Once pushed and the PR is open, report the PR URL and stop.",
         ]
     )
 
@@ -401,10 +404,52 @@ def _finalize_plan_pr(
     base_branch: str,
     filename: str,
 ) -> tuple[bool, int | None, str, str]:
-    """Ensure the generated technical spec is committed, pushed to origin, and has an open GitHub PR."""
+    """Hard-Strict Plan Finalizer: deterministically validates spec structure, DAG overlaps, and quality gates BEFORE pushing/opening PR."""
     tech_spec = wt_path / "docs" / "specs" / f"{version}-technical-spec.md"
     if not tech_spec.is_file() or not tech_spec.read_text(encoding="utf-8", errors="replace").strip():
-        return False, None, "", f"Software Architect did not create `docs/specs/{version}-technical-spec.md`."
+        return False, None, "", f"Planner did not create `docs/specs/{version}-technical-spec.md`."
+
+    spec_text = tech_spec.read_text(encoding="utf-8", errors="replace")
+    if "## Implementation Tickets" not in spec_text:
+        return False, None, "", f"`docs/specs/{version}-technical-spec.md` is missing `## Implementation Tickets`."
+
+    # Deterministic DAG & disjoint parallel Owns check when spec has ticket table
+    try:
+        from orchestrator import build_ticket_brief as orch_btb, dispatch as orch_dispatch
+
+        try:
+            parsed_tickets = orch_btb.parse_technical_spec_tickets(tech_spec)
+        except ValueError:
+            parsed_tickets = []
+        if parsed_tickets:
+            dag_errors = orch_dispatch.validate_ticket_dag_integrity(parsed_tickets)
+            if dag_errors:
+                return False, None, "", f"Spec failed DAG pre-flight: {'; '.join(dag_errors[:3])}"
+            dag_plan = orch_dispatch.compute_dag_plan(parsed_tickets, set(), set(), {})
+            overlaps = dag_plan.get("spec_same_group_overlaps") or dag_plan.get("spec_dag_incomparable_overlaps") or []
+            if overlaps:
+                return False, None, "", f"Spec failed DAG pre-flight: parallel Owns overlap detected ({overlaps[:3]})."
+    except Exception as exc:
+        return False, None, "", f"Spec failed DAG pre-flight validation: {exc}"
+
+    # Deterministic quality gates when quality-gates/run_gates.py exists in worktree
+    gate_script = wt_path / "quality-gates" / "run_gates.py"
+    if gate_script.is_file():
+        py_cand = wt_path / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        py_exe = str(py_cand) if py_cand.is_file() else sys.executable
+        gp = subprocess.run(
+            [py_exe, str(gate_script), "requirements-architecture", "security-privacy", "--spec", f"docs/specs/{version}-technical-spec.md"],
+            cwd=str(wt_path),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if gp.returncode != 0:
+            tail = "\n".join((gp.stdout or "").splitlines()[-20:])
+            return False, None, "", f"Spec quality gates failed (rc={gp.returncode}):\n{tail}"
 
     st = subprocess.run(
         ["git", "-C", str(wt_path), "status", "--porcelain"],
@@ -723,13 +768,13 @@ def start_plan_to_tech_spec(
 
     rendered_dir = orch_dir / "rendered-agents"
     rendered_doc = agent_registry.write_rendered_role_profile(
-        "software-architect",
+        "planner",
         project_dir,
         rendered_dir,
         agents_dir=srv_attr("_ACTIVE_AGENTS_DIR", state._ACTIVE_AGENTS_DIR),
         scan_roots=srv_attr("_ACTIVE_SCAN_ROOTS", state._ACTIVE_SCAN_ROOTS) or None,
     )
-    doc_ref = str(rendered_doc) if rendered_doc else "agents/software-architect.md"
+    doc_ref = str(rendered_doc) if rendered_doc else "agents/planner.md"
     instr = _load_architect_profile_instructions(project_dir)
     prompt = _build_plan_to_tech_spec_prompt(
         project_dir=project_dir,
@@ -744,7 +789,7 @@ def start_plan_to_tech_spec(
     if use_pi_profile:
         cmd = [
             "pi-profile",
-            "software-architect",
+            "planner",
             "--",
             "-p",
             "--provider",
@@ -780,7 +825,7 @@ def start_plan_to_tech_spec(
             "--approve",
         ]
     if instr:
-        cmd.extend(["--append-system-prompt", f"## Role Profile Instructions (software-architect)\n\n{instr}"])
+        cmd.extend(["--append-system-prompt", f"## Role Profile Instructions (planner)\n\n{instr}"])
     cmd.extend(["--", prompt])
 
     def _worker() -> None:
