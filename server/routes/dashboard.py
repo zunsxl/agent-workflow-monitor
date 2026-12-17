@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -15,13 +14,10 @@ def handle_get(handler: Any, path: str, qs: dict[str, list[str]], project_id: st
     if path not in ("/api/state", "/api/activity"):
         return False
     version = qs.get("version", [None])[0]
-    proj, projects = handler.config.resolve_project(project_id)
-    if project_id and project_id != proj["id"]:
-        matches = [p for p in projects if p.get("github_slug") == project_id]
-        if len(matches) != 1:
-            status = HTTPStatus.CONFLICT if matches else HTTPStatus.NOT_FOUND
-            handler.send_json({"error": "Unknown or ambiguous project; select a checkout ID"}, status=status)
-            return True
+    proj, projects, err_status, err_msg = handler._resolve_strict_project(project_id)
+    if proj is None:
+        handler.send_json({"error": err_msg}, status=err_status)
+        return True
     p_dir = Path(proj["path"]) if proj.get("path") else None
     o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
     collect_fn = srv_attr("collect_state", collect_state)
@@ -38,5 +34,7 @@ def handle_get(handler: Any, path: str, qs: dict[str, list[str]], project_id: st
     )
     if path == "/api/activity":
         state_data = build_pipeline_activity_summary(state_data, orch_dir=o_dir)
-    handler.send_json(state_data)
+        handler.send_json(state_data)
+    else:
+        handler.send_json(state_data, enable_etag=True)
     return True

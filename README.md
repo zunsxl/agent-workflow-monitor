@@ -35,7 +35,7 @@ Then open **http://localhost:8765** in your browser.
 
 ### Persistence Pipeline & Codex Remediation
 
-The Persistence pipeline automatically polls open GitHub pull requests and immediately grabs and activates whenever an open PR title contains `[PERSISTENCE]` (checking out the PR branch and running `Orchestrator → Quality Gates → Art Reviewer → Code Review → Release`, with automatic Remediation on any failure).
+The Persistence pipeline automatically polls open GitHub pull requests and immediately grabs and activates whenever an open PR title contains `[PERSISTENT]` (checking out the PR branch and running `Orchestrator → Quality Gates → Art Reviewer → Code Review → Release`, with automatic Remediation on any failure).
 
 Codex remediation uses `skills/codex-persistent-exec/` (Python 3.10+, Git, Bash, Codex CLI; use Git Bash on Windows). Set `CODEX_PERSISTENT_EXEC_SKILL_DIR` to use a compatible external skill instead. For the Pi slash command, install the whole directory under `~/.pi/agent/skills/` and run `/reload`.
 

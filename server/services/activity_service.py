@@ -9,32 +9,23 @@ import time
 from pathlib import Path
 from typing import Any
 
-from server.state import parse_iso_utc, run_cmd, srv_attr
+from server.services.parsers_service import _get_cached_ps_rows
+from server.state import is_path_within, parse_iso_utc, run_cmd, safe_read_tail, srv_attr
 
 
 def _get_ps_tree_rows() -> list[dict[str, Any]]:
     """Snapshot all visible processes (pid, ppid, cpu, etime, args) for child-tree tracing."""
-    out = srv_attr("run_cmd", run_cmd)(["ps", "-eo", "pid,ppid,pcpu,etime,args"], timeout=3.0)
-    rows: list[dict[str, Any]] = []
-    for line in out.splitlines()[1:]:
-        parts = line.strip().split(None, 4)
-        if len(parts) < 5:
-            continue
-        pid_s, ppid_s, cpu_s, etime, args = parts
-        if not pid_s.isdigit():
-            continue
-        try:
-            cpu_val = float(cpu_s)
-        except ValueError:
-            cpu_val = 0.0
-        rows.append({
-            "pid": int(pid_s),
-            "ppid": int(ppid_s) if ppid_s.isdigit() else 0,
-            "cpu": cpu_val,
-            "etime": etime,
-            "args": args,
-        })
-    return rows
+    cached_rows = _get_cached_ps_rows()
+    return [
+        {
+            "pid": int(r.get("pid") or 0),
+            "ppid": int(r.get("ppid") or 0),
+            "cpu": float(r.get("cpu") or 0.0),
+            "etime": str(r.get("etime") or ""),
+            "args": str(r.get("args") or ""),
+        }
+        for r in cached_rows
+    ]
 
 
 def _extract_ticket_id(text: str) -> str:
@@ -192,9 +183,9 @@ def _extract_log_blocker_hint(orch_dir: Path | None, rel_path: str | None) -> st
         return ""
     try:
         target = (orch_dir / rel_path).resolve()
-        if not str(target).startswith(str(orch_dir.resolve()) + os.sep) or not target.is_file():
+        if not is_path_within(target, orch_dir) or not target.is_file():
             return ""
-        text = target.read_text(encoding="utf-8", errors="replace")[-6000:]
+        text = safe_read_tail(target, max_lines=200, max_bytes=6000)
     except OSError:
         return ""
     for pattern in (

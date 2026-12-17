@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +30,6 @@ from server.state import (
     _SYSTEM_USAGE_CACHE_LOCK,
     _TOKEN_FILE_CACHE,
     _TOKEN_FILE_CACHE_LOCK,
-    _TOKEN_FILE_CACHE_MAX,
     _USAGE_CACHE,
     _USAGE_CACHE_LOCK,
     _clean_pi_child_env,
@@ -36,6 +39,72 @@ from server.state import (
     set_srv_attr,
     srv_attr,
 )
+
+_REAL_SHUTIL_WHICH = shutil.which
+_WHICH_CACHE_LOCK = threading.Lock()
+_WHICH_CACHE: dict[str, str | None] = {}
+
+_USAGE_FETCH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="usage-quota")
+_USAGE_INFLIGHT_LOCK = threading.Lock()
+_USAGE_INFLIGHT_FUTURE: Future | None = None
+
+_DISK_USAGE_CACHE_LOCK = threading.Lock()
+_DISK_USAGE_CACHE: OrderedDict[Any, tuple[float, dict[str, Any]]] = OrderedDict()
+_DISK_USAGE_CACHE_MAX = 32
+
+_SYSTEM_SAMPLER_LOCK = threading.Lock()
+_SYSTEM_SAMPLER_THREAD: threading.Thread | None = None
+_SYSTEM_SAMPLER_WAKE = threading.Event()
+_SYSTEM_SAMPLER_INTERVAL_SEC = 5.0
+_SYSTEM_SAMPLER_IDLE_EXIT_SEC = 60.0
+_LAST_USAGE_QUERY_MONO = 0.0
+
+_TOKEN_FILE_LRU_MAX = 2048
+_TOKEN_AGG_CACHE_LOCK = threading.Lock()
+_TOKEN_AGG_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_TOKEN_AGG_CACHE_MAX = 64
+
+
+def _cached_which(name: str) -> str | None:
+    """Cache shutil.which lookups once per process while still honoring test mocks on shutil.which."""
+    which_fn = shutil.which
+    if which_fn is not _REAL_SHUTIL_WHICH:
+        return which_fn(name)
+    with _WHICH_CACHE_LOCK:
+        if name in _WHICH_CACHE:
+            return _WHICH_CACHE[name]
+    found = _REAL_SHUTIL_WHICH(name)
+    with _WHICH_CACHE_LOCK:
+        _WHICH_CACHE[name] = found
+    return found
+
+
+def _lru_get(cache: dict[Any, Any], key: Any) -> Any:
+    if key not in cache:
+        return None
+    if isinstance(cache, OrderedDict):
+        cache.move_to_end(key)
+        return cache[key]
+    val = cache.pop(key)
+    cache[key] = val
+    return val
+
+
+def _lru_set(cache: dict[Any, Any], key: Any, value: Any, maxsize: int) -> None:
+    if key in cache:
+        if isinstance(cache, OrderedDict):
+            cache[key] = value
+            cache.move_to_end(key)
+        else:
+            cache.pop(key)
+            cache[key] = value
+    else:
+        cache[key] = value
+    while len(cache) > maxsize:
+        if isinstance(cache, OrderedDict):
+            cache.popitem(last=False)
+        else:
+            cache.pop(next(iter(cache)), None)
 
 
 def _format_window_label(seconds: int | None) -> str:
@@ -200,7 +269,7 @@ def _parse_agy_usage_output(stdout: str, now: float | None = None) -> list[dict[
 
 
 def _find_agy_cli() -> str | None:
-    agy_bin = shutil.which("agy")
+    agy_bin = _cached_which("agy")
     if agy_bin:
         return agy_bin
     local_bin = Path.home() / ".local" / "bin" / "agy"
@@ -261,25 +330,57 @@ def _fetch_antigravity_quota_bars() -> list[dict[str, Any]]:
     }]
 
 
-def _read_cpu_percent() -> float | None:
-    try:
-        def _sample() -> tuple[int, int]:
-            line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
-            vals = [int(x) for x in line.split()[1:9]]
-            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-            total = sum(vals)
-            return idle, total
+def _sample_cpu_counters() -> tuple[int, int] | None:
+    """Return raw (idle_ticks, total_ticks) from /proc/stat (POSIX) or GetSystemTimes (Windows)."""
+    proc_stat = Path("/proc/stat")
+    if proc_stat.is_file():
+        line = proc_stat.read_text(encoding="utf-8").splitlines()[0]
+        vals = [int(x) for x in line.split()[1:9]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        return idle, total
+    if os.name == "nt":
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
 
+        idle_ft = _FILETIME()
+        kernel_ft = _FILETIME()
+        user_ft = _FILETIME()
+        if ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle_ft),
+            ctypes.byref(kernel_ft),
+            ctypes.byref(user_ft),
+        ):
+            idle = (idle_ft.dwHighDateTime << 32) | idle_ft.dwLowDateTime
+            kernel = (kernel_ft.dwHighDateTime << 32) | kernel_ft.dwLowDateTime
+            user = (user_ft.dwHighDateTime << 32) | user_ft.dwLowDateTime
+            # On Windows, kernel time includes idle time
+            total = kernel + user
+            return idle, total
+    return None
+
+
+def _read_cpu_percent(*, allow_sleep: bool = True) -> float | None:
+    try:
         with _CPU_SAMPLE_LOCK:
             prev = srv_attr("_PREV_CPU_SAMPLE", state._PREV_CPU_SAMPLE)
-        if prev is None:
-            s1 = _sample()
-            time.sleep(0.08)
-            s2 = _sample()
-        else:
-            s1 = prev
-            s2 = _sample()
-        with _CPU_SAMPLE_LOCK:
+            if prev is None:
+                s1 = _sample_cpu_counters()
+                if s1 is None:
+                    return None
+                if not allow_sleep:
+                    set_srv_attr("_PREV_CPU_SAMPLE", s1)
+                    return None
+                time.sleep(0.08)
+                s2 = _sample_cpu_counters()
+                if s2 is None:
+                    set_srv_attr("_PREV_CPU_SAMPLE", s1)
+                    return None
+            else:
+                s1 = prev
+                s2 = _sample_cpu_counters()
+                if s2 is None:
+                    return None
             set_srv_attr("_PREV_CPU_SAMPLE", s2)
         d_total = s2[1] - s1[1]
         d_idle = s2[0] - s1[0]
@@ -290,11 +391,101 @@ def _read_cpu_percent() -> float | None:
         return None
 
 
-def _collect_system_usage_bars(project_dir: Path) -> list[dict[str, Any]]:
-    """Collect local CPU, RAM, Disk, and NVIDIA GPU/VRAM usage bars (zero third-party deps)."""
-    bars: list[dict[str, Any]] = []
+def _read_ram_bar() -> dict[str, Any] | None:
+    try:
+        meminfo_p = Path("/proc/meminfo")
+        if meminfo_p.is_file():
+            meminfo: dict[str, int] = {}
+            for line in meminfo_p.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    meminfo[parts[0].rstrip(":")] = int(parts[1])
+            total_kb = meminfo.get("MemTotal", 0)
+            avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+            if total_kb > 0:
+                used_kb = max(0, total_kb - avail_kb)
+                ram_pct = round((used_kb / total_kb) * 100.0, 1)
+                return {
+                    "id": "sys-ram",
+                    "label": "RAM",
+                    "used_pct": ram_pct,
+                    "detail": f"{used_kb / (1024 * 1024):.1f}/{total_kb / (1024 * 1024):.0f} GB",
+                }
+        elif os.name == "nt":
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
 
-    cpu_pct = _read_cpu_percent()
+            mem = _MEMORYSTATUSEX()
+            mem.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)) and mem.ullTotalPhys > 0:
+                total_b = int(mem.ullTotalPhys)
+                avail_b = int(mem.ullAvailPhys)
+                used_b = max(0, total_b - avail_b)
+                ram_pct = round((used_b / total_b) * 100.0, 1)
+                return {
+                    "id": "sys-ram",
+                    "label": "RAM",
+                    "used_pct": ram_pct,
+                    "detail": f"{used_b / (1024 ** 3):.1f}/{total_b / (1024 ** 3):.0f} GB",
+                }
+    except Exception:
+        pass
+    return None
+
+
+def _read_gpu_bars() -> list[dict[str, Any]]:
+    bars: list[dict[str, Any]] = []
+    smi = _cached_which("nvidia-smi")
+    if not smi:
+        return bars
+    try:
+        out = srv_attr("run_cmd", run_cmd)(
+            [smi, "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            timeout=2.0,
+        ).strip()
+    except Exception:
+        return bars
+    if out:
+        first_line = out.splitlines()[0]
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) >= 4:
+            gpu_name = parts[0].replace("NVIDIA GeForce ", "")
+            try:
+                gpu_util = float(parts[1])
+                vram_used = float(parts[2])
+                vram_tot = float(parts[3])
+                vram_pct = round((vram_used / vram_tot) * 100.0, 1) if vram_tot > 0 else 0.0
+                bars.append({
+                    "id": "sys-gpu",
+                    "label": f"GPU ({gpu_name})",
+                    "used_pct": round(gpu_util, 1),
+                    "detail": f"{gpu_util:.0f}%",
+                })
+                bars.append({
+                    "id": "sys-vram",
+                    "label": "VRAM",
+                    "used_pct": vram_pct,
+                    "detail": f"{vram_used / 1024:.1f}/{vram_tot / 1024:.0f} GB",
+                })
+            except ValueError:
+                pass
+    return bars
+
+
+def _collect_global_system_bars(*, allow_cpu_sleep: bool = True, include_gpu: bool = True) -> list[dict[str, Any]]:
+    """Collect machine-wide CPU, RAM, and optional NVIDIA GPU/VRAM bars."""
+    bars: list[dict[str, Any]] = []
+    cpu_pct = _read_cpu_percent(allow_sleep=allow_cpu_sleep)
     if cpu_pct is not None:
         bars.append({
             "id": "sys-cpu",
@@ -302,107 +493,197 @@ def _collect_system_usage_bars(project_dir: Path) -> list[dict[str, Any]]:
             "used_pct": cpu_pct,
             "detail": f"{cpu_pct:.0f}%",
         })
+    ram_bar = _read_ram_bar()
+    if ram_bar is not None:
+        bars.append(ram_bar)
+    if include_gpu:
+        bars.extend(_read_gpu_bars())
+    return bars
 
+
+def _disk_mount_key(target: Path) -> Any:
     try:
-        meminfo: dict[str, int] = {}
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                meminfo[parts[0].rstrip(":")] = int(parts[1])
-        total_kb = meminfo.get("MemTotal", 0)
-        avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
-        if total_kb > 0:
-            used_kb = max(0, total_kb - avail_kb)
-            ram_pct = round((used_kb / total_kb) * 100.0, 1)
-            bars.append({
-                "id": "sys-ram",
-                "label": "RAM",
-                "used_pct": ram_pct,
-                "detail": f"{used_kb / (1024 * 1024):.1f}/{total_kb / (1024 * 1024):.0f} GB",
-            })
-    except Exception:
-        pass
-
-    smi = shutil.which("nvidia-smi")
-    if smi:
-        out = srv_attr("run_cmd", run_cmd)(
-            [smi, "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
-            timeout=2.0,
-        ).strip()
-        if out:
-            first_line = out.splitlines()[0]
-            parts = [p.strip() for p in first_line.split(",")]
-            if len(parts) >= 4:
-                gpu_name = parts[0].replace("NVIDIA GeForce ", "")
-                try:
-                    gpu_util = float(parts[1])
-                    vram_used = float(parts[2])
-                    vram_tot = float(parts[3])
-                    vram_pct = round((vram_used / vram_tot) * 100.0, 1) if vram_tot > 0 else 0.0
-                    bars.append({
-                        "id": "sys-gpu",
-                        "label": f"GPU ({gpu_name})",
-                        "used_pct": round(gpu_util, 1),
-                        "detail": f"{gpu_util:.0f}%",
-                    })
-                    bars.append({
-                        "id": "sys-vram",
-                        "label": "VRAM",
-                        "used_pct": vram_pct,
-                        "detail": f"{vram_used / 1024:.1f}/{vram_tot / 1024:.0f} GB",
-                    })
-                except ValueError:
-                    pass
-
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    drive = os.path.splitdrive(str(resolved))[0].upper()
     try:
-        du = shutil.disk_usage(project_dir if project_dir.exists() else Path.home())
+        st_dev = os.stat(resolved).st_dev
+    except OSError:
+        st_dev = 0
+    if drive:
+        return (drive, st_dev)
+    return st_dev if st_dev else str(resolved)
+
+
+def _read_disk_bar(project_dir: Path, *, force_refresh: bool = False) -> dict[str, Any] | None:
+    target = project_dir if project_dir.exists() else Path.home()
+    mkey = _disk_mount_key(target)
+    now = time.time()
+    if not force_refresh:
+        with _DISK_USAGE_CACHE_LOCK:
+            cached = _lru_get(_DISK_USAGE_CACHE, mkey)
+            if cached and (now - cached[0]) < SYSTEM_USAGE_CACHE_TTL_SEC:
+                return dict(cached[1])
+    try:
+        du = shutil.disk_usage(target)
         if du.total > 0:
             disk_pct = round((du.used / du.total) * 100.0, 1)
-            bars.append({
+            bar = {
                 "id": "sys-disk",
                 "label": "Disk",
                 "used_pct": disk_pct,
                 "detail": f"{du.free / (1024 ** 3):.0f} GB free",
-            })
+            }
+            with _DISK_USAGE_CACHE_LOCK:
+                _lru_set(_DISK_USAGE_CACHE, mkey, (now, bar), _DISK_USAGE_CACHE_MAX)
+            return dict(bar)
     except Exception:
         pass
+    return None
 
+
+def _collect_system_usage_bars(project_dir: Path) -> list[dict[str, Any]]:
+    """Collect local CPU, RAM, Disk, and NVIDIA GPU/VRAM usage bars (zero third-party deps)."""
+    bars = _collect_global_system_bars(allow_cpu_sleep=True, include_gpu=True)
+    disk_bar = _read_disk_bar(project_dir, force_refresh=True)
+    if disk_bar is not None:
+        bars.append(disk_bar)
     return bars
 
 
+def _system_sampler_loop() -> None:
+    global _SYSTEM_SAMPLER_THREAD
+    try:
+        while True:
+            try:
+                bars = _collect_global_system_bars(allow_cpu_sleep=True, include_gpu=True)
+                with _SYSTEM_USAGE_CACHE_LOCK:
+                    _SYSTEM_USAGE_CACHE["global"] = (time.time(), bars)
+            except Exception:
+                pass
+            _SYSTEM_SAMPLER_WAKE.wait(_SYSTEM_SAMPLER_INTERVAL_SEC)
+            _SYSTEM_SAMPLER_WAKE.clear()
+            if (time.monotonic() - _LAST_USAGE_QUERY_MONO) > _SYSTEM_SAMPLER_IDLE_EXIT_SEC:
+                break
+    finally:
+        with _SYSTEM_SAMPLER_LOCK:
+            if _SYSTEM_SAMPLER_THREAD is threading.current_thread():
+                _SYSTEM_SAMPLER_THREAD = None
+
+
+def _ensure_system_sampler_started(*, wake: bool = False) -> None:
+    global _SYSTEM_SAMPLER_THREAD, _LAST_USAGE_QUERY_MONO
+    _LAST_USAGE_QUERY_MONO = time.monotonic()
+    with _SYSTEM_SAMPLER_LOCK:
+        if _SYSTEM_SAMPLER_THREAD is not None and _SYSTEM_SAMPLER_THREAD.is_alive():
+            if wake:
+                _SYSTEM_SAMPLER_WAKE.set()
+            return
+        t = threading.Thread(target=_system_sampler_loop, name="system-telemetry-sampler", daemon=True)
+        _SYSTEM_SAMPLER_THREAD = t
+        t.start()
+
+
+def _fetch_provider_usage_parallel() -> dict[str, Any]:
+    """Fetch Codex and Antigravity quota bars concurrently in a bounded 2-worker pool."""
+    codex_fn = srv_attr("_fetch_codex_quota_bars", _fetch_codex_quota_bars)
+    agy_fn = srv_attr("_fetch_antigravity_quota_bars", _fetch_antigravity_quota_bars)
+    try:
+        fut_codex = _USAGE_FETCH_POOL.submit(codex_fn)
+        fut_agy = _USAGE_FETCH_POOL.submit(agy_fn)
+        codex_bars = fut_codex.result()
+        agy_bars = fut_agy.result()
+    except RuntimeError:
+        codex_bars = codex_fn()
+        agy_bars = agy_fn()
+    checked_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {
+        "providers": list(codex_bars or []) + list(agy_bars or []),
+        "checked_utc": checked_utc,
+    }
+    usage_cache = srv_attr("_USAGE_CACHE", _USAGE_CACHE)
+    with _USAGE_CACHE_LOCK:
+        usage_cache["global"] = (time.time(), payload)
+    return payload
+
+
+def _start_or_join_provider_refresh(*, background: bool = False, force_new: bool = False) -> Future:
+    """Single-flight coalesced provider usage refresh."""
+    global _USAGE_INFLIGHT_FUTURE
+    with _USAGE_INFLIGHT_LOCK:
+        existing = _USAGE_INFLIGHT_FUTURE
+        if not force_new and existing is not None and not existing.done():
+            return existing
+        fut: Future = Future()
+        if not force_new:
+            _USAGE_INFLIGHT_FUTURE = fut
+
+    def _run() -> None:
+        global _USAGE_INFLIGHT_FUTURE
+        try:
+            res = _fetch_provider_usage_parallel()
+        except BaseException as exc:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(res)
+        finally:
+            with _USAGE_INFLIGHT_LOCK:
+                if _USAGE_INFLIGHT_FUTURE is fut:
+                    _USAGE_INFLIGHT_FUTURE = None
+
+    if background:
+        threading.Thread(target=_run, name="usage-refresh-bg", daemon=True).start()
+    else:
+        _run()
+    return fut
+
+
 def collect_usage_snapshot(project_dir: Path, force_refresh: bool = False) -> dict[str, Any]:
-    """Return cached provider quota bars + lightly cached machine resource bars."""
+    """Return globally cached provider quota bars + machine resource bars + per-mount disk bar."""
     now = time.time()
-    key = str(project_dir.resolve())
+    usage_cache = srv_attr("_USAGE_CACHE", _USAGE_CACHE)
     providers_data: list[dict[str, Any]] | None = None
     checked_utc: str | None = None
-    usage_cache = srv_attr("_USAGE_CACHE", _USAGE_CACHE)
+    stale_entry: dict[str, Any] | None = None
 
     if not force_refresh:
         with _USAGE_CACHE_LOCK:
-            cached = usage_cache.get(key)
-            if cached and (now - cached[0]) < USAGE_CACHE_TTL_SEC:
-                providers_data = cached[1]["providers"]
-                checked_utc = cached[1]["checked_utc"]
+            cached = usage_cache.get("global")
+            if cached:
+                if (now - cached[0]) < USAGE_CACHE_TTL_SEC:
+                    providers_data = cached[1]["providers"]
+                    checked_utc = cached[1]["checked_utc"]
+                else:
+                    stale_entry = cached[1]
 
     if providers_data is None:
-        codex_fn = srv_attr("_fetch_codex_quota_bars", _fetch_codex_quota_bars)
-        agy_fn = srv_attr("_fetch_antigravity_quota_bars", _fetch_antigravity_quota_bars)
-        providers_data = codex_fn() + agy_fn()
-        checked_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with _USAGE_CACHE_LOCK:
-            usage_cache[key] = (now, {"providers": providers_data, "checked_utc": checked_utc})
+        if stale_entry is not None and not force_refresh:
+            # Stale-while-revalidate: trigger single-flight background refresh, return stale immediately
+            _start_or_join_provider_refresh(background=True, force_new=False)
+            providers_data = stale_entry["providers"]
+            checked_utc = stale_entry["checked_utc"]
+        else:
+            fresh = _start_or_join_provider_refresh(background=False, force_new=force_refresh).result()
+            providers_data = fresh["providers"]
+            checked_utc = fresh["checked_utc"]
 
-    system_bars: list[dict[str, Any]] | None = None
-    if not force_refresh:
-        with _SYSTEM_USAGE_CACHE_LOCK:
-            sys_cached = _SYSTEM_USAGE_CACHE.get(key)
-            if sys_cached and (now - sys_cached[0]) < SYSTEM_USAGE_CACHE_TTL_SEC:
-                system_bars = sys_cached[1]
-    if system_bars is None:
-        system_bars = _collect_system_usage_bars(project_dir)
-        with _SYSTEM_USAGE_CACHE_LOCK:
-            _SYSTEM_USAGE_CACHE[key] = (now, system_bars)
+    # Lazy background system sampler keeps CPU/RAM/GPU warm without blocking HTTP handlers
+    _ensure_system_sampler_started(wake=force_refresh)
+    global_sys_bars: list[dict[str, Any]] | None = None
+    with _SYSTEM_USAGE_CACHE_LOCK:
+        sys_cached = _SYSTEM_USAGE_CACHE.get("global")
+        if sys_cached:
+            global_sys_bars = [dict(b) for b in sys_cached[1]]
+
+    if global_sys_bars is None:
+        # Cold non-blocking fallback before sampler completes its first tick (no 80ms sleep or 400ms nvidia-smi)
+        global_sys_bars = _collect_global_system_bars(allow_cpu_sleep=False, include_gpu=False)
+
+    disk_bar = _read_disk_bar(project_dir, force_refresh=force_refresh)
+    system_bars = list(global_sys_bars)
+    if disk_bar is not None:
+        system_bars.append(disk_bar)
 
     return {
         "checked_utc": checked_utc,
@@ -457,90 +738,145 @@ def _merge_token_bucket(dst: dict[str, Any], src: dict[str, Any]) -> None:
     dst["max_context_tokens"] = max(int(dst.get("max_context_tokens") or 0), int(src.get("max_context_tokens") or 0))
 
 
+def _apply_jsonl_obj(
+    obj: dict[str, Any],
+    bucket: dict[str, Any],
+    models: dict[str, dict[str, Any]],
+    awaiting_first_call: bool,
+) -> bool:
+    if obj.get("type") != "message":
+        return awaiting_first_call
+    msg = obj.get("message")
+    if not isinstance(msg, dict):
+        return awaiting_first_call
+    role = msg.get("role")
+    if role == "user":
+        bucket["turns"] += 1
+        return True
+    if role == "assistant":
+        u = msg.get("usage")
+        if not isinstance(u, dict):
+            return awaiting_first_call
+        inp = int(u.get("input") or 0)
+        out = int(u.get("output") or 0)
+        cr = int(u.get("cacheRead") or 0)
+        cw = int(u.get("cacheWrite") or 0)
+        reas = int(u.get("reasoning") or 0)
+        tot = int(u.get("totalTokens") or (inp + out + cr + cw))
+        cost_obj = u.get("cost")
+        cost = float(cost_obj.get("total") or 0.0) if isinstance(cost_obj, dict) else float(cost_obj or 0.0)
+        ctx = inp + cr + cw
+        bucket["input"] += inp
+        bucket["output"] += out
+        bucket["cache_read"] += cr
+        bucket["cache_write"] += cw
+        bucket["reasoning"] += reas
+        bucket["total_tokens"] += tot
+        bucket["cost_usd"] += cost
+        bucket["calls"] += 1
+        if ctx > bucket["max_context_tokens"]:
+            bucket["max_context_tokens"] = ctx
+        if awaiting_first_call and (inp + cr) > 0:
+            bucket["first_call_input"] += inp
+            bucket["first_call_cache_read"] += cr
+            awaiting_first_call = False
+        mkey = f"{msg.get('provider') or 'unknown'}/{msg.get('model') or 'unknown'}"
+        mb = models.setdefault(mkey, _empty_token_bucket())
+        mb["input"] += inp
+        mb["output"] += out
+        mb["cache_read"] += cr
+        mb["cache_write"] += cw
+        mb["reasoning"] += reas
+        mb["total_tokens"] += tot
+        mb["cost_usd"] += cost
+        mb["calls"] += 1
+        if ctx > mb["max_context_tokens"]:
+            mb["max_context_tokens"] = ctx
+    return awaiting_first_call
+
+
 def _parse_session_jsonl_usage(path: Path) -> dict[str, Any]:
-    """Parse Pi session JSONL token & cost telemetry (mtime/size cached)."""
+    """Parse Pi session JSONL token & cost telemetry incrementally with in-place LRU caching."""
     try:
         st = path.stat()
     except OSError:
         return {"bucket": _empty_token_bucket(), "models": {}}
-    ckey = (str(path), st.st_mtime_ns, st.st_size)
-    with _TOKEN_FILE_CACHE_LOCK:
-        cached = _TOKEN_FILE_CACHE.get(ckey)
-        if cached is not None:
-            return cached
 
+    ckey = str(path)
+    token_cache = srv_attr("_TOKEN_FILE_CACHE", _TOKEN_FILE_CACHE)
+    start_offset = 0
     bucket = _empty_token_bucket()
     bucket["runs"] = 1
     models: dict[str, dict[str, Any]] = {}
     awaiting_first_call = False
 
+    with _TOKEN_FILE_CACHE_LOCK:
+        cached = _lru_get(token_cache, ckey)
+        if isinstance(cached, tuple) and len(cached) == 5 and cached[0] == "jsonl":
+            _, prev_mtime_ns, prev_size, prev_offset, prev_state = cached
+            if prev_mtime_ns == st.st_mtime_ns and prev_size == st.st_size:
+                return {"bucket": prev_state["bucket"], "models": prev_state["models"]}
+            # Incremental append: copy prior accumulated state and seek to prev_offset
+            if st.st_size >= prev_size and 0 <= prev_offset <= st.st_size:
+                start_offset = prev_offset
+                bucket = dict(prev_state["bucket"])
+                models = {mk: dict(mv) for mk, mv in prev_state["models"].items()}
+                awaiting_first_call = bool(prev_state.get("awaiting_first_call", False))
+
+    new_offset = start_offset
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s:
+        with path.open("rb") as fh:
+            if start_offset > 0:
+                fh.seek(start_offset)
+            while True:
+                raw_line = fh.readline()
+                if not raw_line:
+                    break
+                ends_nl = raw_line.endswith(b"\n")
+                stripped = raw_line.strip()
+                if not stripped:
+                    if ends_nl:
+                        new_offset += len(raw_line)
+                    continue
+                # Pre-filter lines lacking "usage" or "user" before invoking json.loads
+                if b'"usage"' not in stripped and b'"user"' not in stripped:
+                    if ends_nl:
+                        new_offset += len(raw_line)
+                    else:
+                        # Might be a partial line still being written; only advance if valid JSON
+                        try:
+                            json.loads(stripped.decode("utf-8", errors="replace"))
+                            new_offset += len(raw_line)
+                        except json.JSONDecodeError:
+                            break
                     continue
                 try:
-                    obj = json.loads(s)
+                    obj = json.loads(stripped.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
-                    continue
-                if obj.get("type") != "message":
-                    continue
-                msg = obj.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                role = msg.get("role")
-                if role == "user":
-                    bucket["turns"] += 1
-                    awaiting_first_call = True
-                elif role == "assistant":
-                    u = msg.get("usage")
-                    if not isinstance(u, dict):
+                    if ends_nl:
+                        new_offset += len(raw_line)
                         continue
-                    inp = int(u.get("input") or 0)
-                    out = int(u.get("output") or 0)
-                    cr = int(u.get("cacheRead") or 0)
-                    cw = int(u.get("cacheWrite") or 0)
-                    reas = int(u.get("reasoning") or 0)
-                    tot = int(u.get("totalTokens") or (inp + out + cr + cw))
-                    cost_obj = u.get("cost")
-                    cost = float(cost_obj.get("total") or 0.0) if isinstance(cost_obj, dict) else float(cost_obj or 0.0)
-                    ctx = inp + cr + cw
-                    bucket["input"] += inp
-                    bucket["output"] += out
-                    bucket["cache_read"] += cr
-                    bucket["cache_write"] += cw
-                    bucket["reasoning"] += reas
-                    bucket["total_tokens"] += tot
-                    bucket["cost_usd"] += cost
-                    bucket["calls"] += 1
-                    if ctx > bucket["max_context_tokens"]:
-                        bucket["max_context_tokens"] = ctx
-                    if awaiting_first_call and (inp + cr) > 0:
-                        bucket["first_call_input"] += inp
-                        bucket["first_call_cache_read"] += cr
-                        awaiting_first_call = False
-                    mkey = f"{msg.get('provider') or 'unknown'}/{msg.get('model') or 'unknown'}"
-                    mb = models.setdefault(mkey, _empty_token_bucket())
-                    mb["input"] += inp
-                    mb["output"] += out
-                    mb["cache_read"] += cr
-                    mb["cache_write"] += cw
-                    mb["reasoning"] += reas
-                    mb["total_tokens"] += tot
-                    mb["cost_usd"] += cost
-                    mb["calls"] += 1
-                    if ctx > mb["max_context_tokens"]:
-                        mb["max_context_tokens"] = ctx
+                    # Mid-write partial line at EOF: retry from new_offset on next poll
+                    break
+                new_offset += len(raw_line)
+                if isinstance(obj, dict):
+                    awaiting_first_call = _apply_jsonl_obj(obj, bucket, models, awaiting_first_call)
     except OSError:
         pass
 
-    result = {"bucket": bucket, "models": models}
+    parsed_state = {
+        "bucket": bucket,
+        "models": models,
+        "awaiting_first_call": awaiting_first_call,
+    }
     with _TOKEN_FILE_CACHE_LOCK:
-        if len(_TOKEN_FILE_CACHE) >= _TOKEN_FILE_CACHE_MAX:
-            _TOKEN_FILE_CACHE.clear()
-        _TOKEN_FILE_CACHE[ckey] = result
-    return result
+        _lru_set(
+            token_cache,
+            ckey,
+            ("jsonl", st.st_mtime_ns, st.st_size, new_offset, parsed_state),
+            _TOKEN_FILE_LRU_MAX,
+        )
+    return {"bucket": bucket, "models": models}
 
 
 def _parse_worker_usage_json(path: Path) -> dict[str, Any] | None:
@@ -549,11 +885,14 @@ def _parse_worker_usage_json(path: Path) -> dict[str, Any] | None:
         st = path.stat()
     except OSError:
         return None
-    ckey = (str(path), st.st_mtime_ns, st.st_size)
+    ckey = str(path)
+    token_cache = srv_attr("_TOKEN_FILE_CACHE", _TOKEN_FILE_CACHE)
     with _TOKEN_FILE_CACHE_LOCK:
-        cached = _TOKEN_FILE_CACHE.get(ckey)
-        if cached is not None:
-            return cached
+        cached = _lru_get(token_cache, ckey)
+        if isinstance(cached, tuple) and len(cached) == 4 and cached[0] == "worker":
+            _, prev_mtime_ns, prev_size, prev_rec = cached
+            if prev_mtime_ns == st.st_mtime_ns and prev_size == st.st_size:
+                return prev_rec
     data = safe_read_json(path)
     if not isinstance(data, dict):
         return None
@@ -599,14 +938,55 @@ def _parse_worker_usage_json(path: Path) -> dict[str, Any] | None:
         "bucket": bucket,
     }
     with _TOKEN_FILE_CACHE_LOCK:
-        if len(_TOKEN_FILE_CACHE) >= _TOKEN_FILE_CACHE_MAX:
-            _TOKEN_FILE_CACHE.clear()
-        _TOKEN_FILE_CACHE[ckey] = rec
+        _lru_set(token_cache, ckey, ("worker", st.st_mtime_ns, st.st_size, rec), _TOKEN_FILE_LRU_MAX)
     return rec
+
+
+def _dir_mtime_ns(path: Path | None) -> int:
+    if path is None:
+        return 0
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _file_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return 0, 0
 
 
 def collect_token_telemetry(orch_dir: Path | None, version: str) -> dict[str, Any]:
     """Aggregate exact token usage, cache efficiency, context peaks, and retry waste across a run."""
+    usage_dir: Path | None = None
+    ov_dir: Path | None = None
+    pm_dir: Path | None = None
+    agg_key: tuple[str, str] | None = None
+    dir_sig: tuple[int, int, int] = (0, 0, 0)
+
+    if orch_dir is not None and orch_dir.is_dir():
+        try:
+            orch_norm = os.path.normcase(str(orch_dir.resolve()))
+        except OSError:
+            orch_norm = os.path.normcase(str(orch_dir))
+        agg_key = (orch_norm, version)
+        if version and VERSION_DIR_RE.match(version):
+            ver_dir = orch_dir / version
+            usage_dir = ver_dir / "usage"
+            ov_dir = ver_dir / "overseer"
+        pm_dir = orch_dir / "pm-chat"
+        dir_sig = (_dir_mtime_ns(usage_dir), _dir_mtime_ns(ov_dir), _dir_mtime_ns(pm_dir))
+
+        with _TOKEN_AGG_CACHE_LOCK:
+            cached_agg = _lru_get(_TOKEN_AGG_CACHE, agg_key)
+        if cached_agg is not None and cached_agg["dir_sig"] == dir_sig:
+            tracked_files: list[tuple[Path, int, int]] = cached_agg["tracked_files"]
+            if all(_file_sig(p) == (m_ns, sz) for p, m_ns, sz in tracked_files):
+                return cached_agg["result"]
+
     totals = _empty_token_bucket()
     workers_b = _empty_token_bucket()
     overseer_b = _empty_token_bucket()
@@ -615,53 +995,55 @@ def collect_token_telemetry(orch_dir: Path | None, version: str) -> dict[str, An
     by_model_map: dict[str, dict[str, Any]] = {}
     tracked_runs = 0
     overseer_sessions = 0
+    tracked_session_files: list[tuple[Path, int, int]] = []
 
     if orch_dir is not None and orch_dir.is_dir():
-        if version and VERSION_DIR_RE.match(version):
-            ver_dir = orch_dir / version
-            usage_dir = ver_dir / "usage"
-            if usage_dir.is_dir():
-                for uf in sorted(usage_dir.glob("*.usage.json")):
-                    rec = _parse_worker_usage_json(uf)
-                    if not rec:
-                        continue
-                    tracked_runs += 1
-                    b = rec["bucket"]
-                    _merge_token_bucket(totals, b)
-                    _merge_token_bucket(workers_b, b)
-                    st_entry = by_stage_map.setdefault(
-                        rec["stage_id"],
-                        {"stage_id": rec["stage_id"], "model": rec["model_key"], **_empty_token_bucket()},
-                    )
-                    st_entry["model"] = rec["model_key"]
-                    _merge_token_bucket(st_entry, b)
-                    mb = by_model_map.setdefault(rec["model_key"], _empty_token_bucket())
-                    _merge_token_bucket(mb, b)
+        if usage_dir is not None and usage_dir.is_dir():
+            for uf in sorted(usage_dir.glob("*.usage.json")):
+                rec = _parse_worker_usage_json(uf)
+                if not rec:
+                    continue
+                tracked_runs += 1
+                b = rec["bucket"]
+                _merge_token_bucket(totals, b)
+                _merge_token_bucket(workers_b, b)
+                st_entry = by_stage_map.setdefault(
+                    rec["stage_id"],
+                    {"stage_id": rec["stage_id"], "model": rec["model_key"], **_empty_token_bucket()},
+                )
+                st_entry["model"] = rec["model_key"]
+                _merge_token_bucket(st_entry, b)
+                mb = by_model_map.setdefault(rec["model_key"], _empty_token_bucket())
+                _merge_token_bucket(mb, b)
 
-            ov_dir = ver_dir / "overseer"
-            if ov_dir.is_dir():
-                for sf in sorted(ov_dir.glob("session-*.jsonl")):
-                    parsed = _parse_session_jsonl_usage(sf)
-                    b = parsed["bucket"]
-                    if b["calls"] == 0 and b["total_tokens"] == 0:
-                        continue
-                    overseer_sessions += 1
-                    tracked_runs += 1
-                    _merge_token_bucket(totals, b)
-                    _merge_token_bucket(overseer_b, b)
-                    st_entry = by_stage_map.setdefault(
-                        "OVERSEER",
-                        {"stage_id": "OVERSEER", "model": "", **_empty_token_bucket()},
-                    )
-                    _merge_token_bucket(st_entry, b)
-                    for mkey, mb_src in parsed["models"].items():
-                        st_entry["model"] = mkey
-                        mb = by_model_map.setdefault(mkey, _empty_token_bucket())
-                        _merge_token_bucket(mb, mb_src)
+        if ov_dir is not None and ov_dir.is_dir():
+            ov_files = sorted(ov_dir.glob("session-*.jsonl"))
+            for sf in ov_files:
+                m_ns, sz = _file_sig(sf)
+                tracked_session_files.append((sf, m_ns, sz))
+                parsed = _parse_session_jsonl_usage(sf)
+                b = parsed["bucket"]
+                if b["calls"] == 0 and b["total_tokens"] == 0:
+                    continue
+                overseer_sessions += 1
+                tracked_runs += 1
+                _merge_token_bucket(totals, b)
+                _merge_token_bucket(overseer_b, b)
+                st_entry = by_stage_map.setdefault(
+                    "OVERSEER",
+                    {"stage_id": "OVERSEER", "model": "", **_empty_token_bucket()},
+                )
+                _merge_token_bucket(st_entry, b)
+                for mkey, mb_src in parsed["models"].items():
+                    st_entry["model"] = mkey
+                    mb = by_model_map.setdefault(mkey, _empty_token_bucket())
+                    _merge_token_bucket(mb, mb_src)
 
-        pm_dir = orch_dir / "pm-chat"
-        if pm_dir.is_dir():
-            for sf in sorted(pm_dir.glob("session-*.jsonl")):
+        if pm_dir is not None and pm_dir.is_dir():
+            pm_files = sorted(pm_dir.glob("session-*.jsonl"))
+            for sf in pm_files:
+                m_ns, sz = _file_sig(sf)
+                tracked_session_files.append((sf, m_ns, sz))
                 parsed = _parse_session_jsonl_usage(sf)
                 b = parsed["bucket"]
                 if b["calls"] == 0 and b["total_tokens"] == 0:
@@ -691,7 +1073,7 @@ def collect_token_telemetry(orch_dir: Path | None, version: str) -> dict[str, An
     fin_totals["tracked_runs"] = tracked_runs
     fin_overseer = _finalize_token_bucket(overseer_b)
     fin_overseer["sessions"] = overseer_sessions
-    return {
+    result = {
         "version": version,
         "totals": fin_totals,
         "by_source": {
@@ -702,3 +1084,14 @@ def collect_token_telemetry(orch_dir: Path | None, version: str) -> dict[str, An
         "by_stage": by_stage,
         "by_model": by_model,
     }
+    if agg_key is not None:
+        # Keep validation cheap: track up to the 8 newest active session files alongside the 3 dir mtimes
+        tracked_subset = sorted(tracked_session_files, key=lambda item: item[1], reverse=True)[:8]
+        with _TOKEN_AGG_CACHE_LOCK:
+            _lru_set(
+                _TOKEN_AGG_CACHE,
+                agg_key,
+                {"dir_sig": dir_sig, "tracked_files": tracked_subset, "result": result},
+                _TOKEN_AGG_CACHE_MAX,
+            )
+    return result

@@ -9,14 +9,28 @@ to produce hydrated, project-specific role instructions at runtime.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
+import sys
+import threading
 from pathlib import Path
 from typing import Any, Sequence
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from platform_proc import atomic_write_text as _atomic_write_text  # noqa: E402
+
 MONITOR_ROOT = Path(__file__).resolve().parent.parent
 PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
+
+_CACHE_LOCK = threading.Lock()
+_AGENTS_REGISTRY_CACHE: dict[tuple[str, int, int, int], dict[str, Any]] = {}
+_PROJECT_PROFILE_CACHE: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+_RENDER_ROLE_CACHE: dict[tuple[str, str, int, int, str, str], dict[str, Any]] = {}
 
 DEFAULT_FILLER_KEYS: tuple[str, ...] = (
     "PROJECT_NAME",
@@ -395,8 +409,30 @@ def load_agents_registry(
     agents_dir: Path | str | None = None,
     scan_roots: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
-    """Load the role/alias/stage catalog from ``zunsxl/agents/registry.json``."""
+    """Load the role/alias/stage catalog from ``zunsxl/agents/registry.json`` with stat-keyed caching."""
     resolved = resolve_agents_dir(agents_dir=agents_dir, scan_roots=scan_roots)
+    reg_mtime_ns = 0
+    reg_size = 0
+    agents_sub_mtime_ns = 0
+    if resolved is not None:
+        reg_file = resolved / "registry.json"
+        try:
+            st = reg_file.stat()
+            reg_mtime_ns = st.st_mtime_ns
+            reg_size = st.st_size
+        except OSError:
+            pass
+        try:
+            agents_sub_mtime_ns = (resolved / "agents").stat().st_mtime_ns
+        except OSError:
+            pass
+
+    cache_key = (str(resolved) if resolved is not None else "", reg_mtime_ns, reg_size, agents_sub_mtime_ns)
+    with _CACHE_LOCK:
+        cached = _AGENTS_REGISTRY_CACHE.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
     raw = copy.deepcopy(FALLBACK_REGISTRY)
     source = "fallback"
     if resolved is not None and (resolved / "registry.json").is_file():
@@ -441,7 +477,7 @@ def load_agents_registry(
         if isinstance(alias, dict) and alias.get("id") and str(alias["id"]) not in all_role_ids:
             all_role_ids.append(str(alias["id"]))
 
-    return {
+    result = {
         "agents_dir": str(resolved) if resolved is not None else "",
         "source": source,
         "schemaVersion": int(raw.get("schemaVersion", 1) or 1),
@@ -452,20 +488,44 @@ def load_agents_registry(
         "all_role_ids": all_role_ids,
         "stages": dict(raw.get("stages") or FALLBACK_REGISTRY["stages"]),
     }
+    with _CACHE_LOCK:
+        if len(_AGENTS_REGISTRY_CACHE) >= 128:
+            _AGENTS_REGISTRY_CACHE.clear()
+        _AGENTS_REGISTRY_CACHE[cache_key] = copy.deepcopy(result)
+    return result
 
 
 def load_project_profile(project_root: Path | str | None) -> dict[str, Any]:
-    """Load and normalize ``<project_root>/project-profile.json`` with safe generic defaults."""
-    base = copy.deepcopy(DEFAULT_PROJECT_PROFILE)
+    """Load and normalize ``<project_root>/project-profile.json`` with safe generic defaults and stat caching."""
     if project_root is None:
+        base = copy.deepcopy(DEFAULT_PROJECT_PROFILE)
         base["_loaded"] = False
         base["_path"] = ""
         return base
 
     root = Path(project_root).expanduser().resolve()
     profile_path = root / "project-profile.json"
+    mtime_ns = 0
+    size = 0
+    has_file = False
+    try:
+        st = profile_path.stat()
+        if profile_path.is_file():
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+            has_file = True
+    except OSError:
+        pass
+
+    cache_key = (str(root), str(profile_path) if has_file else "", mtime_ns, size)
+    with _CACHE_LOCK:
+        cached = _PROJECT_PROFILE_CACHE.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
+    base = copy.deepcopy(DEFAULT_PROJECT_PROFILE)
     loaded = False
-    if profile_path.is_file():
+    if has_file:
         try:
             raw = json.loads(profile_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
@@ -491,6 +551,10 @@ def load_project_profile(project_root: Path | str | None) -> dict[str, Any]:
 
     base["_loaded"] = loaded
     base["_path"] = str(profile_path) if loaded else ""
+    with _CACHE_LOCK:
+        if len(_PROJECT_PROFILE_CACHE) >= 256:
+            _PROJECT_PROFILE_CACHE.clear()
+        _PROJECT_PROFILE_CACHE[cache_key] = copy.deepcopy(base)
     return base
 
 
@@ -500,13 +564,13 @@ def has_project_profile(project_root: Path | str | None) -> bool:
     return (Path(project_root) / "project-profile.json").is_file()
 
 
-def _load_raw_role_template(
+def _resolve_role_template_candidate(
     role_id: str,
     agents_dir: Path | str | None = None,
     scan_roots: Sequence[Path | str] | None = None,
     project_root: Path | str | None = None,
-) -> tuple[dict[str, Any], str, str]:
-    """Return ``(metadata, body_template, source_path)`` for ``role_id``."""
+) -> tuple[dict[str, Any], Path | None, str]:
+    """Locate the first existing role template file without reading its body."""
     reg = load_agents_registry(agents_dir=agents_dir, scan_roots=scan_roots)
     entry = reg["role_map"].get(role_id) or {}
     base_role = str(entry.get("base_role") or role_id).strip()
@@ -523,15 +587,32 @@ def _load_raw_role_template(
 
     for path in candidates:
         if path.is_file():
-            try:
-                raw_text = path.read_text(encoding="utf-8")
-                meta, body = parse_frontmatter(raw_text)
-                merged_meta = dict(entry)
-                merged_meta.update(meta)
-                return merged_meta, body, str(path)
-            except OSError:
-                continue
+            return dict(entry), path, str(reg.get("source") or "")
+    return dict(entry), None, str(reg.get("source") or "")
 
+
+def _load_raw_role_template(
+    role_id: str,
+    agents_dir: Path | str | None = None,
+    scan_roots: Sequence[Path | str] | None = None,
+    project_root: Path | str | None = None,
+) -> tuple[dict[str, Any], str, str]:
+    """Return ``(metadata, body_template, source_path)`` for ``role_id``."""
+    entry, path, _ = _resolve_role_template_candidate(
+        role_id,
+        agents_dir=agents_dir,
+        scan_roots=scan_roots,
+        project_root=project_root,
+    )
+    if path is not None:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            meta, body = parse_frontmatter(raw_text)
+            merged_meta = dict(entry)
+            merged_meta.update(meta)
+            return merged_meta, body, str(path)
+        except OSError:
+            pass
     return dict(entry), "", ""
 
 
@@ -557,6 +638,11 @@ def build_filler_context(project_profile: dict[str, Any]) -> dict[str, str]:
     return ctx
 
 
+def _hash_project_profile(profile: dict[str, Any]) -> str:
+    raw = json.dumps(profile, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def render_role_profile(
     role_id: str,
     project_root: Path | str | None = None,
@@ -568,43 +654,81 @@ def render_role_profile(
     """Hydrate an agnostic role template from ``zunsxl/agents`` using ``project-profile.json``.
 
     Returns a dictionary containing ``role_id``, ``meta``, ``source_path``, ``rendered``,
-    and ``missing_keys``.
+    and ``missing_keys``. Results are cached by ``(role_key, role_mtime, profile_hash)``.
     """
     profile = project_profile if project_profile is not None else load_project_profile(project_root)
-    meta, body, source_path = _load_raw_role_template(
+    profile_hash = _hash_project_profile(profile)
+    entry, tpl_path, reg_source = _resolve_role_template_candidate(
         role_id,
         agents_dir=agents_dir,
         scan_roots=scan_roots,
         project_root=project_root,
     )
+    tpl_mtime_ns = 0
+    tpl_size = 0
+    tpl_path_str = ""
+    if tpl_path is not None:
+        tpl_path_str = str(tpl_path)
+        try:
+            st = tpl_path.stat()
+            tpl_mtime_ns = st.st_mtime_ns
+            tpl_size = st.st_size
+        except OSError:
+            tpl_path = None
+            tpl_path_str = ""
+
+    cache_key = (role_id, tpl_path_str, tpl_mtime_ns, tpl_size, profile_hash, reg_source)
+    with _CACHE_LOCK:
+        cached = _RENDER_ROLE_CACHE.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
+    meta = dict(entry)
+    body = ""
+    source_path = tpl_path_str
+    if tpl_path is not None:
+        try:
+            raw_text = tpl_path.read_text(encoding="utf-8")
+            fm_meta, body = parse_frontmatter(raw_text)
+            meta.update(fm_meta)
+        except OSError:
+            body = ""
+            source_path = ""
+
     if not body:
-        return {
+        result = {
             "role_id": role_id,
             "meta": meta,
             "source_path": source_path,
             "rendered": "",
             "missing_keys": [],
         }
+    else:
+        ctx = build_filler_context(profile)
+        missing: list[str] = []
 
-    ctx = build_filler_context(profile)
-    missing: list[str] = []
+        def _replace(match: re.Match[str]) -> str:
+            key = match.group(1)
+            if key in ctx and ctx[key]:
+                return ctx[key]
+            if key not in missing:
+                missing.append(key)
+            return f"_Not specified in project-profile.json (`{key}`); inspect repository docs directly._"
 
-    def _replace(match: re.Match[str]) -> str:
-        key = match.group(1)
-        if key in ctx and ctx[key]:
-            return ctx[key]
-        if key not in missing:
-            missing.append(key)
-        return f"_Not specified in project-profile.json (`{key}`); inspect repository docs directly._"
+        rendered = PLACEHOLDER_RE.sub(_replace, body)
+        result = {
+            "role_id": role_id,
+            "meta": meta,
+            "source_path": source_path,
+            "rendered": rendered,
+            "missing_keys": missing,
+        }
 
-    rendered = PLACEHOLDER_RE.sub(_replace, body)
-    return {
-        "role_id": role_id,
-        "meta": meta,
-        "source_path": source_path,
-        "rendered": rendered,
-        "missing_keys": missing,
-    }
+    with _CACHE_LOCK:
+        if len(_RENDER_ROLE_CACHE) >= 256:
+            _RENDER_ROLE_CACHE.clear()
+        _RENDER_ROLE_CACHE[cache_key] = copy.deepcopy(result)
+    return result
 
 
 def write_rendered_role_profile(
@@ -634,7 +758,5 @@ def write_rendered_role_profile(
                 return out_path
         except OSError:
             pass
-    tmp = out_path.with_suffix(f".md.tmp.{os.getpid()}")
-    tmp.write_text(rendered, encoding="utf-8")
-    os.replace(tmp, out_path)
+    _atomic_write_text(out_path, rendered)
     return out_path

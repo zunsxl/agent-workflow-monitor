@@ -8,7 +8,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -29,21 +28,45 @@ from server.state import (
     _ACTIVE_LAUNCHES,
     _AUTO_START_LOCK,
     _AUTO_START_STATE,
-    _CACHE,
-    _CACHE_LOCK,
     _LAUNCH_LOCK,
     _OVERRIDES_LOCK,
     _RESETTING_STAGES,
+    _invalidate_project_cache,
     _resolve_pipeline_script,
     _save_persisted_auto_start_stages,
-    _unique_tmp_path,
+    atomic_write_json,
     get_project_profile,
+    get_striped_lock,
+    is_path_within,
     pid_alive,
     run_cmd,
+    safe_getpgid,
     safe_read_json,
     safe_read_tail,
     srv_attr,
+    terminate_process_tree,
+    valid_cli_value,
+    valid_git_ref,
 )
+
+_VERSION_LOCKS_META = threading.Lock()
+_VERSION_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+
+
+def _version_lock(orch_dir: Path, version: str) -> threading.RLock:
+    """Return a striped reentrant lock scoped to ``(orch_dir_resolved, version)``."""
+    try:
+        o_key = str(orch_dir.resolve())
+    except OSError:
+        o_key = str(orch_dir)
+    return get_striped_lock(_VERSION_LOCKS, _VERSION_LOCKS_META, (o_key, str(version)), reentrant=True)
+
+
+def _popen_session_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags} if flags else {}
+    return {"start_new_session": True}
 
 
 def _extract_version_from_text(raw: str) -> str | None:
@@ -106,13 +129,11 @@ def _register_launched_proc(
     proc: subprocess.Popen[Any],
     *,
     role: str = "",
+    project_dir: Path | None = None,
 ) -> None:
     """Track an in-flight spawned pipeline/stage subprocess and reap it cleanly upon exit."""
     key = (str(orch_dir.resolve()), version, stage_id)
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = proc.pid
+    pgid = safe_getpgid(proc.pid) or proc.pid
     entry = {
         "pid": proc.pid,
         "pgid": pgid,
@@ -134,8 +155,7 @@ def _register_launched_proc(
             cur = _ACTIVE_LAUNCHES.get(key)
             if cur is entry:
                 _ACTIVE_LAUNCHES.pop(key, None)
-        with _CACHE_LOCK:
-            srv_attr("_CACHE", _CACHE).clear()
+        _invalidate_project_cache(orch_dir=orch_dir, project_dir=project_dir)
 
     threading.Thread(target=_reap, daemon=True).start()
 
@@ -183,6 +203,12 @@ def _terminate_launched_procs(
         _, _, sid = k
         if srv_attr("_terminate_pgid_or_pid", _terminate_pgid_or_pid)(entry.get("pgid"), entry.get("pid")):
             stopped.append(sid)
+        proc = entry.get("proc")
+        if proc is not None and hasattr(proc, "wait"):
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
         with _LAUNCH_LOCK:
             if _ACTIVE_LAUNCHES.get(k) is entry:
                 _ACTIVE_LAUNCHES.pop(k, None)
@@ -190,7 +216,19 @@ def _terminate_launched_procs(
 
 
 def _valid_cli_value(val: str) -> bool:
-    return not val or not val.lstrip().startswith("-")
+    return not val or valid_cli_value(val)
+
+
+def _valid_role_cli_value(val: str) -> bool:
+    if not val:
+        return True
+    s = str(val).strip()
+    if not s or s.startswith("-"):
+        return False
+    norm = PIPELINE_ROLE_ALIASES.get(s.lower())
+    if norm:
+        return True
+    return valid_cli_value(s)
 
 
 def start_pipeline_run(
@@ -210,16 +248,29 @@ def start_pipeline_run(
         return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found for {project_dir}"}
     if not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
-    if not _valid_cli_value(branch) or not _valid_cli_value(head_sha):
+    if (branch and not valid_git_ref(branch)) or (head_sha and not valid_git_ref(head_sha)):
         return HTTPStatus.BAD_REQUEST, {"error": "Invalid branch or head_sha value"}
+    if isinstance(overrides, dict):
+        for rk, rv in overrides.items():
+            if not isinstance(rv, dict):
+                continue
+            for field in ("provider", "model"):
+                fval = str(rv.get(field) or "").strip()
+                if fval and not valid_cli_value(fval):
+                    return HTTPStatus.BAD_REQUEST, {"error": f"Invalid {field} '{fval}' for {rk}"}
+            tval = str(rv.get("thinking") or "").strip().lower()
+            if tval and tval not in VALID_THINKING_LEVELS:
+                return HTTPStatus.BAD_REQUEST, {"error": f"Invalid thinking level '{tval}' for {rk}"}
 
     ver_dir = orch_dir / version
     ver_dir.mkdir(parents=True, exist_ok=True)
     role_defaults = get_role_defaults(project_dir)
 
-    with _LAUNCH_LOCK:
+    with _version_lock(orch_dir, version):
         orch_key = str(orch_dir.resolve())
-        if any(k[0] == orch_key and k[1] == version for k in _RESETTING_STAGES):
+        with _LAUNCH_LOCK:
+            resetting = any(k[0] == orch_key and k[1] == version for k in _RESETTING_STAGES)
+        if resetting:
             return HTTPStatus.CONFLICT, {"error": f"Stage reset is in progress for {version}. Retry once reset completes."}
         existing = safe_read_json(ver_dir / "pipeline-state.json") or {}
         rpid = existing.get("runner_pid")
@@ -276,9 +327,7 @@ def start_pipeline_run(
                 merged_roles[norm_rk] = dict(rv)
 
         ov_path = ver_dir / "ui-overrides.json"
-        tmp_ov = _unique_tmp_path(ov_path)
-        tmp_ov.write_text(json.dumps({"roles": merged_roles}, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_ov, ov_path)
+        atomic_write_json(ov_path, {"roles": merged_roles}, indent=2)
 
         cmd = [
             sys.executable,
@@ -301,8 +350,7 @@ def start_pipeline_run(
             cmd.append("--skip-architect")
 
         runner_log = ver_dir / "pipeline-runner.log"
-        fh = runner_log.open("a", encoding="utf-8")
-        try:
+        with runner_log.open("a", encoding="utf-8") as fh:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(project_dir),
@@ -310,12 +358,10 @@ def start_pipeline_run(
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 env=srv_attr("_remediation_pass_child_env")(),
-                start_new_session=True,
                 close_fds=True,
+                **_popen_session_kwargs(),
             )
-        finally:
-            fh.close()
-        _register_launched_proc(orch_dir, version, "__PIPELINE__", proc)
+        _register_launched_proc(orch_dir, version, "__PIPELINE__", proc, project_dir=project_dir)
 
     try:
         wake_overseer(
@@ -330,8 +376,7 @@ def start_pipeline_run(
     except Exception:
         pass
 
-    with _CACHE_LOCK:
-        srv_attr("_CACHE", _CACHE).clear()
+    _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
     return HTTPStatus.OK, {
         "started": True,
         "pid": proc.pid,
@@ -432,13 +477,10 @@ def clear_run_overrides(
                 if "sources" in existing or fname == "run-overrides.json":
                     payload["sources"] = sources_map
                 payload["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                tmp = _unique_tmp_path(fp)
-                tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp, fp)
+                atomic_write_json(fp, payload, indent=2)
 
     if cleared or removed_files:
-        with _CACHE_LOCK:
-            srv_attr("_CACHE", _CACHE).clear()
+        _invalidate_project_cache(orch_dir=orch_dir)
     return sorted(cleared), removed_files
 
 
@@ -586,11 +628,18 @@ def save_run_overrides(
             for field in ("provider", "model", "thinking"):
                 val = str(raw_v.get(field) or "").strip()
                 if val:
-                    if field == "thinking" and val.lower() not in VALID_THINKING_LEVELS:
-                        return HTTPStatus.BAD_REQUEST, {
-                            "error": f"Invalid thinking level '{val}' for {rk}. Valid: {', '.join(VALID_THINKING_LEVELS)}"
-                        }
-                    cur[field] = val.lower() if field == "thinking" else val
+                    if field == "thinking":
+                        if val.lower() not in VALID_THINKING_LEVELS:
+                            return HTTPStatus.BAD_REQUEST, {
+                                "error": f"Invalid thinking level '{val}' for {rk}. Valid: {', '.join(VALID_THINKING_LEVELS)}"
+                            }
+                        cur[field] = val.lower()
+                    else:
+                        if not valid_cli_value(val):
+                            return HTTPStatus.BAD_REQUEST, {
+                                "error": f"Invalid {field} '{val}' for {rk}."
+                            }
+                        cur[field] = val
             if cur:
                 if isinstance(role_defaults, dict) and _matches_role_default(cur, role_defaults.get(rk)):
                     roles_map.pop(rk, None)
@@ -614,12 +663,9 @@ def save_run_overrides(
                 "roles": roles_map,
                 "sources": sources_map,
             }
-            tmp = _unique_tmp_path(ov_path)
-            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, ov_path)
+            atomic_write_json(ov_path, payload, indent=2)
 
-    with _CACHE_LOCK:
-        srv_attr("_CACHE", _CACHE).clear()
+    _invalidate_project_cache(orch_dir=orch_dir)
     return HTTPStatus.OK, {
         "saved": True,
         "version": version,
@@ -631,57 +677,21 @@ def save_run_overrides(
 
 
 def _terminate_pgid_or_pid(pgid: Any, pid: Any) -> bool:
-    """Terminate a child process group (SIGTERM -> brief wait -> SIGKILL)."""
+    """Terminate a child process or process group cleanly across POSIX and Windows."""
     pgid_i = pgid if isinstance(pgid, int) and pgid > 0 else None
     pid_i = pid if isinstance(pid, int) and pid > 0 else None
     if pgid_i is None and pid_i is None:
         return False
     my_pid = os.getpid()
-    try:
-        my_pgid = os.getpgid(my_pid)
-    except OSError:
-        my_pgid = my_pid
+    my_pgid = safe_getpgid(my_pid)
     if pid_i == my_pid:
         return False
     if pgid_i == my_pgid:
         pgid_i = None
         if pid_i is None:
             return False
-
-    sent = False
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        alive_now = False
-        if pgid_i is not None:
-            try:
-                os.killpg(pgid_i, sig)
-                sent = True
-                alive_now = True
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        if pid_i is not None and srv_attr("pid_alive", pid_alive)(pid_i):
-            try:
-                os.kill(pid_i, sig)
-                sent = True
-                alive_now = True
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        if not alive_now or sig == signal.SIGKILL:
-            break
-        for _ in range(10):
-            pg_alive = False
-            if pgid_i is not None:
-                try:
-                    os.killpg(pgid_i, 0)
-                    pg_alive = True
-                except ProcessLookupError:
-                    pg_alive = False
-                except (PermissionError, OSError):
-                    pg_alive = True
-            p_alive = bool(pid_i is not None and srv_attr("pid_alive", pid_alive)(pid_i))
-            if not pg_alive and not p_alive:
-                break
-            time.sleep(0.15)
-    return sent
+    target_pid = pid_i if pid_i is not None else pgid_i
+    return terminate_process_tree(target_pid, pgid_i)
 
 
 def _terminate_active_files(
@@ -709,20 +719,21 @@ def _terminate_active_files(
         srv_attr("_terminate_pgid_or_pid", _terminate_pgid_or_pid)(meta.get("pgid"), meta.get("pid"))
         log_file = str(meta.get("log_file") or "")
         already_exited = False
-        if log_file and Path(log_file).is_file():
-            try:
-                tail = safe_read_tail(Path(log_file), max_lines=20)
-                if EXIT_FOOTER_RE.search(tail):
-                    already_exited = True
-                else:
-                    with Path(log_file).open("a", encoding="utf-8") as fh:
-                        fh.write(f"\n=== ORCHESTRATOR CHILD EXIT code=-15 utc={done_utc} ===\n")
-            except OSError:
-                pass
+        if log_file:
+            log_path = Path(log_file)
+            if is_path_within(log_path, orch_dir) and log_path.is_file():
+                try:
+                    tail = safe_read_tail(log_path, max_lines=20)
+                    if EXIT_FOOTER_RE.search(tail):
+                        already_exited = True
+                    else:
+                        with log_path.open("a", encoding="utf-8") as fh:
+                            fh.write(f"\n=== ORCHESTRATOR CHILD EXIT code=-15 utc={done_utc} ===\n")
+                except OSError:
+                    pass
         exit_path = active_dir / f"{tid}.exit.json"
         try:
             if not already_exited or not exit_path.is_file():
-                tmp = _unique_tmp_path(exit_path)
                 exit_payload: dict[str, Any] = {
                     "run_id": str(meta.get("run_id") or tid),
                     "exit_code": -15,
@@ -736,8 +747,7 @@ def _terminate_active_files(
                 meta_br = str(meta.get("branch") or "").strip()
                 if meta_br:
                     exit_payload["branch"] = meta_br
-                tmp.write_text(json.dumps(exit_payload, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp, exit_path)
+                atomic_write_json(exit_path, exit_payload, indent=2)
             mf.unlink(missing_ok=True)
         except OSError:
             pass
@@ -769,12 +779,10 @@ def _terminate_pid_tree(pid: int) -> bool:
     if pid <= 0:
         return False
     pgid: int | None = None
-    try:
-        cand_pgid = os.getpgid(pid)
-        if cand_pgid > 0 and cand_pgid != os.getpgid(os.getpid()):
-            pgid = cand_pgid
-    except OSError:
-        pgid = None
+    cand_pgid = safe_getpgid(pid)
+    my_pgid = safe_getpgid(os.getpid())
+    if cand_pgid and cand_pgid > 0 and cand_pgid != my_pgid:
+        pgid = cand_pgid
     return srv_attr("_terminate_pgid_or_pid", _terminate_pgid_or_pid)(pgid, pid)
 
 
@@ -783,9 +791,13 @@ def _parse_pipeline_cli_tokens(cmd: str) -> tuple[str, dict[str, str], str] | No
     if "pipeline.py" not in cmd:
         return None
     try:
-        tokens = shlex.split(cmd)
+        raw_tokens = shlex.split(cmd, posix=(os.name != "nt"))
     except ValueError:
-        tokens = cmd.split()
+        raw_tokens = cmd.split()
+    tokens = [
+        (t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t)
+        for t in raw_tokens
+    ]
     script_idx = -1
     for i, tok in enumerate(tokens):
         if tok == "pipeline.py" or tok.endswith("/pipeline.py") or tok.endswith("\\pipeline.py"):
@@ -1110,9 +1122,7 @@ def _reset_stage_fallback(
                         state["status"] = "stopped"
                         state["error"] = ""
                     state["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    tmp = _unique_tmp_path(sp)
-                    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-                    os.replace(tmp, sp)
+                    atomic_write_json(sp, state, indent=2)
 
     # 3. Remove stage logs, prompts, briefs (exact ticket-ID matching to avoid prefix collisions)
     if ver_dir.is_dir():
@@ -1201,7 +1211,7 @@ def _reset_stage_fallback(
                     removed_worktrees.append(str(wp))
             srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "worktree", "prune"], timeout=15.0)
             for bname in sorted(branch_names):
-                if bname not in protected_branches:
+                if bname not in protected_branches and valid_git_ref(bname):
                     srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "branch", "-D", bname], timeout=15.0)
 
     # 5. Clear any per-run model overrides for this stage (and nested cold-review stage) back to defaults
@@ -1215,7 +1225,7 @@ def _reset_stage_fallback(
         "reset": True,
         "version": version,
         "stage": stage_id,
-        "removed_files": removed_files,
+        "removed_files": [Path(p).as_posix() for p in removed_files],
         "removed_worktrees": removed_worktrees,
         "cleared_overrides": sorted(set(cleared_overrides)),
     }
@@ -1245,9 +1255,17 @@ def run_stage_action(
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid stage action: {action}"}
     if not stage_id or not re.fullmatch(r"[A-Za-z0-9._-]+", stage_id):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid stage_id: {stage_id}"}
-    for field_name, field_val in (("branch", branch), ("role", role), ("provider", provider), ("model", model), ("thinking", thinking)):
+    if branch and not valid_git_ref(branch):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid branch: {branch}"}
+    if role and not _valid_role_cli_value(role):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid role: {role}"}
+    for field_name, field_val in (("provider", provider), ("model", model), ("thinking", thinking)):
         if not _valid_cli_value(field_val):
             return HTTPStatus.BAD_REQUEST, {"error": f"Invalid {field_name}: {field_val}"}
+    if thinking and thinking.strip().lower() not in VALID_THINKING_LEVELS:
+        return HTTPStatus.BAD_REQUEST, {
+            "error": f"Invalid thinking level '{thinking}'. Valid: {', '.join(VALID_THINKING_LEVELS)}"
+        }
 
     post_stage = srv_attr("match_post_impl_stage")(stage_id.replace("_", "-"), version)
     if post_stage:
@@ -1302,7 +1320,9 @@ def run_stage_action(
             if not data:
                 data = fb
             else:
-                data["removed_files"] = sorted(set((data.get("removed_files") or []) + (fb.get("removed_files") or [])))
+                data["removed_files"] = sorted(
+                    {Path(str(p)).as_posix() for p in ((data.get("removed_files") or []) + (fb.get("removed_files") or []))}
+                )
                 data["removed_worktrees"] = sorted(set((data.get("removed_worktrees") or []) + (fb.get("removed_worktrees") or [])))
                 data["cleared_overrides"] = sorted(set((data.get("cleared_overrides") or []) + (fb.get("cleared_overrides") or [])))
             data["reset"] = True
@@ -1319,8 +1339,7 @@ def run_stage_action(
                             fh.write(json.dumps({**r, "reset_utc": utc, "stage": stage_id}) + "\n")
                 except OSError as exc:
                     data["history_warning"] = f"Could not record reset history: {exc}"
-            with _CACHE_LOCK:
-                srv_attr("_CACHE", _CACHE).clear()
+            _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
             if stage_id in PRIMARY_AUTO_START_STAGES and stage_id != "PRODUCT-MANAGER":
                 sup_tok = srv_attr("_capture_handoff_upstream_token")(project_dir, orch_dir, version, stage_id)
                 if sup_tok is not None:
@@ -1335,48 +1354,48 @@ def run_stage_action(
                 _RESETTING_STAGES.discard(reset_key)
 
     if action == "stop":
-        proc = None
-        try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(pipeline_script),
-                    "stage-stop",
-                    "--repo-root",
-                    str(project_dir),
-                    "--version",
-                    version,
-                    "--stage",
-                    stage_id,
-                ],
-                cwd=str(project_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (subprocess.TimeoutExpired, OSError):
+        with _version_lock(orch_dir, version):
             proc = None
-        # Safety net runs even if pipeline.py stage-stop failed (older branch / startup window / STAGE1-GATES)
-        cleanup_ids = set(_stage_reset_id_set(stage_id, version))
-        if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
-            cleanup_ids.add("__PIPELINE__")
-        launched_stopped = _terminate_launched_procs(orch_dir, version=version, stage_ids=cleanup_ids)
-        extra_stopped = _terminate_active_files(orch_dir, stage_ids=cleanup_ids, version=version)
-        ps_pid = _find_live_ps_stage_pid(project_dir, version, stage_id)
-        if ps_pid is not None and _terminate_pid_tree(ps_pid):
-            launched_stopped.append(stage_id)
-        pstate = safe_read_json(orch_dir / version / "pipeline-state.json")
-        if isinstance(pstate, dict) and isinstance(pstate.get("stages"), dict):
-            for sid in cleanup_ids:
-                st_obj = pstate["stages"].get(sid)
-                if isinstance(st_obj, dict) and st_obj.get("status") == "running":
-                    if srv_attr("_terminate_pgid_or_pid", _terminate_pgid_or_pid)(st_obj.get("pgid"), st_obj.get("pid")):
-                        launched_stopped.append(sid)
-        with _CACHE_LOCK:
-            srv_attr("_CACHE", _CACHE).clear()
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(pipeline_script),
+                        "stage-stop",
+                        "--repo-root",
+                        str(project_dir),
+                        "--version",
+                        version,
+                        "--stage",
+                        stage_id,
+                    ],
+                    cwd=str(project_dir),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                proc = None
+            # Safety net runs even if pipeline.py stage-stop failed (older branch / startup window / STAGE1-GATES)
+            cleanup_ids = set(_stage_reset_id_set(stage_id, version))
+            if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
+                cleanup_ids.add("__PIPELINE__")
+            launched_stopped = _terminate_launched_procs(orch_dir, version=version, stage_ids=cleanup_ids)
+            extra_stopped = _terminate_active_files(orch_dir, stage_ids=cleanup_ids, version=version)
+            ps_pid = _find_live_ps_stage_pid(project_dir, version, stage_id)
+            if ps_pid is not None and _terminate_pid_tree(ps_pid):
+                launched_stopped.append(stage_id)
+            pstate = safe_read_json(orch_dir / version / "pipeline-state.json")
+            if isinstance(pstate, dict) and isinstance(pstate.get("stages"), dict):
+                for sid in cleanup_ids:
+                    st_obj = pstate["stages"].get(sid)
+                    if isinstance(st_obj, dict) and st_obj.get("status") == "running":
+                        if srv_attr("_terminate_pgid_or_pid", _terminate_pgid_or_pid)(st_obj.get("pgid"), st_obj.get("pid")):
+                            launched_stopped.append(sid)
+        _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
         if (proc is None or proc.returncode != 0) and not extra_stopped and not launched_stopped:
             err_msg = (
                 "Stage stop timed out"
@@ -1399,8 +1418,8 @@ def run_stage_action(
         data["action"] = "stop"
         return HTTPStatus.OK, data
 
-    # action in ("start", "resume"): perform potentially slow `ps` probe outside _LAUNCH_LOCK,
-    # then perform atomic fast check-and-spawn under _LAUNCH_LOCK.
+    # action in ("start", "resume"): perform potentially slow `ps` probe outside version lock,
+    # then perform atomic fast check-and-spawn under the striped per-(orch_dir, version) lock.
     role_defaults = get_role_defaults(project_dir)
     norm_role = PIPELINE_ROLE_ALIASES.get(role.strip().lower()) if role else None
     req_cfg = {
@@ -1426,7 +1445,7 @@ def run_stage_action(
             "version": version,
         }
 
-    # Recollect outside the launch lock. Neither the UI cache nor a watcher
+    # Recollect outside the version lock. Neither the UI cache nor a watcher
     # decision is authorization to start (or resume) a review/release.
     gate = None
     if post_stage:
@@ -1439,8 +1458,11 @@ def run_stage_action(
         except Exception:
             return HTTPStatus.CONFLICT, {"error": f"Cannot verify prerequisites for {stage_id}"}
 
-    with _LAUNCH_LOCK:
-        if any(key[:2] == (str(orch_dir.resolve()), version) for key in _RESETTING_STAGES):
+    with _version_lock(orch_dir, version):
+        orch_res_str = str(orch_dir.resolve())
+        with _LAUNCH_LOCK:
+            resetting = any(key[:2] == (orch_res_str, version) for key in _RESETTING_STAGES)
+        if resetting:
             return HTTPStatus.CONFLICT, {"error": f"Stage reset is in progress for {version}. Retry once reset completes."}
         live_pid = _find_live_stage_pid(orch_dir, version, stage_id, project_dir=project_dir, check_ps=False)
         if live_pid is not None:
@@ -1454,10 +1476,12 @@ def run_stage_action(
 
         if post_stage:
             try:
+                with _LAUNCH_LOCK:
+                    still_resetting = any(key[:2] == (orch_res_str, version) for key in _RESETTING_STAGES)
                 valid = (
                     gate and gate["prereqs_met"] and gate["status"] in ("ready", "failed")
                     and (not branch or branch == gate["launch_branch"])
-                    and not any(key[:2] == (str(orch_dir.resolve()), version) for key in _RESETTING_STAGES)
+                    and not still_resetting
                     and srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "rev-parse", "--verify",
                                  f"refs/heads/{version}-impl"]).strip() == gate["integration_sha"]
                     and evidence == srv_attr("_handoff_files")(orch_dir, version, stage_id=stage_id)
@@ -1513,8 +1537,7 @@ def run_stage_action(
         if gate:
             child_env["WORKFLOW_INTEGRATION_SHA"] = gate["integration_sha"]
         runner_log = ver_dir / f"stage-action-{stage_id}.log"
-        fh = runner_log.open("a", encoding="utf-8")
-        try:
+        with runner_log.open("a", encoding="utf-8") as fh:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(project_dir),
@@ -1522,12 +1545,10 @@ def run_stage_action(
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 env=child_env,
-                start_new_session=True,
                 close_fds=True,
+                **_popen_session_kwargs(),
             )
-        finally:
-            fh.close()
-        _register_launched_proc(orch_dir, version, stage_id, proc, role=role)
+        _register_launched_proc(orch_dir, version, stage_id, proc, role=role, project_dir=project_dir)
     if stage_id == "PRODUCT-MANAGER" and action in ("start", "resume"):
         try:
             wake_overseer(
@@ -1541,8 +1562,7 @@ def run_stage_action(
             )
         except Exception:
             pass
-    with _CACHE_LOCK:
-        srv_attr("_CACHE", _CACHE).clear()
+    _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
     return HTTPStatus.OK, {
         "ok": True,
         "action": action,
@@ -1563,35 +1583,35 @@ def stop_pipeline_run(project_dir: Path, version: str, orch_dir: Path | None = N
     if not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
 
-    proc: subprocess.CompletedProcess[str] | None = None
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(pipeline_script), "stop", "--repo-root", str(project_dir), "--version", version],
-            cwd=str(project_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        proc = None
     eff_orch_dir = orch_dir or resolve_orch_dir(project_dir, None)
-    launched_stopped = _terminate_launched_procs(eff_orch_dir, version=version, stage_ids=None)
-    extra_stopped = _terminate_active_files(eff_orch_dir, stage_ids=None, version=version)
-    pstate = safe_read_json(eff_orch_dir / version / "pipeline-state.json")
-    if isinstance(pstate, dict):
-        rpid = pstate.get("runner_pid")
-        if isinstance(rpid, int) and rpid > 0 and srv_attr("pid_alive", pid_alive)(rpid) and _terminate_pid_tree(rpid):
-            launched_stopped.append("__PIPELINE__")
-        if isinstance(pstate.get("stages"), dict):
-            for sid, st_obj in pstate["stages"].items():
-                if isinstance(st_obj, dict) and st_obj.get("status") == "running":
-                    if srv_attr("_terminate_pgid_or_pid", _terminate_pgid_or_pid)(st_obj.get("pgid"), st_obj.get("pid")):
-                        launched_stopped.append(str(sid))
-    with _CACHE_LOCK:
-        srv_attr("_CACHE", _CACHE).clear()
+    with _version_lock(eff_orch_dir, version):
+        proc: subprocess.CompletedProcess[str] | None = None
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(pipeline_script), "stop", "--repo-root", str(project_dir), "--version", version],
+                cwd=str(project_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            proc = None
+        launched_stopped = _terminate_launched_procs(eff_orch_dir, version=version, stage_ids=None)
+        extra_stopped = _terminate_active_files(eff_orch_dir, stage_ids=None, version=version)
+        pstate = safe_read_json(eff_orch_dir / version / "pipeline-state.json")
+        if isinstance(pstate, dict):
+            rpid = pstate.get("runner_pid")
+            if isinstance(rpid, int) and rpid > 0 and srv_attr("pid_alive", pid_alive)(rpid) and _terminate_pid_tree(rpid):
+                launched_stopped.append("__PIPELINE__")
+            if isinstance(pstate.get("stages"), dict):
+                for sid, st_obj in pstate["stages"].items():
+                    if isinstance(st_obj, dict) and st_obj.get("status") == "running":
+                        if srv_attr("_terminate_pgid_or_pid", _terminate_pgid_or_pid)(st_obj.get("pgid"), st_obj.get("pid")):
+                            launched_stopped.append(str(sid))
+    _invalidate_project_cache(orch_dir=eff_orch_dir, project_dir=project_dir)
     if (proc is None or proc.returncode != 0) and not extra_stopped and not launched_stopped:
         err_msg = (
             "Pipeline stop timed out"

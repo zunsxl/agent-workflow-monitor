@@ -27,7 +27,10 @@ def handle_get(handler: Any, path: str, qs: dict[str, list[str]], project_id: st
         }
         role_q = (qs.get("role", [""])[0] or "").strip()
         if project_id or role_q:
-            proj, _ = handler.config.resolve_project(project_id)
+            proj, _, err_status, err_msg = handler._resolve_strict_project(project_id)
+            if proj is None:
+                handler.send_json({"error": err_msg}, status=err_status)
+                return True
             p_dir = Path(proj["path"]) if proj.get("path") else None
             prof = get_project_profile(p_dir)
             payload["project_profile"] = {

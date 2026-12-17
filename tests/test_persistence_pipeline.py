@@ -53,11 +53,11 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 class TestPersistencePipeline(unittest.TestCase):
     def test_pr_title_matching_and_removed_stage1_endpoints(self) -> None:
-        self.assertTrue(persistence_pipeline.is_persistence_pr_title("[PERSISTENCE] Add telemetry"))
-        self.assertTrue(persistence_pipeline.is_persistence_pr_title("feat: ship [persistence] pipeline"))
-        self.assertTrue(persistence_pipeline.is_persistence_pr_title("Fix bug [Persistence]"))
+        self.assertTrue(persistence_pipeline.is_persistence_pr_title("[PERSISTENT] Add telemetry"))
+        self.assertTrue(persistence_pipeline.is_persistence_pr_title("feat: ship [persistent] pipeline"))
+        self.assertTrue(persistence_pipeline.is_persistence_pr_title("Fix bug [Persistent]"))
         self.assertFalse(persistence_pipeline.is_persistence_pr_title("Regular feature PR"))
-        self.assertFalse(persistence_pipeline.is_persistence_pr_title("persistence without brackets"))
+        self.assertFalse(persistence_pipeline.is_persistence_pr_title("persistent without brackets"))
         self.assertFalse(persistence_pipeline.is_persistence_pr_title(""))
 
         self.assertEqual(
@@ -78,7 +78,7 @@ class TestPersistencePipeline(unittest.TestCase):
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -95,7 +95,7 @@ class TestPersistencePipeline(unittest.TestCase):
                 )
                 self.assertNotIn("stage1", st)
                 self.assertTrue(st["pr_watch"]["enabled"])
-                self.assertEqual(st["pr_watch"]["title_marker"], "[PERSISTENCE]")
+                self.assertEqual(st["pr_watch"]["title_marker"], "[PERSISTENT]")
 
                 def post_raw(endpoint: str, payload: dict) -> int:
                     req = urllib.request.Request(
@@ -138,8 +138,8 @@ class TestPersistencePipeline(unittest.TestCase):
             seed = base_dir / "seed"
             seed.mkdir()
             _git(seed, "init", "-q", "-b", "main")
-            _git(seed, "config", "user.email", "dev@example.com")
-            _git(seed, "config", "user.name", "Dev")
+            with (seed / ".git" / "config").open("a", encoding="utf-8", newline="\n") as cfg_fh:
+                cfg_fh.write("[user]\n\temail = dev@example.com\n\tname = Dev\n")
             _git(seed, "remote", "add", "origin", str(bare))
             (seed / "app.txt").write_text("base\n", encoding="utf-8")
             (seed / ".gitignore").write_text(".orchestrator/\n", encoding="utf-8")
@@ -155,9 +155,9 @@ class TestPersistencePipeline(unittest.TestCase):
 
             # Local monitor repo clone starts on `main` (does NOT have feat/auto-pers checked out!)
             repo = base_dir / "demo-repo"
-            _git(base_dir, "clone", "-q", str(bare), str(repo))
-            _git(repo, "config", "user.email", "dev@example.com")
-            _git(repo, "config", "user.name", "Dev")
+            _git(base_dir, "clone", "-q", "--shared", str(bare), str(repo))
+            with (repo / ".git" / "config").open("a", encoding="utf-8", newline="\n") as cfg_fh:
+                cfg_fh.write("[user]\n\temail = dev@example.com\n\tname = Dev\n")
             (repo / ".orchestrator").mkdir()
 
             # Push a PR branch from seed
@@ -191,7 +191,7 @@ class TestPersistencePipeline(unittest.TestCase):
                         },
                         {
                             "number": 41,
-                            "title": "[PERSISTENCE] Draft WIP PR",
+                            "title": "[PERSISTENT] Draft WIP PR",
                             "body": "not ready yet",
                             "headRefName": "feat/wip",
                             "baseRefName": "main",
@@ -205,7 +205,7 @@ class TestPersistencePipeline(unittest.TestCase):
                         },
                         {
                             "number": 42,
-                            "title": "[PERSISTENCE] Ship auto-grab feature",
+                            "title": "[PERSISTENT] Ship auto-grab feature",
                             "body": "Automatically grabbed by Persistence Pipeline.",
                             "headRefName": "feat/auto-pers",
                             "baseRefName": "main",
@@ -263,12 +263,19 @@ exit 0
 
             prev_env = {
                 k: os.environ.get(k)
-                for k in ("PATH", "PERSISTENCE_PI_PROFILE_BIN", "CODEX_PERSISTENT_EXEC_SKILL_DIR", "CODEX_PERSISTENT_EXEC_LOCK_DIR")
+                for k in (
+                    "PATH",
+                    "PERSISTENCE_PI_PROFILE_BIN",
+                    "CODEX_PERSISTENT_EXEC_SKILL_DIR",
+                    "CODEX_PERSISTENT_EXEC_LOCK_DIR",
+                    "PERSISTENCE_REVIEW_STAGGER_SEC",
+                )
             }
             os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
             os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
             os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
             os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
+            os.environ["PERSISTENCE_REVIEW_STAGGER_SEC"] = "0"
 
             prev_cfg = server.WorkflowHandler.config
             cfg = server.MonitorConfig([repo], [])
@@ -285,7 +292,7 @@ exit 0
             server.WorkflowHandler.config = cfg
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -305,7 +312,7 @@ exit 0
                     except urllib.error.HTTPError as e:
                         return e.code, json.loads(e.read().decode("utf-8"))
 
-                # 1. Poll PRs -> automatically grabs PR #42 ([PERSISTENCE]), skips #40 (no marker) & #41 (draft), activates!
+                # 1. Poll PRs -> automatically grabs PR #42 ([PERSISTENT]), skips #40 (no marker) & #41 (draft), activates!
                 code, poll_resp = post_json("/api/persistence/pr-watch/poll", {"project": proj_id})
                 self.assertEqual(code, 200)
                 self.assertTrue(poll_resp["ok"])
@@ -323,7 +330,7 @@ exit 0
                         final_state = json.loads(r.read().decode("utf-8"))
                     if final_state["stages"]["orchestrator"]["status"] in ("completed", "failed", "stopped"):
                         break
-                    time.sleep(0.08)
+                    time.sleep(0.02)
 
                 assert final_state is not None
                 self.assertEqual(final_state["active_pr"]["number"], 42)
@@ -372,7 +379,7 @@ exit 0
                         st3 = json.loads(r.read().decode("utf-8"))
                     if st3["stages"]["orchestrator"]["status"] in ("completed", "failed", "stopped"):
                         break
-                    time.sleep(0.08)
+                    time.sleep(0.02)
                 self.assertEqual(st3["stages"]["orchestrator"]["status"], "completed")
                 self.assertIn("commit-2", _git(repo, "show", "feat/auto-pers:app.txt").stdout)
             finally:
@@ -481,15 +488,17 @@ cat "$LAST_MSG"
             prev_pi = os.environ.get("PERSISTENCE_PI_PROFILE_BIN")
             prev_pers_def = os.environ.get("WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE")
             prev_lock = os.environ.get("CODEX_PERSISTENT_EXEC_LOCK_DIR")
+            prev_stagger = os.environ.get("PERSISTENCE_REVIEW_STAGGER_SEC")
             os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
             os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
             os.environ["WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE"] = str(base_dir / "pers-defaults.json")
             os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
+            os.environ["PERSISTENCE_REVIEW_STAGGER_SEC"] = "0"
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -540,7 +549,7 @@ cat "$LAST_MSG"
                         final_state = json.loads(resp.read().decode("utf-8"))
                     if final_state["stages"]["orchestrator"]["status"] in ("completed", "failed", "stopped"):
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.02)
 
                 assert final_state is not None
                 orch = final_state["stages"]["orchestrator"]
@@ -587,6 +596,10 @@ cat "$LAST_MSG"
                     os.environ.pop("CODEX_PERSISTENT_EXEC_LOCK_DIR", None)
                 else:
                     os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = prev_lock
+                if prev_stagger is None:
+                    os.environ.pop("PERSISTENCE_REVIEW_STAGGER_SEC", None)
+                else:
+                    os.environ["PERSISTENCE_REVIEW_STAGGER_SEC"] = prev_stagger
 
     def test_default_models_are_strictly_isolated_between_standard_and_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -603,10 +616,26 @@ cat "$LAST_MSG"
             os.environ["WORKFLOW_DEFAULT_MODELS_FILE"] = str(std_file)
             os.environ["WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE"] = str(pers_file)
             prev_cfg = server.WorkflowHandler.config
+            prev_run_cmd = server.run_cmd
+            prev_models_cache = server._MODELS_CACHE
+
+            def _fast_run_cmd(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and "--list-models" in cmd:
+                    return (
+                        "provider model context max-out thinking images\n"
+                        "antigravity gemini-4-neon 1M 64k yes yes\n"
+                        "google-ai-ultra gemini-2.5-pro 1M 64k yes yes\n"
+                        "openai-codex gpt-5.4 400k 128k yes yes\n"
+                        "openai-codex gpt-6.3-astra 400k 128k yes yes\n"
+                    )
+                return prev_run_cmd(cmd, *args, **kwargs)
+
+            server.run_cmd = _fast_run_cmd
+            server._MODELS_CACHE = None
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -690,6 +719,8 @@ cat "$LAST_MSG"
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
+                server.run_cmd = prev_run_cmd
+                server._MODELS_CACHE = prev_models_cache
                 if prev_std is None:
                     os.environ.pop("WORKFLOW_DEFAULT_MODELS_FILE", None)
                 else:

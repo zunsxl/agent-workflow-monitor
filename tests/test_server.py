@@ -38,7 +38,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             ignored = base / "not-a-repo"
             for r in (repo_a, repo_b):
                 r.mkdir()
-                subprocess.run(["git", "-C", str(r), "init", "-q"], check=True)
+                (r / ".git").mkdir(exist_ok=True)
             ignored.mkdir()
 
             # alpha-app uses .orchestrator
@@ -152,7 +152,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "demo-service"
             repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "docs" / "specs").mkdir(parents=True)
             (repo / "docs" / "specs" / "v1.0.0-technical-spec.md").write_text(
                 """
@@ -205,7 +205,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "murim-demo"
             repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "tools" / "orchestrator").mkdir(parents=True)
             (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# stub\n", encoding="utf-8")
             (repo / "docs" / "specs").mkdir(parents=True)
@@ -271,14 +271,14 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "csrf-repo"
             repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / ".orchestrator").mkdir()
 
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
@@ -813,7 +813,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "auto-repo"
             repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "tools" / "orchestrator").mkdir(parents=True)
             (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# stub\n", encoding="utf-8")
 
@@ -982,14 +982,29 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             prev_cfg = server.WorkflowHandler.config
             prev_def_env = os.environ.get("WORKFLOW_DEFAULT_MODELS_FILE")
+            prev_run_cmd = server.run_cmd
+            prev_models_cache = server._MODELS_CACHE
+
+            def _fast_models_cmd(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and "--list-models" in cmd:
+                    return (
+                        "provider model context max-out thinking images\n"
+                        "antigravity gemini-4-neon 1M 64k yes yes\n"
+                        "antigravity gemini-4-hydrogen 1M 64k yes yes\n"
+                        "openai-codex gpt-6.3-astra 400k 128k yes yes\n"
+                    )
+                return prev_run_cmd(cmd, *args, **kwargs)
+
+            server.run_cmd = _fast_models_cmd
+            server._MODELS_CACHE = None
             os.environ["WORKFLOW_DEFAULT_MODELS_FILE"] = str(root / "default-models.json")
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -1084,7 +1099,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                         if len(lines) >= 2:
                             records = [json.loads(ln) for ln in lines]
                             break
-                    time.sleep(0.05)
+                    time.sleep(0.02)
                 self.assertEqual(len(records), 2, f"Expected 2 captured pipeline invocations, got {records}")
 
                 stage_rec = next(r for r in records if r["argv"][0] == "stage-start")
@@ -1103,9 +1118,12 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 self.assertEqual(merged_roles["orchestrator"], {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "low"})
                 self.assertEqual(merged_roles["implementer"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"})
             finally:
+                server._terminate_launched_procs(orch, version="v0.9.0")
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
+                server.run_cmd = prev_run_cmd
+                server._MODELS_CACHE = prev_models_cache
                 if prev_def_env is None:
                     os.environ.pop("WORKFLOW_DEFAULT_MODELS_FILE", None)
                 else:
@@ -1115,14 +1133,14 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "static-demo"
             repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / ".orchestrator").mkdir()
 
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -1168,14 +1186,14 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "sec-demo"
             repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / ".orchestrator").mkdir()
 
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -1244,12 +1262,12 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (orch / "v0.5.0" / "briefs").mkdir(parents=True)
             (repo / "docs" / "references" / "v0.5.0").mkdir(parents=True)
             (repo / "Saved" / "Logs" / "look-lock" / "v0.5.0").mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
 
-            (orch / "v0.5.0" / "ARCH-001.log").write_text("line 1\nline 2\n", encoding="utf-8")
+            (orch / "v0.5.0" / "ARCH-001.log").write_text("line 1\nline 2\n", encoding="utf-8", newline="\n")
             packet = "# Brief ARCH-001\n" + "a" * 171021 + "\nVerification map: ✓\n"
             packet_path = orch / "v0.5.0" / "briefs" / "ARCH-001.md"
-            packet_path.write_text(packet, encoding="utf-8")
+            packet_path.write_text(packet, encoding="utf-8", newline="\n")
             (repo / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
             (repo / "docs" / "references" / "v0.5.0" / "mock.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
             (repo / "Saved" / "Logs" / "look-lock" / "v0.5.0" / "v0.5.0-look-lock.pdf").write_bytes(b"%PDF-1.4\nFAKE")
@@ -1258,7 +1276,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -1274,7 +1292,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 )
                 self.assertEqual(packet, brief_res["content"])
                 self.assertFalse(brief_res["truncated"])
-                packet_path.write_text(packet * 8, encoding="utf-8")
+                packet_path.write_text(packet * 8, encoding="utf-8", newline="\n")
                 url = f"{base}/api/brief?project=files-demo&file=v0.5.0/briefs/ARCH-001.md"
                 preview = json.loads(urllib.request.urlopen(url, timeout=3).read())
                 self.assertTrue(preview["truncated"])
@@ -1323,7 +1341,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "agents").mkdir(parents=True)
             (repo / "agents" / "product-manager.md").write_text("# PM\n", encoding="utf-8")
             (orch / "v0.6.0").mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
 
             # Fake pipeline.py supporting stage-stop
             (repo / "tools" / "orchestrator" / "pipeline.py").write_text(
@@ -1338,7 +1356,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -1434,7 +1452,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             ver = orch / "v0.7.0"
             (repo / "docs" / "specs").mkdir(parents=True)
             ver.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
 
             (repo / "docs" / "specs" / "v0.7.0.md").write_text("# Product Spec\n", encoding="utf-8")
             (repo / "docs" / "specs" / "v0.7.0-technical-spec.md").write_text(
@@ -1503,7 +1521,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "docs" / "specs").mkdir(parents=True)
             ver.mkdir(parents=True)
             active.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "docs" / "specs" / "v0.8.0.md").write_text("# Product Spec v0.8.0\n", encoding="utf-8")
 
             # Runner log written by /api/stage/action plus stage logs must NOT spawn remediation tickets
@@ -1564,7 +1582,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "docs" / "specs").mkdir(parents=True)
             ver.mkdir(parents=True)
             active.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "docs" / "specs" / "v0.8.1.md").write_text("# Product Spec v0.8.1\n", encoding="utf-8")
 
             # 1. Read-only PM-COLD-REVIEW completes with 4 findings; parent PM is now running to triage
@@ -1632,7 +1650,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "docs" / "specs").mkdir(parents=True)
             ver.mkdir(parents=True)
             active.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "docs" / "specs" / "v0.8.2.md").write_text("# Product Spec v0.8.2\n", encoding="utf-8")
             (repo / "docs" / "specs" / "v0.8.2-technical-spec.md").write_text(
                 "# Technical Spec v0.8.2\n\n## Implementation Tickets\n", encoding="utf-8"
@@ -1700,16 +1718,31 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "docs" / "specs").mkdir(parents=True)
             (repo / "tools" / "orchestrator").mkdir(parents=True)
             (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# runner\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "docs" / "specs" / "v0.9.0.md").write_text("# Spec\n", encoding="utf-8")
 
             defaults_file = Path(td) / "default-models.json"
             cfg = server.MonitorConfig([repo], [])
             prev_cfg = server.WorkflowHandler.config
+            prev_run_cmd = server.run_cmd
+            prev_models_cache = server._MODELS_CACHE
+
+            def _fast_models_cmd(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and "--list-models" in cmd:
+                    return (
+                        "provider model context max-out thinking images\n"
+                        "antigravity gemini-4-neon 1M 64k yes yes\n"
+                        "antigravity gemini-4-hydrogen 1M 64k yes yes\n"
+                        "openai-codex gpt-6.3-astra 400k 128k yes yes\n"
+                    )
+                return prev_run_cmd(cmd, *args, **kwargs)
+
+            server.run_cmd = _fast_models_cmd
+            server._MODELS_CACHE = None
             server.WorkflowHandler.config = cfg
             httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             prev_env = server.os.environ.get("WORKFLOW_DEFAULT_MODELS_FILE")
             server.os.environ["WORKFLOW_DEFAULT_MODELS_FILE"] = str(defaults_file)
@@ -1779,6 +1812,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
+                server.run_cmd = prev_run_cmd
+                server._MODELS_CACHE = prev_models_cache
 
     def test_per_stage_auto_start_toggles_and_handoff_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1788,7 +1823,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "tools" / "orchestrator").mkdir(parents=True)
             (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# runner\n", encoding="utf-8")
             ver.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
 
             auto_file = Path(td) / "auto-start.json"
             cfg = server.MonitorConfig([repo], [])
@@ -1881,7 +1916,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "docs" / "specs" / "v0.9.2.md").write_text("# Spec\n", encoding="utf-8")
             ver.mkdir(parents=True)
             active.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
 
             # 1. Duplicate start while active/<stage>.json has a live PID returns 409 Conflict
             (active / "SOFTWARE-ARCHITECT.json").write_text(
@@ -1938,21 +1973,21 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "img-repo"
             repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             img_dir = Path(td) / "agent-images"
             (img_dir / "v0.2.1").mkdir(parents=True)
             png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
             (img_dir / "hero.png").write_bytes(png_bytes)
             (img_dir / "v0.2.1" / "river view.png").write_bytes(png_bytes)
             (img_dir / ".hidden.png").write_bytes(png_bytes)
-            (img_dir / "notes.txt").write_text("design notes\n", encoding="utf-8")
+            (img_dir / "notes.txt").write_text("design notes\n", encoding="utf-8", newline="\n")
 
             cfg = server.MonitorConfig([repo], [])
             prev_cfg = server.WorkflowHandler.config
             server.WorkflowHandler.config = cfg
             httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             prev_env = server.os.environ.get("WORKFLOW_FILES_DIR")
             server.os.environ["WORKFLOW_FILES_DIR"] = str(img_dir)
@@ -2148,7 +2183,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             )
             ver.mkdir(parents=True)
             active.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
 
             (active / "ARCH-001.json").write_text(
                 json.dumps({"ticket_id": "ARCH-001", "pid": 999991, "pgid": 999991, "run_id": "arch1-run"}),
@@ -2491,19 +2526,22 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             # Starting a stage with its exact Default values must not create a custom override
             (ver / "run-overrides.json").unlink(missing_ok=True)
             def_orch = defaults["orchestrator"]
-            code, _ = server.run_stage_action(
-                repo,
-                orch,
-                "v0.6.0",
-                "ORCHESTRATOR",
-                "start",
-                role="orchestrator",
-                provider=def_orch["provider"],
-                model=def_orch["model"],
-                thinking=def_orch["thinking"],
-            )
-            self.assertEqual(code, 200)
-            self.assertFalse((ver / "run-overrides.json").exists())
+            try:
+                code, _ = server.run_stage_action(
+                    repo,
+                    orch,
+                    "v0.6.0",
+                    "ORCHESTRATOR",
+                    "start",
+                    role="orchestrator",
+                    provider=def_orch["provider"],
+                    model=def_orch["model"],
+                    thinking=def_orch["thinking"],
+                )
+                self.assertEqual(code, 200)
+                self.assertFalse((ver / "run-overrides.json").exists())
+            finally:
+                server._terminate_launched_procs(orch, version="v0.6.0")
 
     def test_post_execution_stage_auto_start_toggles_and_handoffs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2732,7 +2770,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             server.WorkflowHandler.config = cfg
             httpd = server.MonitorHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             base = f"http://127.0.0.1:{port}"
 
@@ -2788,7 +2826,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 # Wait briefly for STAGE1-GATES stub to write its partial log without exit footer
                 deadline = time.time() + 3.0
                 while time.time() < deadline and not list(ver.glob("STAGE1-GATES-*.log")):
-                    time.sleep(0.05)
+                    time.sleep(0.02)
 
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
@@ -2816,7 +2854,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 # Wait for stopped process to exit
                 deadline = time.time() + 3.0
                 while time.time() < deadline and server._find_live_stage_pid(orch, "v0.10.0", "STAGE1-GATES", project_dir=repo) is not None:
-                    time.sleep(0.05)
+                    time.sleep(0.02)
                 self.assertIsNone(server._find_live_stage_pid(orch, "v0.10.0", "STAGE1-GATES", project_dir=repo))
 
                 # 3. Complete Stage 1 (STAGE1-GATES + DESIGN-REVIEW + ART-REVIEW), enable CODE-REVIEW Auto-start,
@@ -3373,7 +3411,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             ver = orch / "v0.4.0"
             (repo / "docs" / "specs").mkdir(parents=True)
             ver.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "docs" / "specs" / "v0.4.0-technical-spec.md").write_text(
                 "# Technical Spec v0.4.0\n\n"
                 "| Ticket | Title | Owner | Scope | Dependencies | ACs | Checks |\n"
@@ -3575,7 +3613,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "quality-gates" / "run_gates.py").write_text("# gates\n", encoding="utf-8")
             ver.mkdir(parents=True)
             (ver / "prompts").mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "docs" / "specs" / "v0.5.0-technical-spec.md").write_text(
                 "# Technical Spec v0.5.0\n\n"
                 "## Implementation Tickets\n\n"
@@ -3736,7 +3774,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 server.WorkflowHandler.config = cfg
                 httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
                 port = httpd.server_address[1]
-                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
                 t.start()
                 try:
                     # 1. Default snapshot
@@ -4035,7 +4073,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "tools" / "orchestrator" / "pipeline.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
             (ver / "prompts").mkdir(parents=True)
             (orch / "active").mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             (repo / "docs" / "specs" / "v0.6.0-technical-spec.md").write_text(
                 "# Technical Spec v0.6.0\n\n"
                 "## Implementation Tickets\n\n"
@@ -4305,7 +4343,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             orch_dir = repo / "Saved" / "Logs" / "orchestrator"
             ver_dir = orch_dir / "v0.9.0"
             ver_dir.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
 
             # Minimal stub pipeline.py so start_pipeline_run succeeds immediately
             stub_pipe = repo / "tools" / "orchestrator" / "pipeline.py"
@@ -4420,7 +4458,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 server.WorkflowHandler.config = cfg
                 httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
                 port = httpd.server_address[1]
-                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
                 th.start()
                 try:
                     base = f"http://127.0.0.1:{port}"
@@ -4456,6 +4494,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     self.assertIn("summary", act_get)
                     self.assertEqual(act_get["overseer"]["badge"], "Watching (idle)")
                 finally:
+                    server._terminate_launched_procs(orch_dir, version="v0.9.0")
                     httpd.shutdown()
                     httpd.server_close()
                     server.WorkflowHandler.config = prev_cfg
@@ -4736,7 +4775,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 "| ARCH-001 | Core | Implementer | a | None |\n",
                 encoding="utf-8",
             )
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".git").mkdir(exist_ok=True)
             # Write alerts.log containing a huge 200KB indented GIT_STATUS continuation line
             (orch / "alerts.log").write_text(
                 "2026-12-15T10:00:00Z PRE_KILL_DIAGNOSTICS ticket=ARCH-001 reason=STALL\n"

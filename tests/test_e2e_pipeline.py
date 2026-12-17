@@ -26,20 +26,29 @@ def _git(repo: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def _read_branch_sha(repo: Path, branch: str) -> str:
+    ref_file = repo / ".git" / "refs" / "heads" / branch
+    if ref_file.is_file():
+        sha = ref_file.read_text(encoding="utf-8").strip()
+        if sha:
+            return sha
+    return _git(repo, "rev-parse", branch)
+
+
 def _init_git_repo(repo: Path) -> str:
     _git(repo, "init", "-q", "-b", "main")
-    _git(repo, "config", "user.email", "e2e@example.com")
-    _git(repo, "config", "user.name", "E2E Pipeline")
+    with (repo / ".git" / "config").open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write("[user]\n\temail = e2e@example.com\n\tname = E2E Pipeline\n")
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "initial commit")
-    return _git(repo, "rev-parse", "HEAD")
+    return _read_branch_sha(repo, "main")
 
 
 def _merge_ticket(repo: Path, ver: Path, tid: str, stamp: str, run_id: str) -> str:
     """Integrate a real branch and log its dispatch from the pre-merge SHA."""
     impl = ver.name + "-impl"
     branch = f"{impl}-{tid}"
-    base = _git(repo, "rev-parse", impl)
+    base = _read_branch_sha(repo, impl)
     _git(repo, "checkout", "-qB", branch, base)
     (repo / tid).write_text(run_id)
     _git(repo, "add", tid)
@@ -47,7 +56,7 @@ def _merge_ticket(repo: Path, ver: Path, tid: str, stamp: str, run_id: str) -> s
     _git(repo, "checkout", "-q", impl)
     _git(repo, "merge", "-q", "--no-ff", branch, "-m", f"Merge {branch}")
     _write_run(ver, tid, stamp, base, "Done", run_id=run_id, branch=branch)
-    return _git(repo, "rev-parse", impl)
+    return _read_branch_sha(repo, impl)
 
 
 def _write_run(ver: Path, tid: str, stamp: str, sha: str, body: str, *, run_id: str = "", branch: str = "", rc: int = 0) -> Path:
@@ -104,7 +113,7 @@ def _reset_server_globals() -> None:
         server._AUTO_START_STATE["stages"] = {sid: False for sid in server.PRIMARY_AUTO_START_STAGES}
 
 
-def _wait_until(pred, timeout: float = 12.0, interval: float = 0.05) -> bool:
+def _wait_until(pred, timeout: float = 12.0, interval: float = 0.02) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         if pred():
@@ -190,7 +199,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             "    if HOLD_DIR:\n"
             "        hf = HOLD_DIR / f'{name}.hold'\n"
             "        while hf.exists():\n"
-            "            time.sleep(0.05)\n"
+            "            time.sleep(0.02)\n"
             "def read_state():\n"
             "    sp = ver_dir / 'pipeline-state.json'\n"
             "    if sp.is_file():\n"
@@ -389,7 +398,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
 
             httpd = server.MonitorHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
-            http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            http_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             http_thread.start()
             base = f"http://127.0.0.1:{port}"
             stop_watcher = threading.Event()
@@ -398,8 +407,8 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 with (
                     mock.patch.object(server, "_parse_github_slug", return_value="zunsxl/auto-e2e"),
                     mock.patch.object(server, "fetch_github_spec_prs", side_effect=fake_fetch_prs),
-                    mock.patch.object(server, "HANDOFF_POLL_SEC", 0.1),
-                    mock.patch.object(server, "AUTO_START_POLL_SEC", 0.15),
+                    mock.patch.object(server, "HANDOFF_POLL_SEC", 0.05),
+                    mock.patch.object(server, "AUTO_START_POLL_SEC", 0.05),
                 ):
                     # Arm ALL 8 stages via real HTTP POST /api/automation
                     code, snap = _http_post_json(
@@ -421,7 +430,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     watcher.start()
 
                     # Old PR #10 was already open before arming -> must NOT launch
-                    time.sleep(0.35)
+                    time.sleep(0.15)
                     self.assertFalse(inv_file.exists(), "Pre-existing PR #10 must NOT auto-start")
 
                     # Now open BRAND-NEW PR #20 (v0.2.0-spec) -> entire pipeline must flow end-to-end hands-free!
@@ -454,7 +463,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                         by_id = {n["id"]: n for n in st.get("nodes") or []}
                         return (by_id.get("RELEASE-LOCK") or {}).get("status") == "completed"
 
-                    ok = _wait_until(release_completed, timeout=18.0, interval=0.15)
+                    ok = _wait_until(release_completed, timeout=18.0, interval=0.02)
                     stop_watcher.set()
                     watcher.join(timeout=2.0)
 
@@ -502,6 +511,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     self.assertTrue(all(x["ver"] == "v0.2.0" for x in invocations))
             finally:
                 stop_watcher.set()
+                server._terminate_launched_procs(repo / "Saved" / "Logs" / "orchestrator")
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
@@ -529,7 +539,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
 
             httpd = server.MonitorHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             base = f"http://127.0.0.1:{httpd.server_address[1]}"
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
 
             try:
@@ -613,6 +623,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     if sid != "PRODUCT-MANAGER":
                         self.assertTrue(reloaded[sid], f"{sid} must persist across restart")
             finally:
+                server._terminate_launched_procs(repo / "Saved" / "Logs" / "orchestrator")
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
@@ -1290,7 +1301,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
 
             httpd = server.MonitorHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             base = f"http://127.0.0.1:{httpd.server_address[1]}"
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
 
             try:
@@ -1434,6 +1445,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             finally:
                 for hf in hold_dir.glob("*.hold"):
                     hf.unlink(missing_ok=True)
+                server._terminate_launched_procs(orch, version="v0.6.0")
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg

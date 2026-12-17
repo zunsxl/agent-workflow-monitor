@@ -3,7 +3,7 @@
 
 Exercises real HTTP requests through server.WorkflowHandler, real Git repositories
 (branching, PR checkout, committing, pushing to a bare remote), real process
-groups, stubbed Codex/pi-profile/gh binaries, automatic [PERSISTENCE] PR polling
+groups, stubbed Codex/pi-profile/gh binaries, automatic [PERSISTENT] PR polling
 & activation, multi-stage Orchestrator supervision, per-stage remediation loops,
 Stage 5 Release gating, Resume semantics, model routing propagation, CSRF/Origin
 security, and crash recovery.
@@ -11,8 +11,10 @@ security, and crash recovery.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -59,51 +61,141 @@ def _install_fake_gh(bin_dir: Path, script_py: str) -> Path:
     return py_path
 
 
+_TEMPLATE_GIT_LOCK = threading.Lock()
+_TEMPLATE_GIT_DIR: str | None = None
+_TEMPLATE_GIT_PAIR: tuple[Path, Path] | None = None
+
+
+def _rm_readonly(func, path, _exc) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
+def _cleanup_git_template() -> None:
+    global _TEMPLATE_GIT_DIR, _TEMPLATE_GIT_PAIR
+    tpl_dir = _TEMPLATE_GIT_DIR
+    _TEMPLATE_GIT_DIR = None
+    _TEMPLATE_GIT_PAIR = None
+    if tpl_dir and os.path.isdir(tpl_dir):
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(tpl_dir, onexc=_rm_readonly)
+        else:
+            shutil.rmtree(tpl_dir, onerror=_rm_readonly)
+
+
+atexit.register(_cleanup_git_template)
+
+
+def _get_template_git_repo_pair() -> tuple[Path, Path]:
+    global _TEMPLATE_GIT_DIR, _TEMPLATE_GIT_PAIR
+    with _TEMPLATE_GIT_LOCK:
+        if _TEMPLATE_GIT_PAIR is not None:
+            tpl_repo, tpl_bare = _TEMPLATE_GIT_PAIR
+            if tpl_repo.is_dir() and tpl_bare.is_dir():
+                return tpl_repo, tpl_bare
+        tpl_root = Path(tempfile.mkdtemp(prefix="e2e-git-template-"))
+        _TEMPLATE_GIT_DIR = str(tpl_root)
+        bare = tpl_root / "template.git"
+        bare.mkdir(parents=True)
+        _git(bare, "init", "--bare", "-q", "-b", "main")
+
+        repo = tpl_root / "template"
+        repo.mkdir(parents=True)
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "e2e@example.com")
+        _git(repo, "config", "user.name", "E2E Tester")
+        _git(repo, "remote", "add", "origin", str(bare))
+
+        (repo / "VERSION").write_text("v0.2.1\n", encoding="utf-8", newline="\n")
+        (repo / "package.json").write_text('{\n  "name": "e2e-repo",\n  "version": "0.2.1"\n}\n', encoding="utf-8", newline="\n")
+        (repo / "Cargo.toml").write_text('[package]\nname = "e2e-repo"\nversion = "9.9.9"\n', encoding="utf-8", newline="\n")
+        (repo / "app.txt").write_text("initial\n", encoding="utf-8", newline="\n")
+        (repo / ".orchestrator").mkdir()
+        (repo / ".gitignore").write_text(".orchestrator/\n", encoding="utf-8", newline="\n")
+
+        _git(repo, "add", "VERSION", "package.json", "Cargo.toml", "app.txt", ".gitignore")
+        _git(repo, "commit", "-q", "-m", "Initial commit")
+        _git(repo, "tag", "v0.2.1")
+        _git(repo, "push", "-q", "-u", "origin", "main")
+        _git(repo, "push", "-q", "origin", "v0.2.1")
+        _TEMPLATE_GIT_PAIR = (repo, bare)
+        return repo, bare
+
+
+def _bare_branch_exists(bare: Path, branch: str) -> bool:
+    if (bare / "refs" / "heads" / branch).is_file():
+        return True
+    packed = bare / "packed-refs"
+    if packed.is_file():
+        needle = f" refs/heads/{branch}"
+        for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.endswith(needle):
+                return True
+    return False
+
+
 def _push_feature_pr_branch(base_dir: Path, bare: Path, branch: str, filename: str, content: str, msg: str = "PR change") -> str:
-    """Create a commit on `branch` from a separate clone of `bare` and push it to `origin`."""
-    clone_dir = base_dir / f"pr-author-{branch.replace('/', '_')}-{time.time_ns()}"
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone_dir)], check=True)
-    _git(clone_dir, "config", "user.email", "author@example.com")
-    _git(clone_dir, "config", "user.name", "PR Author")
-    # Checkout existing remote branch if present, else branch from main
-    ls_rem = subprocess.run(["git", "-C", str(clone_dir), "ls-remote", "--heads", "origin", branch], capture_output=True, text=True)
-    if ls_rem.stdout.strip():
+    """Create a commit on `branch` from a lightweight local clone of `bare` and push it to `origin`."""
+    clone_dir = base_dir / f".pr-author-{bare.name}"
+    branch_exists = _bare_branch_exists(bare, branch)
+    if not (clone_dir / ".git").exists():
+        subprocess.run(["git", "clone", "-q", "--shared", str(bare), str(clone_dir)], check=True)
+    else:
+        _git(clone_dir, "fetch", "-q", "origin")
+
+    if branch_exists:
         _git(clone_dir, "checkout", "-q", "-B", branch, f"origin/{branch}")
     else:
-        _git(clone_dir, "checkout", "-q", "-b", branch)
+        _git(clone_dir, "checkout", "-q", "-B", branch, "origin/main")
+
     target = clone_dir / filename
+    existed = target.is_file()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    _git(clone_dir, "add", filename)
-    _git(clone_dir, "commit", "-q", "-m", msg)
-    _git(clone_dir, "push", "-q", "-u", "origin", branch)
+    if existed:
+        _git(
+            clone_dir,
+            "-c",
+            "user.email=author@example.com",
+            "-c",
+            "user.name=PR Author",
+            "commit",
+            "-q",
+            "-m",
+            msg,
+            "--",
+            filename,
+        )
+    else:
+        _git(clone_dir, "add", filename)
+        _git(
+            clone_dir,
+            "-c",
+            "user.email=author@example.com",
+            "-c",
+            "user.name=PR Author",
+            "commit",
+            "-q",
+            "-m",
+            msg,
+        )
+    _git(clone_dir, "push", "-q", "origin", branch)
+    ref_file = bare / "refs" / "heads" / branch
+    if ref_file.is_file():
+        return ref_file.read_text(encoding="utf-8").strip()
     return _git(clone_dir, "rev-parse", "HEAD").stdout.strip()
 
 
 def _init_git_repo_with_bare_remote(base_dir: Path, name: str = "e2e-repo") -> tuple[Path, Path]:
+    tpl_repo, tpl_bare = _get_template_git_repo_pair()
     bare = base_dir / f"{name}.git"
-    bare.mkdir(parents=True)
-    _git(bare, "init", "--bare", "-q", "-b", "main")
-
     repo = base_dir / name
-    repo.mkdir(parents=True)
-    _git(repo, "init", "-q", "-b", "main")
-    _git(repo, "config", "user.email", "e2e@example.com")
-    _git(repo, "config", "user.name", "E2E Tester")
-    _git(repo, "remote", "add", "origin", str(bare))
-
-    (repo / "VERSION").write_text("v0.2.1\n", encoding="utf-8")
-    (repo / "package.json").write_text('{\n  "name": "e2e-repo",\n  "version": "0.2.1"\n}\n', encoding="utf-8")
-    (repo / "Cargo.toml").write_text('[package]\nname = "e2e-repo"\nversion = "9.9.9"\n', encoding="utf-8")
-    (repo / "app.txt").write_text("initial\n", encoding="utf-8")
-    (repo / ".orchestrator").mkdir()
-    (repo / ".gitignore").write_text(".orchestrator/\n", encoding="utf-8")
-
-    _git(repo, "add", "VERSION", "package.json", "Cargo.toml", "app.txt", ".gitignore")
-    _git(repo, "commit", "-q", "-m", "Initial commit")
-    _git(repo, "tag", "v0.2.1")
-    _git(repo, "push", "-q", "-u", "origin", "main")
-    _git(repo, "push", "-q", "origin", "v0.2.1")
+    shutil.copytree(tpl_bare, bare)
+    shutil.copytree(tpl_repo, repo)
+    _git(repo, "remote", "set-url", "origin", str(bare))
     return repo, bare
 
 
@@ -116,15 +208,36 @@ class _LiveMonitorHarness:
         self.github_slug = github_slug
         self._prev_env: dict[str, str | None] = {}
         self._prev_cfg = None
+        self._prev_run_cmd = None
+        self._prev_models_cache = None
         self.httpd: ThreadingHTTPServer | None = None
         self.base_url = ""
         self.project_id = ""
 
     def __enter__(self) -> "_LiveMonitorHarness":
-        for k, v in self.env_overrides.items():
+        merged_env = {"PERSISTENCE_REVIEW_STAGGER_SEC": "0", **self.env_overrides}
+        for k, v in merged_env.items():
             self._prev_env[k] = os.environ.get(k)
             os.environ[k] = v
         self._prev_cfg = server.WorkflowHandler.config
+        self._prev_run_cmd = server.run_cmd
+        self._prev_models_cache = server._MODELS_CACHE
+        orig_run_cmd = server.run_cmd
+
+        def _fast_models_cmd(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "--list-models" in cmd:
+                return (
+                    "provider model context max-out thinking images\n"
+                    "antigravity gemini-4-neon 1M 64k yes yes\n"
+                    "google-ai-ultra gemini-2.5-pro 1M 64k yes yes\n"
+                    "openai-codex gpt-5.4 400k 128k yes yes\n"
+                    "openai-codex gpt-6.3-astra 400k 128k yes yes\n"
+                    "opencode-go deepseek-v4.1-flash 128k 16k yes no\n"
+                )
+            return orig_run_cmd(cmd, *args, **kwargs)
+
+        server.run_cmd = _fast_models_cmd
+        server._MODELS_CACHE = None
         cfg = server.MonitorConfig([self.repo], [])
         if self.github_slug:
             orig_get = cfg.get_projects
@@ -142,7 +255,7 @@ class _LiveMonitorHarness:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
         port = self.httpd.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"
-        t = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        t = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         return self
 
@@ -151,6 +264,9 @@ class _LiveMonitorHarness:
             self.httpd.shutdown()
             self.httpd.server_close()
         server.WorkflowHandler.config = self._prev_cfg
+        if self._prev_run_cmd is not None:
+            server.run_cmd = self._prev_run_cmd
+        server._MODELS_CACHE = self._prev_models_cache
         for k, prev in self._prev_env.items():
             if prev is None:
                 os.environ.pop(k, None)
@@ -192,7 +308,7 @@ class _LiveMonitorHarness:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read().decode("utf-8"))
 
-    def wait_until(self, predicate, *, timeout: float = 15.0) -> dict:
+    def wait_until(self, predicate, *, timeout: float = 15.0, interval: float = 0.02) -> dict:
         deadline = time.time() + timeout
         last_state: dict = {}
         while time.time() < deadline:
@@ -201,13 +317,13 @@ class _LiveMonitorHarness:
                 last_state = st
                 if predicate(st):
                     return st
-            time.sleep(0.08)
+            time.sleep(interval)
         raise AssertionError(f"Timed out waiting for persistence state predicate. Last state: {json.dumps(last_state, indent=2)}")
 
 
 class TestPersistencePipelineE2E(unittest.TestCase):
     def test_e2e_1_full_happy_path_real_git_pr_orchestrator_and_github_release(self) -> None:
-        """Full E2E: Auto PR Watcher detects open [PERSISTENCE] PR -> checks out PR branch
+        """Full E2E: Auto PR Watcher detects open [PERSISTENT] PR -> checks out PR branch
         -> immediately activates Orchestrator -> Stage 2 Gates -> Stage 3 Art -> Stage 4 Code -> Stage 5 Release (merges PR & releases)."""
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -236,7 +352,7 @@ args = sys.argv[1:]
 if args[:2] == ["pr", "list"]:
     print(json.dumps([{{
         "number": 42,
-        "title": "[PERSISTENCE] Implement feature cleanly",
+        "title": "[PERSISTENT] Implement feature cleanly",
         "body": "Ship feature-implemented in app.txt.",
         "headRefName": "feat/persistence-42",
         "baseRefName": "main",
@@ -569,8 +685,8 @@ exit 1
                 self.assertEqual(st3["stages"]["release"]["verdict"], "PASS")
 
     def test_e2e_4_pr_watch_ignores_drafts_and_non_persistence_prs_dedups_shas_and_reactivates_on_new_push(self) -> None:
-        """Auto PR Watch ignores PRs without [PERSISTENCE] and skips Draft [PERSISTENCE] PRs,
-        auto-activates ready [PERSISTENCE] PRs, deduplicates already-processed head SHAs,
+        """Auto PR Watch ignores PRs without [PERSISTENT] and skips Draft [PERSISTENT] PRs,
+        auto-activates ready [PERSISTENT] PRs, deduplicates already-processed head SHAs,
         and immediately re-activates when a new commit is pushed to the PR branch."""
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -587,7 +703,7 @@ exit 1
             def _write_feed(prs: list[dict]) -> None:
                 pr_feed_file.write_text(json.dumps(prs), encoding="utf-8")
 
-            # Initially: a non-persistence PR and a Draft [PERSISTENCE] PR -> NEITHER should auto-activate
+            # Initially: a non-persistence PR and a Draft [PERSISTENT] PR -> NEITHER should auto-activate
             _write_feed([
                 {
                     "number": 71,
@@ -605,7 +721,7 @@ exit 1
                 },
                 {
                     "number": 72,
-                    "title": "[PERSISTENCE] Draft WIP work",
+                    "title": "[PERSISTENT] Draft WIP work",
                     "body": "Still in progress",
                     "headRefName": "feat/pers-72-draft",
                     "baseRefName": "main",
@@ -641,8 +757,10 @@ sys.exit(0)
 """,
             )
             skill_dir = base / "skill"
-            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
-            _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
+            _make_executable(
+                skill_dir / "scripts" / "next-patch-version.sh",
+                "#!/usr/bin/env bash\necho IN_GIT_REPO=true\necho HAS_GITHUB_REMOTE=true\necho DEFAULT_BRANCH=main\necho NEXT_TAG=v0.2.2\n",
+            )
             _make_executable(skill_dir / "scripts" / "run-codex.sh", "#!/usr/bin/env bash\nexit 0\n")
 
             fake_pi = base / "fake-pi.sh"
@@ -670,11 +788,11 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
                 self.assertEqual([p["number"] for p in r1["poll"]["open_matching_prs"]], [72])
                 self.assertEqual(r1["state"]["stages"]["orchestrator"]["status"], "idle")
 
-                # Poll 2: Ready [PERSISTENCE] PR #73 appears -> auto-grabbed & completes pipeline!
+                # Poll 2: Ready [PERSISTENT] PR #73 appears -> auto-grabbed & completes pipeline!
                 _write_feed([
                     {
                         "number": 72,
-                        "title": "[PERSISTENCE] Draft WIP work",
+                        "title": "[PERSISTENT] Draft WIP work",
                         "body": "Still in progress",
                         "headRefName": "feat/pers-72-draft",
                         "baseRefName": "main",
@@ -688,7 +806,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
                     },
                     {
                         "number": 73,
-                        "title": "Fix bug [persistence] in parser",
+                        "title": "Fix bug [persistent] in parser",
                         "body": "Ready for persistence pipeline.",
                         "headRefName": "feat/pers-73",
                         "baseRefName": "main",
@@ -722,7 +840,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
                 _write_feed([
                     {
                         "number": 73,
-                        "title": "Fix bug [persistence] in parser",
+                        "title": "Fix bug [persistent] in parser",
                         "body": "Updated with rev-2.",
                         "headRefName": "feat/pers-73",
                         "baseRefName": "main",
@@ -773,6 +891,7 @@ print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "con
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
                 "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_REVIEW_STAGGER_SEC": "0.35",
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -908,7 +1027,7 @@ sleep 30
                 self.assertEqual(c_start, 200)
                 deadline = time.time() + 5.0
                 while time.time() < deadline and not started_flag.is_file():
-                    time.sleep(0.05)
+                    time.sleep(0.02)
                 self.assertTrue(started_flag.is_file(), "Quality Gates script should have started")
 
                 c_dup, _ = h.post_json(
@@ -1012,7 +1131,7 @@ print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "con
                 self.assertIn("gemini-4-neon", impl_calls[0])
 
     def test_e2e_8_stage5_fails_honestly_when_pr_merge_fails(self) -> None:
-        """If an active [PERSISTENCE] PR fails gh pr merge (e.g. merge conflict), Stage 5 Release MUST fail
+        """If an active [PERSISTENT] PR fails gh pr merge (e.g. merge conflict), Stage 5 Release MUST fail
         rather than falsely reporting PASS with an unmerged PR."""
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -1032,7 +1151,7 @@ args = sys.argv[1:]
 if args[:2] == ["pr", "list"]:
     print(json.dumps([{{
         "number": 55,
-        "title": "[PERSISTENCE] Conflicting PR",
+        "title": "[PERSISTENT] Conflicting PR",
         "body": "Triggers merge conflict.",
         "headRefName": "feat/conflict-55",
         "baseRefName": "main",
@@ -1061,8 +1180,10 @@ sys.exit(0)
 """,
             )
             skill_dir = base / "skill"
-            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
-            _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
+            _make_executable(
+                skill_dir / "scripts" / "next-patch-version.sh",
+                "#!/usr/bin/env bash\necho IN_GIT_REPO=true\necho HAS_GITHUB_REMOTE=true\necho DEFAULT_BRANCH=main\necho NEXT_TAG=v0.2.2\n",
+            )
             _make_executable(skill_dir / "scripts" / "run-codex.sh", "#!/usr/bin/env bash\nexit 0\n")
 
             fake_pi = base / "fake-pi.sh"
@@ -1375,7 +1496,7 @@ echo "LAST_MESSAGE_FILE=$LOG_DIR/run.last.md"
                 self.assertEqual(len(art_calls_css), 2, "Art Reviewer MUST re-run when remediation touched ui/theme.css")
 
     def test_e2e_12_stage5_premerges_before_release_agent_and_verifies_git_tag(self) -> None:
-        """Stage 5 Release deterministically merges the active [PERSISTENCE] PR BEFORE invoking the Release agent,
+        """Stage 5 Release deterministically merges the active [PERSISTENT] PR BEFORE invoking the Release agent,
         never invokes Release agent when merge fails, and verifies created git tags."""
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -1401,7 +1522,7 @@ args = sys.argv[1:]
 if args[:2] == ["pr", "list"]:
     print(json.dumps([{{
         "number": 88,
-        "title": "[PERSISTENCE] Pre-merge release verification",
+        "title": "[PERSISTENT] Pre-merge release verification",
         "body": "Ship feature cleanly.",
         "headRefName": "feat/premerge-88",
         "baseRefName": "main",
@@ -1437,8 +1558,10 @@ sys.exit(0)
 """,
             )
             skill_dir = base / "skill"
-            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
-            _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
+            _make_executable(
+                skill_dir / "scripts" / "next-patch-version.sh",
+                "#!/usr/bin/env bash\necho IN_GIT_REPO=true\necho HAS_GITHUB_REMOTE=true\necho DEFAULT_BRANCH=main\necho NEXT_TAG=v0.2.2\n",
+            )
             _make_executable(skill_dir / "scripts" / "run-codex.sh", "#!/usr/bin/env bash\nexit 0\n")
 
             fake_pi = base / "fake-pi.sh"
@@ -1490,7 +1613,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     def test_e2e_13_pr_watch_manual_activate_from_stale_branch_and_dirty_tree_guard(self) -> None:
         """PR activation refuses dirty working trees cleanly without corrupting files;
         once clean, manual /api/persistence/pr-watch/activate switches from a stale local branch
-        to the [PERSISTENCE] PR branch and completes the full pipeline."""
+        to the [PERSISTENT] PR branch and completes the full pipeline."""
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             repo, bare = _init_git_repo_with_bare_remote(base, "e2e-recover")
@@ -1513,7 +1636,7 @@ args = sys.argv[1:]
 if args[:2] == ["pr", "list"]:
     print(json.dumps([{{
         "number": 91,
-        "title": "[PERSISTENCE] Recover from stale branch",
+        "title": "[PERSISTENT] Recover from stale branch",
         "body": "Test stale branch checkout and dirty tree guard.",
         "headRefName": "feat/recover-91",
         "baseRefName": "main",
@@ -1546,8 +1669,10 @@ sys.exit(0)
 """,
             )
             skill_dir = base / "skill"
-            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
-            _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
+            _make_executable(
+                skill_dir / "scripts" / "next-patch-version.sh",
+                "#!/usr/bin/env bash\necho IN_GIT_REPO=true\necho HAS_GITHUB_REMOTE=true\necho DEFAULT_BRANCH=main\necho NEXT_TAG=v0.2.2\n",
+            )
             _make_executable(skill_dir / "scripts" / "run-codex.sh", "#!/usr/bin/env bash\nexit 0\n")
 
             fake_pi = base / "fake-pi.sh"
@@ -1619,7 +1744,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
                     {
                         "active_pr": {
                             "number": 77,
-                            "title": "[PERSISTENCE] Lazy hydration test PR",
+                            "title": "[PERSISTENT] Lazy hydration test PR",
                             "head_branch": "feat/lazy-77",
                             "base_branch": "main",
                             "head_sha": "abc1234",
@@ -1739,7 +1864,7 @@ merged_flag = Path({str(merged_flag)!r})
 if args[:2] == ["pr", "list"]:
     print(json.dumps([{{
         "number": 30,
-        "title": "[PERSISTENCE] v0.2.6 worktree PR",
+        "title": "[PERSISTENT] v0.2.6 worktree PR",
         "body": "Opened from linked worktree.",
         "headRefName": "v0.2.6",
         "baseRefName": "main",
@@ -1780,8 +1905,10 @@ sys.exit(0)
             )
 
             skill_dir = base / "skill"
-            real_next_ver = persistence_pipeline.BUNDLED_SKILL / "scripts/next-patch-version.sh"
-            _make_executable(skill_dir / "scripts" / "next-patch-version.sh", real_next_ver.read_text(encoding="utf-8"))
+            _make_executable(
+                skill_dir / "scripts" / "next-patch-version.sh",
+                "#!/usr/bin/env bash\necho IN_GIT_REPO=true\necho HAS_GITHUB_REMOTE=true\necho DEFAULT_BRANCH=main\necho NEXT_TAG=v0.2.6\n",
+            )
             _make_executable(
                 skill_dir / "scripts" / "run-codex.sh",
                 """#!/usr/bin/env bash
@@ -1855,6 +1982,247 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
                 self.assertTrue((repo / "wt_fix.txt").is_file())
                 local_branches = _git(repo, "branch", "--list", "persistence/pr-30").stdout.strip()
                 self.assertEqual(local_branches, "")
+
+    def test_e2e_16_remediation_push_failure_fails_closed_and_blocks_release(self) -> None:
+        """When remote rejects remediation `git push` (non-fast-forward), remediation fails closed
+        (`status == 'failed'`) and Stage 5 Release MUST NOT merge unremediated remote commits."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo, bare = _init_git_repo_with_bare_remote(base, "e2e-push-fail")
+            _make_executable(
+                repo / "tools" / "verify-all.sh",
+                "#!/usr/bin/env bash\nset -euo pipefail\ntest -f push_fix.txt || { echo 'MISSING push_fix.txt'; exit 1; }\necho PASS\n",
+            )
+            _git(repo, "add", "tools/verify-all.sh")
+            _git(repo, "commit", "-q", "-m", "Add verify script")
+            _git(repo, "push", "-q", "origin", "main")
+
+            pr_sha = _push_feature_pr_branch(base, bare, "feat/push-fail-96", "app.txt", "initial\npr-96\n", "PR #96")
+            pr_url = "https://github.com/zunsxl/e2e-push-fail/pull/96"
+            gh_log = base / "gh-calls.log"
+            release_log = base / "release-called.log"
+
+            bin_dir = base / "bin"
+            _install_fake_gh(
+                bin_dir,
+                f"""import json, sys
+from pathlib import Path
+Path({str(gh_log)!r}).open("a", encoding="utf-8").write(" ".join(sys.argv[1:]) + "\\n")
+args = sys.argv[1:]
+if args[:2] == ["pr", "list"]:
+    print(json.dumps([{{
+        "number": 96,
+        "title": "[PERSISTENT] Remediation push failure fails closed",
+        "body": "Verify non-fast-forward push rejection blocks release.",
+        "headRefName": "feat/push-fail-96",
+        "baseRefName": "main",
+        "headRefOid": {pr_sha!r},
+        "url": {pr_url!r},
+        "updatedAt": "2026-12-16T12:00:00Z",
+        "createdAt": "2026-12-16T12:00:00Z",
+        "author": {{"login": "alice"}},
+        "authorAssociation": "OWNER",
+        "isCrossRepository": False,
+        "isDraft": False,
+        "state": "OPEN",
+    }}]))
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    print(json.dumps({{"state": "OPEN"}}))
+    sys.exit(0)
+if args[:2] == ["release", "view"]:
+    print("v0.2.1")
+    sys.exit(0)
+if args[:2] == ["repo", "view"]:
+    print("main" if "defaultBranchRef" in " ".join(args) else json.dumps({{"name": "e2e-push-fail"}}))
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+
+            skill_dir = base / "skill"
+            _make_executable(
+                skill_dir / "scripts" / "next-patch-version.sh",
+                "#!/usr/bin/env bash\necho IN_GIT_REPO=true\necho HAS_GITHUB_REMOTE=true\necho DEFAULT_BRANCH=main\necho NEXT_TAG=v0.2.2\n",
+            )
+            _make_executable(
+                skill_dir / "scripts" / "run-codex.sh",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+LOG_DIR=""
+WORKDIR=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --log-dir) LOG_DIR="$2"; shift 2 ;;
+    --cd) WORKDIR="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$LOG_DIR"
+echo "fixed-locally" > "$WORKDIR/push_fix.txt"
+# Advance bare remote branch concurrently so remediation's `git push` hits a real non-fast-forward rejection
+BARE="{bare.as_posix()}"
+REMOTE_TIP="$(git --git-dir="$BARE" rev-parse refs/heads/feat/push-fail-96)"
+REMOTE_TREE="$(git --git-dir="$BARE" rev-parse "${{REMOTE_TIP}}^{{tree}}")"
+DIVERGED_SHA="$(GIT_AUTHOR_NAME=Other GIT_AUTHOR_EMAIL=other@example.com GIT_COMMITTER_NAME=Other GIT_COMMITTER_EMAIL=other@example.com git --git-dir="$BARE" commit-tree "$REMOTE_TREE" -p "$REMOTE_TIP" -m "Concurrent remote push")"
+git --git-dir="$BARE" update-ref refs/heads/feat/push-fail-96 "$DIVERGED_SHA"
+echo "session id: rem-push-96" > "$LOG_DIR/run.log"
+echo "Added push_fix.txt." > "$LOG_DIR/run.last.md"
+echo "STATUS=ok"
+echo "EXIT_CODE=0"
+echo "ELAPSED_SECONDS=1"
+echo "SESSION_ID=rem-push-96"
+echo "RAW_LOG_FILE=$LOG_DIR/run.log"
+echo "LAST_MESSAGE_FILE=$LOG_DIR/run.last.md"
+""",
+            )
+            fake_pi = base / "fake-pi.sh"
+            _make_executable(
+                fake_pi,
+                f"""#!/usr/bin/env bash
+ROLE="$1"
+cat >/dev/null || true
+if [[ "$ROLE" == "orchestrator" ]]; then
+  echo "release-invoked" >> "{release_log.as_posix()}"
+fi
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"VERDICT: PASS"}}]}}}}'
+""",
+            )
+
+            env = {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
+                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
+                "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
+                "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
+            }
+            with _LiveMonitorHarness(repo, env, github_slug="zunsxl/e2e-push-fail") as h:
+                c, resp = h.post_json("/api/persistence/pr-watch/poll", {"project": h.project_id})
+                self.assertEqual(c, 200)
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["poll"]["activated_pr"]["number"], 96)
+
+                final = h.wait_until(
+                    lambda s: s["stages"]["orchestrator"]["status"] in ("completed", "failed", "stopped"),
+                    timeout=20.0,
+                )
+                # Remediation MUST fail closed on rejected push
+                self.assertEqual(len(final["remediations"]), 1)
+                rem = final["remediations"][0]
+                self.assertEqual(rem["status"], "failed")
+                self.assertFalse(rem["pushed"])
+                self.assertTrue(rem["commit_sha"], "Local commit should be created before push rejection")
+                self.assertIn("git push", rem["error"].lower())
+
+                # Orchestrator halts failed and Stage 5 Release MUST NOT run or merge unremediated remote commits
+                self.assertEqual(final["stages"]["orchestrator"]["status"], "failed")
+                self.assertEqual(final["stages"]["release"]["status"], "idle")
+                self.assertFalse(final["stages"]["release"]["pr_merged"])
+                self.assertFalse(release_log.exists(), "Release agent must NEVER run after remediation push failure")
+                self.assertNotIn("pr merge", gh_log.read_text(encoding="utf-8"))
+
+                # Manual Stage 5 Release start must also be blocked (400)
+                c_rel, _ = h.post_json(
+                    "/api/persistence/stage/action",
+                    {"project": h.project_id, "stage_id": "release", "action": "start"},
+                )
+                self.assertEqual(c_rel, 400)
+
+    def test_e2e_17_untrusted_fork_pr_blocked_from_auto_activation(self) -> None:
+        """When `gh pr list` returns an external fork PR (`isCrossRepository: true`, `authorAssociation: 'NONE'`)
+        with `[PERSISTENT]`, auto-poll MUST refuse to auto-activate it and keep Orchestrator idle."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo, bare = _init_git_repo_with_bare_remote(base, "e2e-fork-block")
+            pr_sha = _push_feature_pr_branch(base, bare, "feat/fork-97", "app.txt", "initial\nfork-change\n", "Fork PR #97")
+            pr_url_97 = "https://github.com/zunsxl/e2e-fork-block/pull/97"
+            pr_url_98 = "https://github.com/zunsxl/e2e-fork-block/pull/98"
+
+            bin_dir = base / "bin"
+            _install_fake_gh(
+                bin_dir,
+                f"""import json, sys
+args = sys.argv[1:]
+if args[:2] == ["pr", "list"]:
+    print(json.dumps([
+        {{
+            "number": 97,
+            "title": "[PERSISTENT] Untrusted external fork PR",
+            "body": "Attempt auto-activation from external fork.",
+            "headRefName": "feat/fork-97",
+            "baseRefName": "main",
+            "headRefOid": {pr_sha!r},
+            "url": {pr_url_97!r},
+            "updatedAt": "2026-12-16T12:00:00Z",
+            "createdAt": "2026-12-16T12:00:00Z",
+            "author": {{"login": "external-user"}},
+            "authorAssociation": "NONE",
+            "isCrossRepository": True,
+            "isDraft": False,
+            "state": "OPEN",
+        }},
+        {{
+            "number": 98,
+            "title": "[PERSISTENT] First-time contributor untrusted PR",
+            "body": "Untrusted author association.",
+            "headRefName": "feat/fork-97",
+            "baseRefName": "main",
+            "headRefOid": {pr_sha!r},
+            "url": {pr_url_98!r},
+            "updatedAt": "2026-12-16T12:05:00Z",
+            "createdAt": "2026-12-16T12:05:00Z",
+            "author": {{"login": "newcomer"}},
+            "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+            "isCrossRepository": False,
+            "isDraft": False,
+            "state": "OPEN",
+        }},
+    ]))
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+
+            skill_dir = base / "skill"
+            _make_executable(skill_dir / "scripts" / "run-codex.sh", "#!/usr/bin/env bash\nexit 0\n")
+            _make_executable(skill_dir / "scripts" / "next-patch-version.sh", "#!/usr/bin/env bash\necho IN_GIT_REPO=true\necho HAS_GITHUB_REMOTE=false\n")
+
+            env = {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
+                "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
+                "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
+                "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
+            }
+            with _LiveMonitorHarness(repo, env, github_slug="zunsxl/e2e-fork-block") as h:
+                c, resp = h.post_json("/api/persistence/pr-watch/poll", {"project": h.project_id})
+                self.assertEqual(c, 200)
+                self.assertTrue(resp["ok"])
+                self.assertIsNone(resp["poll"]["activated_pr"], "External fork / untrusted PR must NOT auto-activate")
+                self.assertEqual([p["number"] for p in resp["poll"]["open_matching_prs"]], [97, 98])
+                fork_pr = resp["poll"]["open_matching_prs"][0]
+                self.assertTrue(fork_pr["is_cross_repository"])
+                self.assertEqual(fork_pr["author_association"], "NONE")
+
+                # Orchestrator stays completely idle, no active PR set, watch_status marked untrusted, git stayed on main
+                st = resp["state"]
+                self.assertEqual(st["stages"]["orchestrator"]["status"], "idle")
+                self.assertIsNone(st["active_pr"])
+                watch_by_num = {p["number"]: p for p in st["pr_watch"]["open_matching_prs"]}
+                self.assertEqual(watch_by_num[97]["watch_status"], "untrusted")
+                self.assertEqual(watch_by_num[98]["watch_status"], "untrusted")
+                self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "main")
+                self.assertNotIn("fork-change", (repo / "app.txt").read_text(encoding="utf-8"))
+
+                # Direct non-forced activate_pr also rejects external fork PR with 403
+                proj, _ = server.WorkflowHandler.config.resolve_project(h.project_id)
+                code_403, err_403 = persistence_pipeline.activate_pr(proj, fork_pr, source="auto", force=False)
+                self.assertEqual(code_403, 403)
+                self.assertIn("cross-repository", err_403["error"])
+                c_after, st_after = h.get_json(f"/api/persistence/state?project={h.project_id}")
+                self.assertEqual(c_after, 200)
+                self.assertEqual(st_after["stages"]["orchestrator"]["status"], "idle")
 
 
 if __name__ == "__main__":

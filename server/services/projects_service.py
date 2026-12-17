@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from http import HTTPStatus
 from pathlib import Path
@@ -31,18 +33,44 @@ from server.state import (
     _ORCH_MODS_CACHE,
     _ORCH_MODS_LOCK,
     _command_output,
+    _invalidate_project_cache,
     _project_role_available,
     _resolve_pipeline_script,
     _snapshot_future,
     agent_registry,
     get_agents_registry,
     get_project_profile,
+    is_path_within,
     run_cmd,
     safe_read_json,
     set_srv_attr,
     srv_attr,
+    valid_github_slug,
     win_to_posix_path,
 )
+
+_GH_BACKOFF_BASE_SEC = 15.0
+_GH_BACKOFF_MAX_SEC = 300.0
+_GH_OWNER_FAIL_STREAK = 0
+_GH_OWNER_BACKOFF_UNTIL = 0.0
+_GH_REPOS_FAIL_STATE: dict[str, tuple[int, float]] = {}
+_PIPELINE_CONFIG_CACHE_TTL_SEC = 15.0
+_WORKTREES_CACHE_TTL_SEC = 5.0
+
+
+def _norm_path_key(path: Path) -> str:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return os.path.normcase(str(resolved))
+
+
+def _stat_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
 
 
 def resolve_orch_dir(project_dir: Path, explicit_rel: str | None = None) -> Path:
@@ -105,6 +133,8 @@ def make_project_id(path: Path, existing_ids: set[str]) -> str:
 
 def detect_github_owner(explicit_owner: str | None = None) -> str | None:
     """Resolve GitHub owner from flag/env or authenticated `gh api user`."""
+    global _GH_OWNER_FAIL_STREAK, _GH_OWNER_BACKOFF_UNTIL
+
     if explicit_owner and explicit_owner.strip():
         return explicit_owner.strip()
     env_owner = os.environ.get("WORKFLOW_GITHUB_OWNER", "").strip()
@@ -112,26 +142,51 @@ def detect_github_owner(explicit_owner: str | None = None) -> str | None:
         return env_owner
 
     now = time.time()
+    stale_login: str | None = None
     with _GH_OWNER_LOCK:
         cur_owner = srv_attr("_GH_OWNER_CACHE", state._GH_OWNER_CACHE)
         if cur_owner:
-            ttl = 600.0 if cur_owner[1] else 15.0
-            if (now - cur_owner[0]) < ttl:
-                return cur_owner[1]
+            if cur_owner[1]:
+                if (now - cur_owner[0]) < 600.0:
+                    return cur_owner[1]
+                stale_login = cur_owner[1]
+            elif now < _GH_OWNER_BACKOFF_UNTIL or (now - cur_owner[0]) < _GH_BACKOFF_BASE_SEC:
+                return None
+        elif now < _GH_OWNER_BACKOFF_UNTIL:
+            return None
 
-    gh_bin = shutil.which("gh")
-    login: str | None = None
-    if gh_bin:
-        out = srv_attr("run_cmd", run_cmd)([gh_bin, "api", "user", "--jq", ".login"], timeout=5.0).strip()
-        if out and re.fullmatch(r"[A-Za-z0-9-]+", out):
-            login = out
-    with _GH_OWNER_LOCK:
-        cur_owner = srv_attr("_GH_OWNER_CACHE", state._GH_OWNER_CACHE)
-        if login or not cur_owner or not cur_owner[1]:
-            set_srv_attr("_GH_OWNER_CACHE", (now, login))
-        else:
-            return cur_owner[1]
-    return login
+    def _refresh_owner() -> str | None:
+        global _GH_OWNER_FAIL_STREAK, _GH_OWNER_BACKOFF_UNTIL
+        t_now = time.time()
+        gh_bin = shutil.which("gh")
+        login: str | None = None
+        if gh_bin:
+            out = srv_attr("run_cmd", run_cmd)([gh_bin, "api", "user", "--jq", ".login"], timeout=5.0).strip()
+            if out and re.fullmatch(r"[A-Za-z0-9-]+", out):
+                login = out
+        with _GH_OWNER_LOCK:
+            cur = srv_attr("_GH_OWNER_CACHE", state._GH_OWNER_CACHE)
+            if login:
+                _GH_OWNER_FAIL_STREAK = 0
+                _GH_OWNER_BACKOFF_UNTIL = 0.0
+                set_srv_attr("_GH_OWNER_CACHE", (t_now, login))
+                return login
+            _GH_OWNER_FAIL_STREAK += 1
+            backoff = min(_GH_BACKOFF_MAX_SEC, _GH_BACKOFF_BASE_SEC * (2 ** min(_GH_OWNER_FAIL_STREAK - 1, 5)))
+            _GH_OWNER_BACKOFF_UNTIL = t_now + backoff
+            if cur and cur[1]:
+                # Retain last-good login while backing off on retries
+                set_srv_attr("_GH_OWNER_CACHE", (t_now - 600.0 + backoff, cur[1]))
+                return cur[1]
+            set_srv_attr("_GH_OWNER_CACHE", (t_now, None))
+            return None
+
+    if stale_login is not None:
+        # Stale-while-revalidate: refresh in background without blocking callers
+        srv_attr("_snapshot_future", _snapshot_future)(("gh-owner",), _refresh_owner, 0, background=True)
+        return stale_login
+
+    return srv_attr("_snapshot_future", _snapshot_future)(("gh-owner",), _refresh_owner, 0).result()
 
 
 def list_github_owner_repos(owner: str, force_refresh: bool = False) -> list[dict[str, Any]]:
@@ -140,59 +195,87 @@ def list_github_owner_repos(owner: str, force_refresh: bool = False) -> list[dic
         return []
     now = time.time()
     key = owner.lower()
+    repos_cache = srv_attr("_GH_REPOS_CACHE", _GH_REPOS_CACHE)
     prev_repos: list[dict[str, Any]] | None = None
+    stale_repos: list[dict[str, Any]] | None = None
     with _GH_REPOS_LOCK:
-        cached = _GH_REPOS_CACHE.get(key)
+        cached = repos_cache.get(key)
+        fail_streak, backoff_until = _GH_REPOS_FAIL_STATE.get(key, (0, 0.0))
         if cached:
             prev_repos = list(cached[1])
-            ttl = GH_REPOS_CACHE_TTL_SEC if cached[1] else 15.0
-            if not force_refresh and (now - cached[0]) < ttl:
-                return list(cached[1])
+            if not force_refresh:
+                if cached[1]:
+                    if (now - cached[0]) < GH_REPOS_CACHE_TTL_SEC or now < backoff_until:
+                        return list(cached[1])
+                    stale_repos = list(cached[1])
+                elif now < backoff_until or (now - cached[0]) < _GH_BACKOFF_BASE_SEC:
+                    return []
+        elif not force_refresh and now < backoff_until:
+            return []
 
-    gh_bin = shutil.which("gh")
-    repos: list[dict[str, Any]] = []
-    parsed_ok = False
-    if gh_bin:
-        raw = srv_attr("_command_output", _command_output)(
-            [
-                gh_bin,
-                "repo",
-                "list",
-                owner,
-                "--limit",
-                "100",
-                "--json",
-                "name,nameWithOwner,url,isArchived,isPrivate,pushedAt",
-            ],
-            timeout=8.0,
-        )
-        if raw is not None and raw.strip():
-            try:
-                items = json.loads(raw)
-                if isinstance(items, list):
-                    parsed_ok = True
-                    for item in items:
-                        if not isinstance(item, dict) or item.get("isArchived"):
-                            continue
-                        name = str(item.get("name") or "").strip()
-                        slug = str(item.get("nameWithOwner") or f"{owner}/{name}").strip()
-                        if not name:
-                            continue
-                        repos.append({
-                            "name": name,
-                            "slug": slug,
-                            "url": str(item.get("url") or f"https://github.com/{slug}"),
-                            "is_private": bool(item.get("isPrivate")),
-                            "pushed_at": str(item.get("pushedAt") or ""),
-                        })
-            except json.JSONDecodeError:
-                pass
+    def _fetch_repos() -> list[dict[str, Any]]:
+        t_now = time.time()
+        gh_bin = shutil.which("gh")
+        repos: list[dict[str, Any]] = []
+        parsed_ok = False
+        if gh_bin:
+            raw = srv_attr("_command_output", _command_output)(
+                [
+                    gh_bin,
+                    "repo",
+                    "list",
+                    owner,
+                    "--limit",
+                    "100",
+                    "--json",
+                    "name,nameWithOwner,url,isArchived,isPrivate,pushedAt",
+                ],
+                timeout=8.0,
+            )
+            if raw is not None and raw.strip():
+                try:
+                    items = json.loads(raw)
+                    if isinstance(items, list):
+                        parsed_ok = True
+                        for item in items:
+                            if not isinstance(item, dict) or item.get("isArchived"):
+                                continue
+                            name = str(item.get("name") or "").strip()
+                            slug = str(item.get("nameWithOwner") or f"{owner}/{name}").strip()
+                            if not name:
+                                continue
+                            repos.append({
+                                "name": name,
+                                "slug": slug,
+                                "url": str(item.get("url") or f"https://github.com/{slug}"),
+                                "is_private": bool(item.get("isPrivate")),
+                                "pushed_at": str(item.get("pushedAt") or ""),
+                            })
+                except json.JSONDecodeError:
+                    pass
 
-    if not parsed_ok and prev_repos:
-        return prev_repos
-    with _GH_REPOS_LOCK:
-        _GH_REPOS_CACHE[key] = (now, repos)
-    return list(repos)
+        with _GH_REPOS_LOCK:
+            cur_cache = srv_attr("_GH_REPOS_CACHE", _GH_REPOS_CACHE)
+            existing = cur_cache.get(key)
+            fallback_repos = list(existing[1]) if (existing and existing[1]) else prev_repos
+            if parsed_ok:
+                _GH_REPOS_FAIL_STATE.pop(key, None)
+                cur_cache[key] = (t_now, repos)
+                return list(repos)
+            streak = _GH_REPOS_FAIL_STATE.get(key, (0, 0.0))[0] + 1
+            backoff = min(_GH_BACKOFF_MAX_SEC, _GH_BACKOFF_BASE_SEC * (2 ** min(streak - 1, 5)))
+            _GH_REPOS_FAIL_STATE[key] = (streak, t_now + backoff)
+            if fallback_repos:
+                return list(fallback_repos)
+            cur_cache[key] = (t_now, repos)
+            return list(repos)
+
+    if stale_repos is not None and not force_refresh:
+        srv_attr("_snapshot_future", _snapshot_future)(("gh-repos", key), _fetch_repos, 0, background=True)
+        return stale_repos
+
+    flight_key = ("gh-repos-force", key) if force_refresh else ("gh-repos", key)
+    return srv_attr("_snapshot_future", _snapshot_future)(flight_key, _fetch_repos, 0).result()
 
 
 def discover_projects(
@@ -202,24 +285,43 @@ def discover_projects(
     github_owner: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build the deduplicated registry of projects from local checkouts and GitHub owner repos."""
-    seen_paths: set[Path] = set()
+    seen_paths: set[str] = set()
     ordered_paths: list[Path] = []
     local_by_slug: dict[str, Path] = {}
     local_by_name: dict[str, Path] = {}
+    slug_by_path: dict[str, str | None] = {}
+    parse_slug_fn = srv_attr("_parse_github_slug")
+
+    def _get_slug(resolved: Path, norm_key: str) -> str | None:
+        if norm_key in slug_by_path:
+            return slug_by_path[norm_key]
+        slug = parse_slug_fn(resolved) if parse_slug_fn is not None else None
+        slug_by_path[norm_key] = slug
+        return slug
 
     def index_local_repo(p: Path) -> None:
-        resolved = p.resolve()
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        norm_key = os.path.normcase(str(resolved))
+        if norm_key in slug_by_path:
+            return
         if not is_git_repo(resolved):
             return
         local_by_name.setdefault(resolved.name.lower(), resolved)
-        slug = srv_attr("_parse_github_slug")(resolved)
+        slug = _get_slug(resolved, norm_key)
         if slug:
             local_by_slug[slug.lower()] = resolved
 
     def add_path(p: Path) -> None:
-        resolved = p.resolve()
-        if resolved not in seen_paths and resolved.is_dir():
-            seen_paths.add(resolved)
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        norm_key = os.path.normcase(str(resolved))
+        if norm_key not in seen_paths and resolved.is_dir():
+            seen_paths.add(norm_key)
             ordered_paths.append(resolved)
 
     for p in explicit_projects:
@@ -267,19 +369,21 @@ def discover_projects(
     projects: list[dict[str, Any]] = []
     used_ids: set[str] = set()
     included_slugs: set[str] = set()
+    eval_wd_fn = srv_attr("evaluate_watchdog_health")
 
     for p in ordered_paths:
         pid = make_project_id(p, used_ids)
         used_ids.add(pid)
         orch_dir = resolve_orch_dir(p, explicit_orch_rel)
         status_json = safe_read_json(orch_dir / "status.json") or {}
-        wd_health = srv_attr("evaluate_watchdog_health")(orch_dir, status_json, time.time())
+        wd_health = eval_wd_fn(orch_dir, status_json, time.time())
         active_count = int(status_json.get("active_count") or 0) if wd_health["healthy"] else 0
         if active_count == 0 and (orch_dir / "active").is_dir():
             active_count = sum(
                 1 for f in (orch_dir / "active").glob("*.json") if not f.name.endswith(".exit.json")
             )
-        slug = srv_attr("_parse_github_slug")(p)
+        norm_key = os.path.normcase(str(p))
+        slug = _get_slug(p, norm_key) if is_git_repo(p) else None
         if slug:
             included_slugs.add(slug.lower())
         gh_info = gh_by_slug.get((slug or "").lower())
@@ -288,7 +392,7 @@ def discover_projects(
             "name": p.name,
             "display_name": slug or p.name,
             "path": str(p),
-            "orch_dir": str(orch_dir),
+            "orch_dir": orch_dir.as_posix(),
             "github_slug": slug or "",
             "github_url": (gh_info or {}).get("url") or (f"https://github.com/{slug}" if slug else ""),
             "local_cloned": True,
@@ -338,6 +442,74 @@ def discover_projects(
     return projects
 
 
+def _load_isolated_orch_bundle(
+    orch_tools: Path,
+    dir_hash: str,
+    sig_hash: str,
+) -> dict[str, Any]:
+    """Load orchestrator sibling modules under unique synthetic names without mutating sys.path or global sys.modules."""
+    is_bundled = _norm_path_key(orch_tools) == _norm_path_key(BUNDLED_ORCHESTRATOR_DIR)
+    shared_singletons = {"agent_registry", "platform_proc"} if is_bundled else set()
+    sibling_py: set[str] = set()
+    try:
+        for entry in os.scandir(orch_tools):
+            if entry.is_file() and entry.name.endswith(".py") and not entry.name.startswith("__"):
+                stem = entry.name[:-3]
+                if stem not in shared_singletons:
+                    sibling_py.add(stem)
+    except OSError:
+        pass
+
+    bundle_lock = threading.RLock()
+    local_loaded: dict[str, Any] = {}
+    real_import = builtins.__import__
+
+    def _load_one(mod_name: str) -> Any:
+        with bundle_lock:
+            existing = local_loaded.get(mod_name)
+            if existing is not None:
+                return existing
+            mod_path = orch_tools / f"{mod_name}.py"
+            synth_name = f"_orch_dyn_{dir_hash}_{sig_hash}_{mod_name}"
+            spec = importlib.util.spec_from_file_location(synth_name, mod_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load {mod_name} from {mod_path}")
+            mod = importlib.util.module_from_spec(spec)
+            scoped_builtins = dict(builtins.__dict__)
+            scoped_builtins["__import__"] = _scoped_import
+            mod.__dict__["__builtins__"] = scoped_builtins
+            # Register under unique synthetic name before exec so dataclasses/circular imports work
+            local_loaded[mod_name] = mod
+            sys.modules[synth_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                local_loaded.pop(mod_name, None)
+                sys.modules.pop(synth_name, None)
+                raise
+            return mod
+
+    def _scoped_import(
+        name: str,
+        globals_: dict[str, Any] | None = None,
+        locals_: dict[str, Any] | None = None,
+        fromlist: tuple[str, ...] | list[str] = (),
+        level: int = 0,
+    ) -> Any:
+        if level == 0 and "." not in name and name in sibling_py:
+            return _load_one(name)
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    common_mod = _load_one("common")
+    brief_mod = _load_one("build_ticket_brief")
+    dispatch_mod = _load_one("dispatch")
+    return {
+        "common": common_mod,
+        "brief": brief_mod,
+        "dispatch": dispatch_mod,
+    }
+
+
 def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
     """Load orchestrator/{common,build_ticket_brief,dispatch}.py in isolation.
 
@@ -357,7 +529,8 @@ def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
         orch_tools = BUNDLED_ORCHESTRATOR_DIR
     else:
         return None
-    key = str(orch_tools.resolve())
+    resolved_tools = orch_tools.resolve()
+    key = os.path.normcase(str(resolved_tools))
     required = ("common.py", "build_ticket_brief.py", "dispatch.py") + tuple(
         name for name in ("watchdog.py", "run_history.py") if (orch_tools / name).is_file()
     )
@@ -380,46 +553,40 @@ def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
             _ORCH_MODS_CACHE[key] = (None, None)
             return None
 
-        # Temporarily prepend orch_tools so intra-toolkit imports resolve for this project
-        orch_str = str(orch_tools)
-        saved_sys_path = list(sys.path)
-        saved_modules = {m: sys.modules.get(m) for m in ("common", "build_ticket_brief", "dispatch", "watchdog", "run_history")}
+        dir_hash = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+        sig_hash = hashlib.sha1(repr(sig).encode("utf-8")).hexdigest()[:8]
         try:
-            for m in list(saved_modules):
-                sys.modules.pop(m, None)
-            sys.path.insert(0, orch_str)
-
-            loaded: dict[str, Any] = {}
-            for mod_name in ("common", "build_ticket_brief", "dispatch"):
-                spec = importlib.util.spec_from_file_location(mod_name, orch_tools / f"{mod_name}.py")
-                if spec is None or spec.loader is None:
-                    raise ImportError(f"Cannot load {mod_name}")
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[mod_name] = mod
-                spec.loader.exec_module(mod)
-                loaded[mod_name] = mod
-
-            result = {
-                "common": loaded["common"],
-                "brief": loaded["build_ticket_brief"],
-                "dispatch": loaded["dispatch"],
-            }
+            result = _load_isolated_orch_bundle(resolved_tools, dir_hash, sig_hash)
             _ORCH_MODS_CACHE[key] = (sig, result)
             return result
         except Exception:
             _ORCH_MODS_CACHE[key] = (sig, None)
             return None
-        finally:
-            sys.path[:] = saved_sys_path
-            for m, prev in saved_modules.items():
-                if prev is None:
-                    sys.modules.pop(m, None)
-                else:
-                    sys.modules[m] = prev
 
 
-def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]]) -> dict[str, Any]:
-    """Inspect optional build mirror, DDC, and project pipeline capabilities from project-profile.json & zunsxl/agents."""
+def _role_available_with_profile(
+    project_dir: Path,
+    role_id: str,
+    prof: dict[str, Any],
+    role_map: dict[str, Any],
+) -> bool:
+    """Profile-reusing role availability check (avoids reloading project-profile.json 5x)."""
+    override_fn = srv_attr("_project_role_available", _project_role_available)
+    if override_fn is not _project_role_available:
+        return bool(override_fn(project_dir, role_id))
+    if prof.get("_loaded"):
+        enabled = (prof.get("agents") or {}).get("enabled_roles") or []
+        if enabled:
+            return role_id in enabled
+        if role_id in ("art-reviewer", "art-auditor", "designer"):
+            return bool((prof.get("agents") or {}).get("art_pipeline_enabled"))
+        if role_id == "character-artist":
+            return bool((prof.get("agents") or {}).get("character_pipeline_enabled"))
+        return role_id in role_map
+    return (project_dir / "agents" / f"{role_id}.md").is_file()
+
+
+def _build_pipeline_config(project_dir: Path, meta_mirror_raw: str) -> dict[str, Any]:
     prof = get_project_profile(project_dir)
     build_cfg = prof.get("build") or {}
     proj_meta = prof.get("project") or {}
@@ -453,13 +620,8 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
     mirror_raw = (
         (env_vals.get(mirror_env_key) if mirror_env_key else "")
         or env_vals.get("WIN_MIRROR_DIR")
-        or ""
+        or meta_mirror_raw
     )
-    if not mirror_raw:
-        for m in active_metas:
-            if m.get("mirror_dir"):
-                mirror_raw = str(m["mirror_dir"])
-                break
 
     ddc_raw = (env_vals.get(ddc_env_key) if ddc_env_key else "") or env_vals.get("UE_DDC_DIR") or ""
     use_mirror = (
@@ -485,15 +647,18 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
         or (mirror_posix and (mirror_posix / "DerivedDataCache").is_dir())
     )
 
+    reg = get_agents_registry()
+    role_map = reg.get("role_map", {})
+
     proj_glob = str(build_cfg.get("project_file_glob") or "*.uproject").strip()
     has_uproject = bool(proj_glob and any(project_dir.glob(proj_glob)))
     qg_rel = str(build_cfg.get("quality_gates_script") or "quality-gates/run_gates.py").strip()
     has_quality_gates = bool(qg_rel and (project_dir / qg_rel).is_file())
-    has_art_review = _project_role_available(project_dir, "art-reviewer")
-    has_design_review = _project_role_available(project_dir, "designer")
-    has_code_review = _project_role_available(project_dir, "code-reviewer")
-    has_art_auditor = _project_role_available(project_dir, "art-auditor")
-    has_perf_auditor = _project_role_available(project_dir, "performance-auditor")
+    has_art_review = _role_available_with_profile(project_dir, "art-reviewer", prof, role_map)
+    has_design_review = _role_available_with_profile(project_dir, "designer", prof, role_map)
+    has_code_review = _role_available_with_profile(project_dir, "code-reviewer", prof, role_map)
+    has_art_auditor = _role_available_with_profile(project_dir, "art-auditor", prof, role_map)
+    has_perf_auditor = _role_available_with_profile(project_dir, "performance-auditor", prof, role_map)
     perf_rel = str(build_cfg.get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
     has_perf_harness = bool(perf_rel and (project_dir / perf_rel).is_file())
     engine_import_rel = str(build_cfg.get("engine_import_script") or "tools/ue_import/run_ue_steps.py").strip()
@@ -515,11 +680,10 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
     pipe_script = _resolve_pipeline_script(project_dir)
     if (project_dir / "tools" / "orchestrator" / "watchdog.py").is_file():
         wd_script: Path | None = project_dir / "tools" / "orchestrator" / "watchdog.py"
-    elif agent_registry.has_project_profile(project_dir) and (BUNDLED_ORCHESTRATOR_DIR / "watchdog.py").is_file():
+    elif prof.get("_loaded") and (BUNDLED_ORCHESTRATOR_DIR / "watchdog.py").is_file():
         wd_script = BUNDLED_ORCHESTRATOR_DIR / "watchdog.py"
     else:
         wd_script = None
-    reg = get_agents_registry()
 
     return {
         "orchestrator_toolkit": bool(wd_script and wd_script.is_file()),
@@ -551,10 +715,60 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
     }
 
 
-def get_worktrees(project_dir: Path) -> list[dict[str, str]]:
-    if not is_git_repo(project_dir):
-        return []
-    out = srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "worktree", "list", "--porcelain"])
+def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]]) -> dict[str, Any]:
+    """Inspect optional build mirror, DDC, and project pipeline capabilities from project-profile.json & zunsxl/agents."""
+    meta_mirror_raw = ""
+    for m in active_metas:
+        if m.get("mirror_dir"):
+            meta_mirror_raw = str(m["mirror_dir"])
+            break
+
+    base_ttl = float(srv_attr("CACHE_TTL_SEC", state.CACHE_TTL_SEC))
+    ttl = _PIPELINE_CONFIG_CACHE_TTL_SEC if base_ttl > 0 else 0.0
+    if ttl <= 0:
+        return _build_pipeline_config(project_dir, meta_mirror_raw)
+
+    cache_key = (
+        "pipeline-cfg",
+        _norm_path_key(project_dir),
+        meta_mirror_raw,
+        _stat_mtime_ns(project_dir / "project-profile.json"),
+        _stat_mtime_ns(project_dir / ".env.local"),
+        _stat_mtime_ns(project_dir / "agents"),
+        _stat_mtime_ns(project_dir / "docs"),
+    )
+    res = srv_attr("_snapshot_future", _snapshot_future)(
+        cache_key,
+        lambda: _build_pipeline_config(project_dir, meta_mirror_raw),
+        ttl,
+    ).result()
+    return dict(res)
+
+
+def _git_worktree_mtimes(project_dir: Path) -> tuple[int, int]:
+    """Return (HEAD_mtime_ns, worktrees_dir_mtime_ns) for a git checkout or linked worktree."""
+    dot_git = project_dir / ".git"
+    git_dir = dot_git
+    common_dir = dot_git
+    if dot_git.is_file():
+        try:
+            first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.lower().startswith("gitdir:"):
+                raw_gd = first.split(":", 1)[1].strip()
+                gd = Path(raw_gd)
+                git_dir = gd if gd.is_absolute() else (project_dir / gd).resolve()
+                commondir_f = git_dir / "commondir"
+                if commondir_f.is_file():
+                    cd_rel = commondir_f.read_text(encoding="utf-8", errors="replace").strip()
+                    common_dir = (git_dir / cd_rel).resolve()
+                else:
+                    common_dir = git_dir
+        except (OSError, IndexError):
+            return 0, 0
+    return _stat_mtime_ns(git_dir / "HEAD"), _stat_mtime_ns(common_dir / "worktrees")
+
+
+def _parse_worktrees_output(out: str) -> list[dict[str, str]]:
     worktrees: list[dict[str, str]] = []
     cur: dict[str, str] = {}
     for line in out.splitlines():
@@ -575,6 +789,31 @@ def get_worktrees(project_dir: Path) -> list[dict[str, str]]:
     if cur:
         worktrees.append(cur)
     return worktrees
+
+
+def get_worktrees(project_dir: Path) -> list[dict[str, str]]:
+    if not is_git_repo(project_dir):
+        return []
+    base_ttl = float(srv_attr("CACHE_TTL_SEC", state.CACHE_TTL_SEC))
+    ttl = _WORKTREES_CACHE_TTL_SEC if base_ttl > 0 else 0.0
+    head_mtime, wt_mtime = _git_worktree_mtimes(project_dir)
+
+    def _collect() -> list[dict[str, str]]:
+        out = srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "worktree", "list", "--porcelain"])
+        return _parse_worktrees_output(out)
+
+    if ttl <= 0:
+        return _collect()
+
+    cache_key = ("worktrees", _norm_path_key(project_dir), head_mtime, wt_mtime)
+    res = srv_attr("_snapshot_future", _snapshot_future)(cache_key, _collect, ttl).result()
+    if not res:
+        # Don't cache transient empty git failures when repo exists
+        cache = srv_attr("_CACHE", _CACHE)
+        with _CACHE_LOCK:
+            cache.pop(cache_key, None)
+        return []
+    return [dict(item) for item in res]
 
 
 def detect_versions(
@@ -662,16 +901,24 @@ class MonitorConfig:
         slug = str(proj.get("github_slug") or "").strip()
         if not slug:
             return HTTPStatus.BAD_REQUEST, {"error": "Project has no GitHub slug"}
+        if not valid_github_slug(slug):
+            return HTTPStatus.BAD_REQUEST, {"error": f"Invalid GitHub repository slug: {slug}"}
         repo_name = slug.split("/")[-1]
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name) or repo_name in (".", "..") or repo_name.startswith("-"):
             return HTTPStatus.BAD_REQUEST, {"error": f"Invalid repository name: {repo_name}"}
-        target_root = self.scan_roots[0] if self.scan_roots else (Path.home() / "Projects")
+        target_root = (self.scan_roots[0] if self.scan_roots else (Path.home() / "Projects")).resolve()
         target_root.mkdir(parents=True, exist_ok=True)
         dest = (target_root / repo_name).resolve()
+        if not is_path_within(dest, target_root) or dest == target_root:
+            return HTTPStatus.BAD_REQUEST, {"error": f"Invalid destination path: {dest}"}
         if dest.exists():
             return HTTPStatus.CONFLICT, {"error": f"Destination already exists: {dest}"}
         gh_bin = shutil.which("gh")
-        cmd = [gh_bin, "repo", "clone", slug, str(dest)] if gh_bin else ["git", "clone", f"https://github.com/{slug}.git", str(dest)]
+        cmd = (
+            [gh_bin, "repo", "clone", slug, str(dest)]
+            if gh_bin
+            else ["git", "clone", "--", f"https://github.com/{slug}.git", str(dest)]
+        )
         try:
             proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, check=False)
         except subprocess.TimeoutExpired:
@@ -680,10 +927,13 @@ class MonitorConfig:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to run clone command: {exc}"}
         if proc.returncode != 0:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": proc.stderr.strip() or proc.stdout.strip() or "Clone failed"}
-        with _CACHE_LOCK:
-            srv_attr("_CACHE", _CACHE).clear()
+        proj_id = str(proj.get("id") or "")
+        _invalidate_project_cache(project_id=proj_id or None, project_dir=dest, include_projects=True)
+        if slug and slug != proj_id:
+            _invalidate_project_cache(project_id=slug, include_projects=False)
         with _GH_REPOS_LOCK:
-            _GH_REPOSsrv_attr("_CACHE", _CACHE).clear()
+            srv_attr("_GH_REPOS_CACHE", _GH_REPOS_CACHE).clear()
+            _GH_REPOS_FAIL_STATE.clear()
         return HTTPStatus.OK, {"cloned": True, "path": str(dest), "slug": slug, "id": proj["id"]}
 
 

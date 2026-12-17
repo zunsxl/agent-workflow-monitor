@@ -8,7 +8,9 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Any
@@ -34,12 +36,118 @@ from server.state import (
     _command_output,
     _snapshot_future,
     get_project_profile,
+    immutable_git_cache_get,
+    immutable_git_cache_set,
+    is_path_within,
     parse_iso_utc,
     pid_alive,
     run_cmd,
     safe_read_head,
+    set_srv_attr,
     srv_attr,
+    valid_git_ref,
 )
+
+# Path-keyed OrderedDict LRU caches bound onto server.state + top-level server so tests
+# calling server._LOG_TAIL_CACHE.clear() / _LOG_META_CACHE.clear() / _SPEC_PARSE_CACHE.clear()
+# continue to work while growing active logs consume 1 slot and evict only the oldest 1 entry.
+_LOG_TAIL_LRU: OrderedDict[Any, Any] = OrderedDict()
+_LOG_META_LRU: OrderedDict[Any, Any] = OrderedDict()
+_SPEC_PARSE_LRU: OrderedDict[Any, Any] = OrderedDict()
+set_srv_attr("_LOG_TAIL_CACHE", _LOG_TAIL_LRU)
+set_srv_attr("_LOG_META_CACHE", _LOG_META_LRU)
+set_srv_attr("_SPEC_PARSE_CACHE", _SPEC_PARSE_LRU)
+
+_GATE_RESULTS_CACHE_LOCK = threading.Lock()
+_GATE_RESULTS_CACHE: OrderedDict[tuple[str, int, int], tuple[dict[str, dict[str, Any]], int]] = OrderedDict()
+_GATE_RESULTS_CACHE_MAX = 256
+
+_TICKET_VERIF_CACHE_LOCK = threading.Lock()
+_TICKET_VERIF_CACHE: OrderedDict[tuple[str, int, int, tuple[str, ...], bool], tuple[str, str, str]] = OrderedDict()
+_TICKET_VERIF_CACHE_MAX = 256
+
+_REVERIFIED_MERGE_CACHE_LOCK = threading.Lock()
+_REVERIFIED_MERGE_CACHE: OrderedDict[tuple[str, int, int, str, str, str, str], str] = OrderedDict()
+_REVERIFIED_MERGE_CACHE_MAX = 256
+
+_REM_PARENT_CACHE_LOCK = threading.Lock()
+_REM_PARENT_CACHE: OrderedDict[tuple[str, str, Any], tuple[str, dict[str, str]]] = OrderedDict()
+_REM_PARENT_CACHE_MAX = 512
+
+_PS_ROWS_CACHE_LOCK = threading.Lock()
+_PS_ROWS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_PS_ROWS_TTL_SEC = 1.5
+
+_FULL_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+
+def _lru_touch_get(cache: Any, key: Any) -> tuple[bool, Any]:
+    """Fetch ``key`` from an OrderedDict (or plain dict if mocked) and mark it MRU."""
+    if key not in cache:
+        return False, None
+    val = cache[key]
+    if isinstance(cache, OrderedDict):
+        cache.move_to_end(key)
+    else:
+        del cache[key]
+        cache[key] = val
+    return True, val
+
+
+def _lru_put(cache: Any, key: Any, value: Any, maxsize: int) -> None:
+    """Insert/update ``key`` in-place as MRU and evict only the oldest 1 entry when over ``maxsize``."""
+    if isinstance(cache, OrderedDict):
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
+    else:
+        if key in cache:
+            del cache[key]
+        cache[key] = value
+        while len(cache) > maxsize:
+            cache.pop(next(iter(cache)), None)
+
+
+def _get_cached_ps_rows(ttl_sec: float = _PS_ROWS_TTL_SEC) -> list[dict[str, Any]]:
+    """Return a 1.5s short-TTL cached `ps -eo` snapshot (gracefully empty on native Windows)."""
+    global _PS_ROWS_CACHE
+    if os.name == "nt":
+        return []
+    now = time.monotonic()
+    with _PS_ROWS_CACHE_LOCK:
+        cached = _PS_ROWS_CACHE
+        if cached is not None and (now - cached[0]) < ttl_sec:
+            return [dict(r) for r in cached[1]]
+    out = srv_attr("run_cmd", run_cmd)(["ps", "-eo", "pid,ppid,pcpu,pmem,etime,tty,args"], timeout=3.0)
+    rows: list[dict[str, Any]] = []
+    for line in (out or "").splitlines()[1:]:
+        parts = line.strip().split(None, 6)
+        if len(parts) < 7:
+            continue
+        pid_s, ppid_s, cpu_s, mem_s, etime, tty, args = parts
+        if not pid_s.isdigit():
+            continue
+        try:
+            cpu_val = float(cpu_s)
+        except ValueError:
+            cpu_val = 0.0
+        try:
+            mem_val = float(mem_s)
+        except ValueError:
+            mem_val = 0.0
+        rows.append({
+            "pid": int(pid_s),
+            "ppid": int(ppid_s) if ppid_s.isdigit() else 0,
+            "cpu": cpu_val,
+            "mem": mem_val,
+            "etime": etime,
+            "tty": tty,
+            "args": args,
+        })
+    with _PS_ROWS_CACHE_LOCK:
+        _PS_ROWS_CACHE = (time.monotonic(), rows)
+    return [dict(r) for r in rows]
 
 
 def _collect_git_refs(project_dir: Path) -> tuple[dict[str, str], dict[str, str], set[str]] | None:
@@ -98,14 +206,58 @@ def read_tech_spec_text(
                 pass
 
     if is_git_repo(project_dir):
-        known_refs: set[str] | None = None
-        if local_branches is not None or remote_branches is not None:
-            known_refs = set(local_branches or ()) | set(remote_branches or ())
-        for ref in (f"{version}-impl", f"{version}-spec", f"origin/{version}-impl", f"origin/{version}-spec", "main", "HEAD"):
-            if known_refs is not None and ref != "HEAD" and ref not in known_refs:
+        if local_branches is None and remote_branches is None:
+            refs = srv_attr("_collect_git_refs", _collect_git_refs)(project_dir)
+            if refs is not None:
+                local_branches, remote_branches, _ = refs
+        ref_sha_map: dict[str, str] = {}
+        if local_branches:
+            ref_sha_map.update(local_branches)
+        if remote_branches:
+            ref_sha_map.update(remote_branches)
+        known_refs: set[str] | None = set(ref_sha_map) if (local_branches is not None or remote_branches is not None) else None
+        head_sha = ""
+        try:
+            proj_res = project_dir.resolve()
+        except OSError:
+            proj_res = project_dir
+        for wt in worktrees:
+            try:
+                if Path(wt.get("path", "")).resolve() == proj_res:
+                    head_sha = str(wt.get("head") or "")
+                    break
+            except OSError:
                 continue
-            for rel in rel_candidates:
-                rel_posix = rel.as_posix()
+
+        rel_posix_list = [rel.as_posix() for rel in rel_candidates]
+        seen_shas: set[str] = set()
+        for ref in (f"{version}-impl", f"{version}-spec", f"origin/{version}-impl", f"origin/{version}-spec", "main", "HEAD"):
+            if not valid_git_ref(ref):
+                continue
+            if known_refs is not None:
+                if ref == "HEAD":
+                    if not head_sha and not known_refs:
+                        continue
+                elif ref not in known_refs:
+                    continue
+            ref_sha = head_sha if ref == "HEAD" else ref_sha_map.get(ref, "")
+            if ref_sha:
+                if ref_sha in seen_shas:
+                    continue
+                seen_shas.add(ref_sha)
+
+            ls_out = srv_attr("_command_output", _command_output)(
+                ["git", "-C", str(project_dir), "ls-tree", "--name-only", ref, "--", *rel_posix_list],
+                timeout=3.0,
+            )
+            if ls_out is None:
+                continue
+            present = {line.strip() for line in ls_out.splitlines() if line.strip()}
+            if not present:
+                continue
+            for rel_posix in rel_posix_list:
+                if rel_posix not in present:
+                    continue
                 out = srv_attr("run_cmd", run_cmd)(
                     ["git", "-C", str(project_dir), "show", f"{ref}:{rel_posix}"],
                     timeout=3.0,
@@ -161,9 +313,11 @@ def _load_and_parse_tech_spec(
         ref_parts.append(f"HEAD={head_sha}")
         file_fp = "git:" + "|".join(ref_parts)
 
-    cache_key = (str(project_dir.resolve()), version, file_fp)
+    cache_key = (str(project_dir.resolve()), version)
+    spec_cache = srv_attr("_SPEC_PARSE_CACHE", _SPEC_PARSE_LRU)
     with _SPEC_PARSE_CACHE_LOCK:
-        cached = _SPEC_PARSE_CACHE.get(cache_key)
+        hit, entry = _lru_touch_get(spec_cache, cache_key)
+        cached = entry[1] if (hit and isinstance(entry, tuple) and len(entry) == 2 and entry[0] == file_fp) else None
     if cached is not None:
         c_path, c_text, c_tickets, c_groups, c_parsed = cached
         mods = load_orchestrator_modules(project_dir)
@@ -202,9 +356,12 @@ def _load_and_parse_tech_spec(
     ]
     stored_groups = [{**g, "tickets": list(g.get("tickets") or [])} for g in spec_groups]
     with _SPEC_PARSE_CACHE_LOCK:
-        if len(_SPEC_PARSE_CACHE) >= _SPEC_PARSE_CACHE_MAX:
-            _SPEC_PARSE_CACHE.clear()
-        _SPEC_PARSE_CACHE[cache_key] = (spec_path, spec_text, stored_tickets, stored_groups, list(parsed_toolkit_specs))
+        _lru_put(
+            spec_cache,
+            cache_key,
+            (file_fp, (spec_path, spec_text, stored_tickets, stored_groups, list(parsed_toolkit_specs))),
+            _SPEC_PARSE_CACHE_MAX,
+        )
 
     return spec_path, spec_text, spec_tickets, spec_groups, parsed_toolkit_specs, orch_mods
 
@@ -376,9 +533,23 @@ def parse_log_metadata(
             ]
             marker_sig = "|".join(sorted(parts))
 
-    cache_key = (f"{resolved_orch}|{resolved_log}", mtime_ns, size, marker_sig)
+    cache_key = (resolved_log, resolved_orch)
+    meta_cache = srv_attr("_LOG_META_CACHE", _LOG_META_LRU)
     with _LOG_META_CACHE_LOCK:
-        cached_meta = _LOG_META_CACHE.get(cache_key)
+        hit, entry = _lru_touch_get(meta_cache, cache_key)
+        cached_meta = (
+            entry[2][1]
+            if (
+                hit
+                and isinstance(entry, tuple)
+                and len(entry) == 3
+                and entry[0] == mtime_ns
+                and entry[1] == size
+                and isinstance(entry[2], tuple)
+                and entry[2][0] == marker_sig
+            )
+            else None
+        )
     if cached_meta is not None:
         return dict(cached_meta)
 
@@ -535,7 +706,7 @@ def parse_log_metadata(
     )
 
     try:
-        rel_log = str(log_path.relative_to(orch_dir))
+        rel_log = log_path.relative_to(orch_dir).as_posix()
     except ValueError:
         rel_log = log_path.name
 
@@ -571,9 +742,7 @@ def parse_log_metadata(
     }
     if not read_failed:
         with _LOG_META_CACHE_LOCK:
-            if len(_LOG_META_CACHE) >= _LOG_META_CACHE_MAX:
-                _LOG_META_CACHE.clear()
-            _LOG_META_CACHE[cache_key] = dict(result)
+            _lru_put(meta_cache, cache_key, (mtime_ns, size, (marker_sig, dict(result))), _LOG_META_CACHE_MAX)
     return result
 
 
@@ -591,7 +760,14 @@ def _read_git_status(root: str) -> tuple[int, list[dict[str, str]]] | None:
 
 
 def _git_history(root: str, ref: str, base_sha: str | None) -> tuple[list[dict[str, str]], int | None]:
-    out = srv_attr("_command_output", _command_output)(["git", "-C", root, "log", "--format=%h|%s|%ci", "-n", "5", ref], timeout=3.0)
+    if not valid_git_ref(ref):
+        return [], None
+    if base_sha and not valid_git_ref(base_sha):
+        base_sha = None
+    out = srv_attr("_command_output", _command_output)(
+        ["git", "-C", root, "log", "--format=%h|%s|%ci", "-n", "5", ref, "--"],
+        timeout=3.0,
+    )
     commits = []
     for line in (out or "").splitlines():
         sha, _, rest = line.partition("|")
@@ -601,7 +777,10 @@ def _git_history(root: str, ref: str, base_sha: str | None) -> tuple[list[dict[s
         commits.append({"sha": sha, "subject": subject, "date": date})
     ahead = None
     if commits and base_sha:
-        cnt = srv_attr("run_cmd", run_cmd)(["git", "-C", root, "rev-list", "--count", f"{base_sha}..{ref}"], timeout=3.0).strip()
+        cnt = srv_attr("run_cmd", run_cmd)(
+            ["git", "-C", root, "rev-list", "--count", f"{base_sha}..{ref}", "--"],
+            timeout=3.0,
+        ).strip()
         if cnt.isdecimal():
             ahead = int(cnt)
     return commits, ahead
@@ -623,13 +802,30 @@ def get_worktree_git_info(
         return {"exists": False, "worktree_status": "absent", "dirty_count": None, "ahead_count": None}
 
     root = str(wt_path or project_dir)
-    if tip_sha:
-        # History is immutable for a fixed pair of object IDs. Never cache by branch name alone.
-        commits, ahead = srv_attr("_snapshot_future", _snapshot_future)(
-            ("history", root, tip_sha, base_sha), lambda: _git_history(root, tip_sha, base_sha), 30.0,
-        ).result()
+    safe_base = base_sha if (base_sha and valid_git_ref(base_sha)) else None
+    if tip_sha and valid_git_ref(tip_sha):
+        is_immutable_pair = bool(
+            _FULL_GIT_SHA_RE.fullmatch(tip_sha)
+            and (safe_base is None or _FULL_GIT_SHA_RE.fullmatch(safe_base))
+        )
+        if is_immutable_pair:
+            imm_key = ("history", root, tip_sha, safe_base)
+            hit, cached_hist = immutable_git_cache_get(imm_key)
+            if hit:
+                c_commits, ahead = cached_hist
+                commits = [dict(c) for c in c_commits]
+            else:
+                commits, ahead = _git_history(root, tip_sha, safe_base)
+                if commits and (safe_base is None or ahead is not None):
+                    immutable_git_cache_set(imm_key, ([dict(c) for c in commits], ahead))
+        else:
+            # History is immutable for a fixed pair of object IDs. Never cache by branch name alone.
+            commits, ahead = srv_attr("_snapshot_future", _snapshot_future)(
+                ("history", root, tip_sha, safe_base), lambda: _git_history(root, tip_sha, safe_base), 30.0,
+            ).result()
     else:
-        commits, ahead = _git_history(root, "HEAD" if wt_path else branch_name, base_sha)
+        target_ref = "HEAD" if wt_path else branch_name
+        commits, ahead = _git_history(root, target_ref, safe_base) if valid_git_ref(target_ref) else ([], None)
 
     status = None
     if status_future is not None:
@@ -654,7 +850,7 @@ def get_worktree_git_info(
 
 
 def get_live_processes(project_name: str) -> list[dict[str, Any]]:
-    out = srv_attr("run_cmd", run_cmd)(["ps", "-eo", "pid,ppid,pcpu,pmem,etime,tty,args"], timeout=3.0)
+    rows = _get_cached_ps_rows()
     procs: list[dict[str, Any]] = []
     role_tokens = (
         "implementer",
@@ -689,13 +885,11 @@ def get_live_processes(project_name: str) -> list[dict[str, Any]]:
     my_pid = os.getpid()
     proj_low = project_name.lower()
 
-    for line in out.splitlines()[1:]:
-        parts = line.strip().split(None, 6)
-        if len(parts) < 7:
+    for row in rows:
+        pid = int(row.get("pid") or 0)
+        if pid <= 0 or pid == my_pid:
             continue
-        pid_s, ppid_s, cpu, mem, etime, tty, args = parts
-        if not pid_s.isdigit() or int(pid_s) == my_pid:
-            continue
+        args = str(row.get("args") or "")
         low = args.lower()
         kind = None
         if "subagent_watchdog.py" in low or "orchestrator/watchdog.py" in low or ("watchdog.py" in low and "run" in low):
@@ -718,12 +912,12 @@ def get_live_processes(project_name: str) -> list[dict[str, Any]]:
         if kind:
             short_cmd = args if len(args) <= 140 else args[:137] + "..."
             procs.append({
-                "pid": int(pid_s),
-                "ppid": int(ppid_s) if ppid_s.isdigit() else 0,
-                "cpu": float(cpu),
-                "mem": float(mem),
-                "etime": etime,
-                "tty": tty,
+                "pid": pid,
+                "ppid": int(row.get("ppid") or 0),
+                "cpu": float(row.get("cpu") or 0.0),
+                "mem": float(row.get("mem") or 0.0),
+                "etime": str(row.get("etime") or ""),
+                "tty": str(row.get("tty") or ""),
                 "kind": kind,
                 "cmd": short_cmd,
                 "_full_cmd": args,
@@ -813,13 +1007,14 @@ def find_brief_file(orch_dir: Path, version: str, ticket_id: str, active_meta: d
     for p in candidates:
         if p.is_file():
             try:
-                rel = str(p.resolve().relative_to(orch_resolved))
+                rel = p.resolve().relative_to(orch_resolved).as_posix()
                 return rel, p.stat().st_size
             except Exception:
                 continue
     return None, 0
 
 
+_GATE_SECTION_SPLIT_RE = re.compile(r"(?m)^##\s+Gate:\s*")
 GATE_SECTION_RE = re.compile(
     r"##\s+Gate:\s*(?P<name>[^\n]+)\n(?P<body>(?:(?!##\s+Gate:)[\s\S])*?)(?=\n##\s+Gate:|\Z)",
     re.MULTILINE,
@@ -856,33 +1051,42 @@ PM_STEP_HANDOFF_RE = re.compile(
 SPEC_APPROVED_RE = re.compile(r"^\s*\*{0,2}Status\s*:?\*{0,2}\s*:?\s*Approved\b", re.IGNORECASE | re.MULTILINE)
 
 
-def _read_latest_run_log(orch_dir: Path, runs: list[dict[str, Any]], max_bytes: int = 262144) -> str:
+def _read_latest_run_log_with_stat(
+    orch_dir: Path,
+    runs: list[dict[str, Any]],
+    max_bytes: int = 262144,
+) -> tuple[str, int, int, str]:
+    """Read tail of latest run log with path-keyed LRU caching; returns ``(resolved_path, mtime_ns, size, text)``."""
     if not runs:
-        return ""
+        return "", 0, 0, ""
     latest_rel = runs[-1].get("rel_path")
     if not latest_rel:
-        return ""
+        return "", 0, 0, ""
     lp = orch_dir / latest_rel
     if not lp.is_file():
-        return ""
+        return "", 0, 0, ""
     try:
         st = lp.stat()
-        key = (str(lp.resolve()), st.st_mtime_ns, st.st_size, max_bytes)
+        resolved_lp = str(lp.resolve())
+        key = (resolved_lp, max_bytes)
+        tail_cache = srv_attr("_LOG_TAIL_CACHE", _LOG_TAIL_LRU)
         with _LOG_TAIL_CACHE_LOCK:
-            cached = _LOG_TAIL_CACHE.get(key)
-        if cached is not None:
-            return cached
+            hit, entry = _lru_touch_get(tail_cache, key)
+            if hit and isinstance(entry, tuple) and len(entry) == 3 and entry[0] == st.st_mtime_ns and entry[1] == st.st_size:
+                return resolved_lp, st.st_mtime_ns, st.st_size, entry[2]
         with lp.open("rb") as fh:
             if st.st_size > max_bytes:
                 fh.seek(st.st_size - max_bytes)
             text = fh.read().decode("utf-8", errors="replace")
         with _LOG_TAIL_CACHE_LOCK:
-            if len(_LOG_TAIL_CACHE) >= _LOG_TAIL_CACHE_MAX:
-                _LOG_TAIL_CACHE.clear()
-            _LOG_TAIL_CACHE[key] = text
-        return text
+            _lru_put(tail_cache, key, (st.st_mtime_ns, st.st_size, text), _LOG_TAIL_CACHE_MAX)
+        return resolved_lp, st.st_mtime_ns, st.st_size, text
     except OSError:
-        return ""
+        return "", 0, 0, ""
+
+
+def _read_latest_run_log(orch_dir: Path, runs: list[dict[str, Any]], max_bytes: int = 262144) -> str:
+    return _read_latest_run_log_with_stat(orch_dir, runs, max_bytes=max_bytes)[3]
 
 
 _KNOWN_GATE_NAMES_RE = (
@@ -983,10 +1187,15 @@ def _extract_gate_results(log_text: str) -> tuple[dict[str, dict[str, Any]], int
     gate_runs = 0
     raw_keys: set[str] = set()
 
-    # 1. Exact raw markdown `## Gate: ...` blocks (authoritative when present).
-    for m in GATE_SECTION_RE.finditer(log_text):
-        gname = m.group("name").strip()
-        body = m.group("body")
+    # 1. Exact raw markdown `## Gate: ...` blocks (authoritative when present) via O(n) split.
+    sections = _GATE_SECTION_SPLIT_RE.split(log_text)
+    for chunk in sections[1:]:
+        name_line, sep, body = chunk.partition("\n")
+        if not sep:
+            continue
+        gname = name_line.strip()
+        if not gname:
+            continue
         dec_m = GATE_DECISION_RE.search(body)
         if not dec_m:
             continue
@@ -1068,7 +1277,44 @@ def _extract_gate_results(log_text: str) -> tuple[dict[str, dict[str, Any]], int
     return gates_map, gate_runs
 
 
+def _extract_gate_results_cached(
+    log_path: str,
+    mtime_ns: int,
+    size: int,
+    log_text: str,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """LRU-cached wrapper around `_extract_gate_results` for file-backed logs."""
+    if not log_path or not log_text:
+        return _extract_gate_results(log_text)
+    key = (log_path, mtime_ns, size)
+    with _GATE_RESULTS_CACHE_LOCK:
+        hit, cached = _lru_touch_get(_GATE_RESULTS_CACHE, key)
+    if hit:
+        c_map, c_runs = cached
+        return {k: dict(v) for k, v in c_map.items()}, c_runs
+    gates_map, gate_runs = _extract_gate_results(log_text)
+    stored = ({k: dict(v) for k, v in gates_map.items()}, gate_runs)
+    with _GATE_RESULTS_CACHE_LOCK:
+        _lru_put(_GATE_RESULTS_CACHE, key, stored, _GATE_RESULTS_CACHE_MAX)
+    return gates_map, gate_runs
+
+
 _TICKET_CHECK_ID = r"(?:T-CORE|T-ENG|T-TOOL|LINT-ART|PT|TEST|QA|CHK)-\d+"
+_TICKET_CHECK_ID_RE = re.compile(_TICKET_CHECK_ID, re.I)
+_TICKET_UNITTEST_MULTILINE_RE = re.compile(r"^Ran [1-9]\d* tests?[^\n]*\r?\n\s*(OK|FAILED)\b", re.M)
+_TICKET_SOURCES_OK_RE = re.compile(r"\bSOURCES_OK\b")
+_TICKET_LAYOUT_CHECK_OK_RE = re.compile(r"\bLAYOUT_CHECK_OK\b")
+_TICKET_TALLY_RE = re.compile(r"\b(\d+)\s+PASS\b[, /·|]+(\d+)\s+FAIL\b(?:[, /·|]+(\d+)\s+SKIP\b)?", re.I)
+_TICKET_TALLY_SCOPE_RE = re.compile(r"\b(full|scoped)\b[^;]*\blint", re.I)
+_TICKET_DIGITS_RE = re.compile(r"\d+")
+_TICKET_SCOPED_WORD_RE = re.compile(r"\bscoped\b", re.I)
+_TICKET_SCOPED_PAREN_RE = re.compile(r"\s*\(scoped\b", re.I)
+_TICKET_SUITE_ARG_RE = re.compile(r"--suite\s+(\w+)", re.I)
+_TICKET_PYTEST_LINE_RE = re.compile(r"[= ]*((?:\d+ (?:passed|failed|errors?|skipped)[, ]*)+)in [\d.]+s[= ]*")
+_TICKET_PYTEST_FAIL_RE = re.compile(r"[1-9]\d* (?:failed|error)")
+_TICKET_PYTEST_PASS_RE = re.compile(r"[1-9]\d* passed")
+_TICKET_VERIFY_RUNNING_RE = re.compile(r"verify-all\.sh|unittest|pytest|lint_art\.py|render checkpoint|UnrealEditor-Cmd", re.I)
+_TICKET_REPORT_HEADER_RE = re.compile(r"##\s*Completion\s+Report|Verification\s+Results", re.I)
 _TICKET_CHECK_RANGE = re.compile(
     r"\b(?P<prefix>T-CORE|T-ENG|T-TOOL|LINT-ART|PT|TEST|QA|CHK)-(?P<start>\d+)\s*[–—-]\s*"
     r"(?:(?P=prefix)-)?(?P<end>\d+)\b(?:\))?[ :|=–—-]+(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED)\b",
@@ -1136,22 +1382,20 @@ def _norm_verdict(verdict: str) -> str:
 def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, str, str]:
     """Report only observed results. Scoped lint never clears an outstanding full run."""
     results: dict[str, str] = {}
-    required = {str(c).upper() for c in checks if re.fullmatch(_TICKET_CHECK_ID, str(c), re.I)}
+    required = {str(c).upper() for c in checks if _TICKET_CHECK_ID_RE.fullmatch(str(c))}
     if art:
         required.add("Render checkpoint")
-    log = re.sub(
-        r"^Ran [1-9]\d* tests?[^\n]*\n\s*(OK|FAILED)\b",
+    log = _TICKET_UNITTEST_MULTILINE_RE.sub(
         lambda m: "unittest PASS" if m[1] == "OK" else "unittest FAIL",
         log,
-        flags=re.M,
     )
     has_sources_ok = False
     has_layout_check_ok = False
     for line in log.splitlines():
         line = line.replace("**", "").replace("`", "")
-        if re.search(r"\bSOURCES_OK\b", line):
+        if _TICKET_SOURCES_OK_RE.search(line):
             has_sources_ok = True
-        if re.search(r"\bLAYOUT_CHECK_OK\b", line):
+        if _TICKET_LAYOUT_CHECK_OK_RE.search(line):
             has_layout_check_ok = True
 
         # Single-line unittest summary (e.g. "Ran 4 tests in 2.175s — OK (test_t_tool_04_..., test_t_tool_08_...)")
@@ -1165,10 +1409,10 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
                     results[cid] = ut_verdict
 
         # A tally is one outcome, not a PASS followed by an unrelated FAIL.
-        tally = re.search(r"\b(\d+)\s+PASS\b[, /·|]+(\d+)\s+FAIL\b(?:[, /·|]+(\d+)\s+SKIP\b)?", line, re.I)
+        tally = _TICKET_TALLY_RE.search(line)
         if tally:
             prefix = line[:tally.start()]
-            scope = re.search(r"\b(full|scoped)\b[^;]*\blint", prefix, re.I)
+            scope = _TICKET_TALLY_SCOPE_RE.search(prefix)
             name = f"{scope[1].title()} lint" if scope else "Check tally"
             results[name] = "FAIL" if int(tally[2]) else ("SKIP" if int(tally[3] or 0) or not int(tally[1]) else "PASS")
             if int(tally[2]) and name == "Check tally":
@@ -1183,7 +1427,7 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
         skip_m = _LINT_ART_SKIP_LIST_RE.search(line)
         if skip_m:
             pass_n, skip_n = int(skip_m.group(1)), int(skip_m.group(2))
-            skipped_nums = {int(n) for n in re.findall(r"\d+", skip_m.group(3))}
+            skipped_nums = {int(n) for n in _TICKET_DIGITS_RE.findall(skip_m.group(3))}
             if pass_n + skip_n == 12 and len(skipped_nums) == skip_n:
                 for cid in sorted(required):
                     if cid.startswith("LINT-ART-"):
@@ -1215,7 +1459,7 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
             name = pm.group("name").upper()
             if name.startswith("LINT-ART-"):
                 qualifier = line[:pm.start()].rsplit(";", 1)[-1]
-                if re.search(r"\bscoped\b", qualifier, re.I) or re.match(r"\s*\(scoped\b", line[pm.end():], re.I):
+                if _TICKET_SCOPED_WORD_RE.search(qualifier) or _TICKET_SCOPED_PAREN_RE.match(line[pm.end():]):
                     name = "Scoped " + name
             if verdict == "FAIL" or results.get(name) != "FAIL":
                 results[name] = verdict
@@ -1226,7 +1470,7 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
             name = sub_m.group("name").upper()
             sub_label = sub_m.group("sub").strip()
             verdict = _norm_verdict(sub_m.group("result"))
-            if name.startswith("LINT-ART-") and re.search(r"\bscoped\b", sub_label, re.I):
+            if name.startswith("LINT-ART-") and _TICKET_SCOPED_WORD_RE.search(sub_label):
                 name = "Scoped " + name
             if verdict == "FAIL" or results.get(name) != "FAIL":
                 results[name] = verdict
@@ -1234,7 +1478,7 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
         # verify-all.sh / UE automation command rows in markdown tables
         va_m = _TICKET_VERIFY_ALL_TABLE.search(line)
         if va_m:
-            suite_m = re.search(r"--suite\s+(\w+)", va_m.group("args") or "", re.I)
+            suite_m = _TICKET_SUITE_ARG_RE.search(va_m.group("args") or "")
             vname = f"verify-all.sh ({suite_m.group(1).lower()})" if suite_m else "verify-all.sh"
             results[vname] = _norm_verdict(va_m.group("result"))
         else:
@@ -1258,11 +1502,11 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
                 name = "Full lint" if name.startswith("full") else "Scoped lint"
             elif "checkpoint" in name:
                 name = "Render checkpoint"
-            elif re.fullmatch(_TICKET_CHECK_ID, name, re.I):
+            elif _TICKET_CHECK_ID_RE.fullmatch(name):
                 name = name.upper()
                 if name.startswith("LINT-ART-"):
                     qualifier = line[:m.start()].rsplit(";", 1)[-1]
-                    if re.search(r"\bscoped\b", qualifier, re.I) or re.match(r"\s*\(scoped\b", line[m.end():], re.I):
+                    if _TICKET_SCOPED_WORD_RE.search(qualifier) or _TICKET_SCOPED_PAREN_RE.match(line[m.end():]):
                         name = "Scoped " + name
             results[name] = verdict
 
@@ -1271,10 +1515,10 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
             if results.get("Render checkpoint") not in ("FAIL", "BLOCKED"):
                 results["Render checkpoint"] = "PASS"
 
-        tests = re.fullmatch(r"[= ]*((?:\d+ (?:passed|failed|errors?|skipped)[, ]*)+)in [\d.]+s[= ]*", line)
+        tests = _TICKET_PYTEST_LINE_RE.fullmatch(line)
         if tests:
-            results["pytest"] = "FAIL" if re.search(r"[1-9]\d* (?:failed|error)", tests[1]) else (
-                "PASS" if re.search(r"[1-9]\d* passed", tests[1]) else "SKIP"
+            results["pytest"] = "FAIL" if _TICKET_PYTEST_FAIL_RE.search(tests[1]) else (
+                "PASS" if _TICKET_PYTEST_PASS_RE.search(tests[1]) else "SKIP"
             )
 
     if has_sources_ok and has_layout_check_ok and "T-TOOL-08" in required and results.get("T-TOOL-08") != "FAIL":
@@ -1301,6 +1545,28 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
     return status, " · ".join(parts), results.get("Render checkpoint", "Unknown" if art else "N/A")
 
 
+def _ticket_verification_cached(
+    log_path: str,
+    mtime_ns: int,
+    size: int,
+    log: str,
+    checks: list[str],
+    art: bool,
+) -> tuple[str, str, str]:
+    """LRU-cached wrapper around `_ticket_verification` keyed by `(log_path, mtime_ns, size, checks_tuple, art_bool)`."""
+    if not log_path or not log:
+        return _ticket_verification(log, checks, art)
+    key = (log_path, mtime_ns, size, tuple(str(c) for c in checks), bool(art))
+    with _TICKET_VERIF_CACHE_LOCK:
+        hit, cached = _lru_touch_get(_TICKET_VERIF_CACHE, key)
+    if hit:
+        return cached
+    res = _ticket_verification(log, checks, art)
+    with _TICKET_VERIF_CACHE_LOCK:
+        _lru_put(_TICKET_VERIF_CACHE, key, res, _TICKET_VERIF_CACHE_MAX)
+    return res
+
+
 def parse_ticket_substeps(
     orch_dir: Path,
     node: dict[str, Any],
@@ -1312,7 +1578,10 @@ def parse_ticket_substeps(
     latest = runs[-1] if runs else {}
     current_id = (node.get("active_meta") or {}).get("run_id") or (node.get("live") or {}).get("run_id")
     stale = (current_id and latest.get("run_id") != current_id) or (st == "running" and latest.get("exit_code") is not None)
-    log_text = "" if stale else _read_latest_run_log(orch_dir, runs)
+    if stale:
+        log_key, log_mtime_ns, log_size, log_text = "", 0, 0, ""
+    else:
+        log_key, log_mtime_ns, log_size, log_text = _read_latest_run_log_with_stat(orch_dir, runs)
     role_key = node.get("role_key") or ""
     terminal = st in ("completed", "merged", "failed")
 
@@ -1353,18 +1622,21 @@ def parse_ticket_substeps(
     # 3. Focused Verification & Intermediate Render Checkpoints
     is_art_role = role_key in ("technical-artist", "character-artist", "designer")
     is_remediation = bool(_REMEDIATION_TICKET_RE.match(str(node.get("id") or "")))
-    ver_st, ver_det, render_result = _ticket_verification(
+    ver_st, ver_det, render_result = _ticket_verification_cached(
+        log_key,
+        log_mtime_ns,
+        log_size,
         log_text,
         node.get("checks") or [],
         is_art_role and not is_remediation,
     )
     if not terminal and ver_st == "unknown":
         ver_st = "pending"
-        if st == "running" and re.search(r"verify-all\.sh|unittest|pytest|lint_art\.py|render checkpoint|UnrealEditor-Cmd", log_text, re.I):
+        if st == "running" and _TICKET_VERIFY_RUNNING_RE.search(log_text):
             ver_st = "running"
 
     # 4. Shift-Left Deterministic Quality Gates (CQ / RC / SP)
-    gates_map, gate_runs = _extract_gate_results(log_text)
+    gates_map, gate_runs = _extract_gate_results_cached(log_key, log_mtime_ns, log_size, log_text)
     gates_map = {k: g for k, g in gates_map.items() if k in {"CQ", "RC", "SP", "AQ"}}
     if gates_map:
         g_st = "completed" if all(g["decision"] == "PASS" for g in gates_map.values()) else "failed"
@@ -1393,7 +1665,7 @@ def parse_ticket_substeps(
             render_result = "PASS"
 
     # 5. Audit & Merge to vX.Y.Z-impl
-    has_report = bool(re.search(r"##\s*Completion\s+Report|Verification\s+Results", log_text, re.I))
+    has_report = bool(_TICKET_REPORT_HEADER_RE.search(log_text))
     if st == "merged":
         m_st = "completed"
         m_det = "Merged"
@@ -1741,8 +2013,8 @@ def parse_review_stage_substeps(
     sid = node["id"]
     st = node["status"]
     runs = node.get("runs") or []
-    log_text = _read_latest_run_log(orch_dir, runs)
-    gates_map, gate_runs = _extract_gate_results(log_text)
+    log_key, log_mtime_ns, log_size, log_text = _read_latest_run_log_with_stat(orch_dir, runs)
+    gates_map, gate_runs = _extract_gate_results_cached(log_key, log_mtime_ns, log_size, log_text)
     notes: list[str] = []
 
     if sid == "STAGE1-GATES":
@@ -1774,10 +2046,12 @@ def parse_review_stage_substeps(
         design_pat = str(rev_cfg.get("design_review_pattern") or "tests/playtest/{version}-visual-review.md")
         bl_pat = str(rev_cfg.get("baseline_dir_pattern") or "tests/playtest/baselines/{version}")
         review_doc = project_dir / design_pat.replace("{version}", version)
-        try:
-            doc_text = review_doc.read_text(encoding="utf-8", errors="replace") if review_doc.is_file() else ""
-        except OSError:
-            doc_text = ""
+        doc_text = ""
+        if is_path_within(review_doc, project_dir) and review_doc.is_file():
+            try:
+                doc_text = review_doc.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                doc_text = ""
         pass_cnt = len(re.findall(r"\|\s*PASS\s*\|", doc_text, re.I))
         fail_cnt = len(re.findall(r"\|\s*FAIL\s*\|", doc_text, re.I))
         verdict_matches = re.findall(r"\b(?:Verdict|Overall)\s*[:*]+\s*(PASS|FAIL)\b", doc_text or log_text, re.I)
@@ -1785,7 +2059,11 @@ def parse_review_stage_substeps(
         post_rem_pass = latest_verdict == "PASS"
         explicit_fail = latest_verdict == "FAIL"
         baselines_dir = project_dir / bl_pat.replace("{version}", version)
-        bl_count = len(list(baselines_dir.glob("*.png"))) if baselines_dir.is_dir() else 0
+        bl_count = (
+            sum(1 for p in baselines_dir.glob("*.png") if is_path_within(p, project_dir))
+            if (is_path_within(baselines_dir, project_dir) and baselines_dir.is_dir())
+            else 0
+        )
 
         s_ref = "completed" if (doc_text or st == "completed") else ("running" if st == "running" else "pending")
         if post_rem_pass or (doc_text and fail_cnt == 0 and not explicit_fail):
@@ -1825,9 +2103,14 @@ def parse_review_stage_substeps(
     if sid == "REVIEW-ART":
         rev_cfg = (get_project_profile(project_dir).get("review_artifacts") or {})
         art_glob = str(rev_cfg.get("art_review_glob") or "tests/playtest/{version}-art-review*.md").replace("{version}", version)
-        art_parent = (project_dir / art_glob).parent
+        art_target = project_dir / art_glob
+        art_parent = art_target.parent
         art_name_glob = Path(art_glob).name
-        art_docs = sorted(art_parent.glob(art_name_glob)) if art_parent.is_dir() else []
+        art_docs = (
+            sorted(p for p in art_parent.glob(art_name_glob) if p.is_file() and is_path_within(p, project_dir))
+            if (is_path_within(art_parent, project_dir) and art_parent.is_dir())
+            else []
+        )
         try:
             doc_text = art_docs[-1].read_text(encoding="utf-8", errors="replace") if art_docs else ""
         except OSError:
@@ -1936,7 +2219,7 @@ def parse_pm_substeps(
     cold_stage_running: bool = False,
 ) -> dict[str, Any]:
     """Extract live PR Detection, Cold Review, Quality Gates, and Architect Handoff telemetry for Product Manager."""
-    log_text = _read_latest_run_log(orch_dir, pm_runs)
+    log_key, log_mtime_ns, log_size, log_text = _read_latest_run_log_with_stat(orch_dir, pm_runs)
     cold_log_text = _read_latest_run_log(orch_dir, cold_runs or [])
     combined_cold_log = f"{cold_log_text}\n{log_text}" if cold_log_text else log_text
 
@@ -2047,7 +2330,7 @@ def parse_pm_substeps(
         cold_detail = "Read-only review → PM triage"
 
     # 3. Deterministic Quality Gates (product-spec + art-inventory) + Resolve Findings
-    gates_map, gate_runs = _extract_gate_results(log_text)
+    gates_map, gate_runs = _extract_gate_results_cached(log_key, log_mtime_ns, log_size, log_text)
     for gm in PM_STEP_GATES_RE.finditer(log_text):
         gates_map.setdefault("PS", {"key": "PS", "name": "Product Spec", "decision": gm.group(1).upper(), "findings": None})
         gates_map["PS"]["decision"] = gm.group(1).upper()
@@ -2142,7 +2425,7 @@ def parse_architect_substeps(
     cold_stage_running: bool = False,
 ) -> dict[str, Any]:
     """Extract live Draft, Quality Gates, Cold Review, and Approve/Push telemetry for Software Architect."""
-    log_text = _read_latest_run_log(orch_dir, arch_runs)
+    log_key, log_mtime_ns, log_size, log_text = _read_latest_run_log_with_stat(orch_dir, arch_runs)
     cold_log_text = _read_latest_run_log(orch_dir, cold_runs or [])
     combined_cold_log = f"{cold_log_text}\n{log_text}" if cold_log_text else log_text
 
@@ -2163,7 +2446,7 @@ def parse_architect_substeps(
         draft_detail = "Pending"
 
     # 2. Deterministic Quality Gates (requirements-architecture + security-privacy)
-    gates_map, gate_runs = _extract_gate_results(log_text)
+    gates_map, gate_runs = _extract_gate_results_cached(log_key, log_mtime_ns, log_size, log_text)
 
     for gm in ARCH_STEP_GATES_RE.finditer(log_text):
         gates_map.setdefault("RA", {"key": "RA", "name": "Requirements & Architecture", "decision": gm.group(1).upper(), "findings": None})
@@ -2430,6 +2713,75 @@ def _infer_remediation_parent(
     lineage: dict[str, str] | None = None,
 ) -> str:
     """Infer the causing ticket or pipeline stage ID for an error/blocker/remediation task."""
+    last_run = runs[-1] if runs else {}
+    run_id = str(last_run.get("run_id") or "")
+    try:
+        orch_res = str(orch_dir.resolve())
+    except OSError:
+        orch_res = str(orch_dir)
+
+    prompts_mtime_ns = 0
+    brief_stat_sig: tuple[int, int] = (0, 0)
+    if version:
+        pdir = orch_dir / version / "prompts"
+        try:
+            prompts_mtime_ns = pdir.stat().st_mtime_ns
+        except OSError:
+            prompts_mtime_ns = 0
+        bpath_probe = orch_dir / version / "briefs" / f"{tid}.md"
+        try:
+            bst = bpath_probe.stat()
+            brief_stat_sig = (bst.st_mtime_ns, bst.st_size)
+        except OSError:
+            brief_stat_sig = (0, 0)
+
+    spec_fp = (
+        orch_res,
+        version,
+        tuple(
+            (
+                t["id"],
+                tuple(t.get("owns") or ()),
+                str(t.get("role_key") or t.get("owner") or ""),
+                int((ticket_group_map.get(t["id"]) or {}).get("index") or 0),
+                str((ticket_group_map.get(t["id"]) or {}).get("name") or ""),
+            )
+            for t in spec_tickets
+        ),
+        tuple(sorted(available_stage_ids)),
+        tuple(sorted((extra_parent_map or {}).items())),
+        (
+            str(act.get("run_id") or ""),
+            str(act.get("caused_by") or ""),
+            str(act.get("parent_id") or ""),
+            str(act.get("parent_ticket") or ""),
+            str(act.get("attached_to") or ""),
+            str(act.get("upstream_ticket") or ""),
+            str(act.get("downstream_owner") or ""),
+            str(act.get("downstream_ticket") or ""),
+            str(act.get("role") or ""),
+            tuple(act.get("owns") or ()),
+        ),
+        (
+            str(last_run.get("rel_path") or ""),
+            last_run.get("mtime"),
+            last_run.get("size_bytes"),
+            str(last_run.get("caused_by") or ""),
+            str(last_run.get("downstream_owner") or ""),
+            str(last_run.get("role") or ""),
+        ),
+        prompts_mtime_ns,
+        brief_stat_sig,
+    )
+    cache_key = (tid, run_id, spec_fp)
+    with _REM_PARENT_CACHE_LOCK:
+        hit, cached_val = _lru_touch_get(_REM_PARENT_CACHE, cache_key)
+    if hit:
+        cached_parent, cached_links = cached_val
+        if lineage is not None:
+            lineage.update(cached_links)
+        return cached_parent
+
     spec_ids = [t["id"] for t in spec_tickets]
     spec_id_set = set(spec_ids)
     valid_parents = spec_id_set | available_stage_ids
@@ -2446,7 +2798,6 @@ def _infer_remediation_parent(
         return ""
 
     # 1. An explicit upstream beats incidental mentions of a later integration owner.
-    last_run = runs[-1] if runs else {}
     prompt = _remediation_prompt(orch_dir, version, tid, last_run)
     links = _remediation_lineage(tid, act, runs, prompt)
     if not links["downstream_owner"] and runs:
@@ -2456,10 +2807,16 @@ def _infer_remediation_parent(
             links["downstream_owner"] = recipient[1].upper()
     if lineage is not None:
         lineage.update(links)
+
+    def _finish(parent_id: str) -> str:
+        with _REM_PARENT_CACHE_LOCK:
+            _lru_put(_REM_PARENT_CACHE, cache_key, (parent_id, dict(links)), _REM_PARENT_CACHE_MAX)
+        return parent_id
+
     if links["parent_id"]:
         resolved_parent = _resolve_candidate(links["parent_id"])
         if resolved_parent:
-            return resolved_parent
+            return _finish(resolved_parent)
         # Only fall back to ORCHESTRATOR immediately if parent_id explicitly came from a structured header;
         # otherwise allow steps 2-6 to recover from prose tokens like LINT-ART-05 or T-CORE-01.
         explicit_hdr = bool(
@@ -2467,7 +2824,7 @@ def _infer_remediation_parent(
             or any(r.get("caused_by") for r in runs if isinstance(r, dict))
         )
         if explicit_hdr and "ORCHESTRATOR" in available_stage_ids:
-            return "ORCHESTRATOR"
+            return _finish("ORCHESTRATOR")
     if links["downstream_owner"]:
         spec_tickets = [t for t in spec_tickets if t["id"] != links["downstream_owner"]]
         spec_ids = [t["id"] for t in spec_tickets]
@@ -2477,7 +2834,7 @@ def _infer_remediation_parent(
     # 2. Direct spec ticket ID embedded in tid (e.g., ARCH-004-FIX, QG-FIX-ARCH-004, REM-ARCH-004)
     for sid in sorted(spec_ids, key=len, reverse=True):
         if re.search(rf"(?<![A-Z0-9]){re.escape(sid.upper())}(?![A-Z0-9])", up):
-            return sid
+            return _finish(sid)
 
     # 3. Group + role hint in tid (e.g., QG-FIX-IMP-G2, REM-TA-G3)
     grp_m = re.search(r"(?:^|[-_])G(\d+)(?:$|[-_])", up)
@@ -2510,27 +2867,25 @@ def _infer_remediation_parent(
                     == role_hint
                 ]
                 if role_matches:
-                    return role_matches[0]["id"]
+                    return _finish(role_matches[0]["id"])
             if len(grp_candidates) == 1:
-                return grp_candidates[0]["id"]
+                return _finish(grp_candidates[0]["id"])
 
-    # 4. Prompt / log / brief text inspection (task-focused prompt sections + full prompt up to 64 KiB)
+    # 4. Prompt / log / brief text inspection (bounded head reads eliminate multi-MB allocations)
     task_texts: list[str] = [prompt] if prompt else []
     brief_texts: list[str] = []
     if last_run.get("rel_path"):
         lp = orch_dir / str(last_run["rel_path"])
         if lp.is_file():
-            try:
-                task_texts.append(lp.read_text(encoding="utf-8", errors="replace")[:8192])
-            except OSError:
-                pass
+            head_txt, _ = safe_read_head(lp, max_bytes=8192)
+            if head_txt:
+                task_texts.append(head_txt)
     if version:
         bpath = orch_dir / version / "briefs" / f"{tid}.md"
         if bpath.is_file():
-            try:
-                brief_texts.append(bpath.read_text(encoding="utf-8", errors="replace")[:4096])
-            except OSError:
-                pass
+            brief_txt, _ = safe_read_head(bpath, max_bytes=4096)
+            if brief_txt:
+                brief_texts.append(brief_txt)
 
     if spec_ids:
         combined_probe = "\n".join(task_texts + brief_texts)
@@ -2546,7 +2901,7 @@ def _infer_remediation_parent(
                 matched_up = kw_m.group(1).upper()
                 for sid in spec_ids:
                     if sid.upper() == matched_up:
-                        return sid
+                        return _finish(sid)
             for corpus in ("\n".join(task_texts), combined_probe):
                 if not corpus:
                     continue
@@ -2555,7 +2910,7 @@ def _infer_remediation_parent(
                     if re.search(rf"(?<![A-Z0-9]){re.escape(sid)}(?![A-Z0-9])", corpus, re.I):
                         mentioned.append(sid)
                 if len(mentioned) == 1:
-                    return mentioned[0]
+                    return _finish(mentioned[0])
 
     # 4b. Chained remediation reference (e.g., REM0-TA-SYNC referencing REM0-IMP-LAYOUT)
     if extra_parents and task_texts:
@@ -2567,7 +2922,7 @@ def _infer_remediation_parent(
             if parent_val in valid_parents and re.search(
                 rf"(?<![A-Z0-9]){re.escape(other_id)}(?![A-Z0-9])", task_blob, re.I
             ):
-                return parent_val
+                return _finish(parent_val)
 
     # 5. Owns path overlap scoring (exact, prefix, or glob; unique strict winner, role tie-break)
     rem_owns = [p.strip().rstrip("/") for p in (act.get("owns") or []) if isinstance(p, str) and p.strip()]
@@ -2588,22 +2943,22 @@ def _infer_remediation_parent(
             scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
             best_cnt, best_role, best_id = scored[0]
             if len(scored) == 1 or scored[1][0] < best_cnt or (scored[1][0] == best_cnt and scored[1][1] < best_role):
-                return best_id
+                return _finish(best_id)
 
     # 6. Stage-level remediation prefixes
     if up.startswith(("CR-FIX", "CODE-REVIEW-FIX", "REM-CR")) and "CODE-REVIEW" in available_stage_ids:
-        return "CODE-REVIEW"
+        return _finish("CODE-REVIEW")
     if up.startswith(("ART-REM", "ART-FIX", "VISUAL-REM", "VISUAL-FIX", "REM1-", "REM-", "REM_")):
         if "REVIEW-ART" in available_stage_ids:
-            return "REVIEW-ART"
+            return _finish("REVIEW-ART")
         if "REVIEW-DESIGN" in available_stage_ids:
-            return "REVIEW-DESIGN"
+            return _finish("REVIEW-DESIGN")
     if up.startswith(("QG-FIX", "QG-", "GATE-FIX")) and "STAGE1-GATES" in available_stage_ids:
-        return "STAGE1-GATES"
+        return _finish("STAGE1-GATES")
     if up.startswith(("REM0-", "REM0_")) and "ORCHESTRATOR" in available_stage_ids:
-        return "ORCHESTRATOR"
+        return _finish("ORCHESTRATOR")
 
-    return ""
+    return _finish("")
 
 
 def _run_order(run: dict[str, Any]) -> tuple[float, float]:
@@ -2624,36 +2979,58 @@ def _run_order(run: dict[str, Any]) -> tuple[float, float]:
 def _reverified_merge(directory: Path, receipts: Any, tid: str, run: dict[str, Any], tip: str) -> str:
     """An external recheck is valid only for this exact dispatch and merged side tip."""
     item = receipts.get(tid) if isinstance(receipts, dict) else None
-    if not isinstance(item, dict) or not tip or not run.get("run_id"):
+    run_id = str(run.get("run_id") or "") if isinstance(run, dict) else ""
+    if not isinstance(item, dict) or not tip or not run_id:
         return ""
-    if item.get("tip") != tip or item.get("run_id") != run["run_id"] or item.get("result") != "PASS":
+    if item.get("tip") != tip or item.get("run_id") != run_id or item.get("result") != "PASS":
         return ""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", tid):
         return ""
+    expected_sha256 = str(item.get("sha256") or "")
+    if not expected_sha256:
+        return ""
     report = directory / "rechecks" / f"{tid}.log"
     try:
-        if report.stat().st_size > 2**20 or not report.resolve().is_relative_to(directory.resolve()):
+        st = report.stat()
+        if st.st_size > 2**20 or not is_path_within(report, directory):
             return ""
+        resolved_report = str(report.resolve())
+    except OSError:
+        return ""
+
+    cache_key = (resolved_report, st.st_mtime_ns, st.st_size, expected_sha256, tid, tip, run_id)
+    with _REVERIFIED_MERGE_CACHE_LOCK:
+        hit, cached_rel = _lru_touch_get(_REVERIFIED_MERGE_CACHE, cache_key)
+    if hit:
+        return cached_rel
+
+    def _store(val: str) -> str:
+        with _REVERIFIED_MERGE_CACHE_LOCK:
+            _lru_put(_REVERIFIED_MERGE_CACHE, cache_key, val, _REVERIFIED_MERGE_CACHE_MAX)
+        return val
+
+    try:
         raw = report.read_bytes()
     except OSError:
         return ""
-    if not raw or hashlib.sha256(raw).hexdigest() != item.get("sha256"):
-        return ""
-    text = raw.decode("utf-8", errors="replace")
-    if not text.startswith(f"Reverified: {tid} {tip} {run['run_id']}\n") or not text.rstrip().endswith("Reverification: PASS"):
-        return ""
+    if not raw or hashlib.sha256(raw).hexdigest() != expected_sha256:
+        return _store("")
+    # Normalize CRLF cleanly for text/line checks AFTER verifying exact raw-byte SHA-256.
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.startswith(f"Reverified: {tid} {tip} {run_id}\n") or not text.rstrip().endswith("Reverification: PASS"):
+        return _store("")
     if re.search(r"(?im)^\s*(?:\[FAIL\]|[-* ]*Decision[^\n]*\b(?:FAIL|BLOCKED)\b|rc=(?!0\s*$))", text):
-        return ""
+        return _store("")
     if not all(marker in text for marker in ("Focused checks: PASS", "Shift-left: PASS")):
-        return ""
+        return _store("")
     needs_art = ("Render checkpoint:" in text) or ("Art Quality" in text) or ("art-quality" in text.lower())
     if needs_art and "Render checkpoint: PASS" not in text:
-        return ""
+        return _store("")
     gates, _ = _extract_gate_results(text)
     req_gates = ("CQ", "RC", "SP", "AQ") if needs_art else ("CQ", "RC", "SP")
     if not all((gates.get(k) or {}).get("decision") == "PASS" for k in req_gates):
-        return ""
-    return f"{directory.name}/rechecks/{tid}.log"
+        return _store("")
+    return _store(Path(directory.name, "rechecks", f"{tid}.log").as_posix())
 
 
 def _current_review(

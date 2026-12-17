@@ -7,6 +7,7 @@ import re
 import sys
 import threading
 import time
+from collections import OrderedDict
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from server.state import (
     MIN_REMEDIATION_PASSES,
     OVERSEER_HEARTBEAT_SEC,
     POST_EXEC_AUTO_START_STAGES,
+    PR_CACHE_TTL_SEC,
     PRIMARY_AUTO_START_STAGES,
     REVIEW_REMEDIATION_PASS_STAGES,
     VERSION_DIR_RE,
@@ -38,9 +40,12 @@ from server.state import (
     _CACHE,
     _CACHE_LOCK,
     _LAUNCH_LOCK,
+    _PR_CACHE,
+    _PR_CACHE_LOCK,
     _RESETTING_STAGES,
     _clean_pi_child_env,
     _coerce_remediation_passes,
+    _invalidate_project_cache,
     _resolve_pipeline_script,
     _save_persisted_auto_start_stages,
     persistence_pipeline,
@@ -48,6 +53,72 @@ from server.state import (
     safe_read_json,
     srv_attr,
 )
+
+_SEEN_KEYS_MAX = 2000
+_SEEN_KEYS_ORDER: OrderedDict[str, None] = OrderedDict()
+_HANDOFF_SEEN_ORDER: OrderedDict[str, None] = OrderedDict()
+_PR_REUSE_FRESH_SEC = 25.0
+
+
+def _add_bounded_seen_key(seen_set: set[str], order_map: OrderedDict[str, None], key: str) -> None:
+    """Insert ``key`` into ``seen_set`` and prune oldest entries if size exceeds ``_SEEN_KEYS_MAX``."""
+    # Re-sync if a test replaced or cleared seen_set externally.
+    if not seen_set:
+        order_map.clear()
+    elif len(order_map) > len(seen_set) + 64:
+        for stale_k in list(order_map.keys()):
+            if stale_k not in seen_set:
+                order_map.pop(stale_k, None)
+    seen_set.add(key)
+    order_map[key] = None
+    order_map.move_to_end(key)
+    while len(seen_set) > _SEEN_KEYS_MAX:
+        if order_map:
+            oldest, _ = order_map.popitem(last=False)
+            seen_set.discard(oldest)
+        else:
+            seen_set.pop()
+
+
+def _discard_seen_key(seen_set: set[str], order_map: OrderedDict[str, None], key: str) -> None:
+    seen_set.discard(key)
+    order_map.pop(key, None)
+
+
+def _invalidate_automation_state_caches(config: MonitorConfig | None = None) -> None:
+    """Invalidate dashboard state snapshots for monitored projects without wiping immutable caches or status polls."""
+    if config is not None:
+        try:
+            projects = config.get_projects()
+        except Exception:
+            projects = []
+        for proj in projects:
+            pid = str(proj.get("id") or "")
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else (
+                resolve_orch_dir(p_dir, config.explicit_orch_rel) if p_dir else None
+            )
+            _invalidate_project_cache(project_id=pid or None, orch_dir=o_dir, project_dir=p_dir)
+    # Also evict any unattached "state" snapshots (e.g. direct collect_state calls) while keeping
+    # git status polls, audit caches, project lists, and immutable git proofs intact.
+    cache = srv_attr("_CACHE", _CACHE)
+    with _CACHE_LOCK:
+        for k in list(cache.keys()):
+            if isinstance(k, tuple) and k and k[0] == "state":
+                cache.pop(k, None)
+
+
+def _pr_cache_needs_refresh(project_dir: Path, github_slug: str | None) -> bool:
+    """Return False when cached PR data is fresher than 25s so periodic polling avoids duplicate `gh pr list` calls."""
+    slug = (github_slug or "").strip() or (srv_attr("_parse_github_slug", _parse_github_slug)(project_dir) if project_dir.is_dir() else None)
+    key = ((slug or "").lower(), str(project_dir.resolve()))
+    with _PR_CACHE_LOCK:
+        cached = srv_attr("_PR_CACHE", _PR_CACHE).get(key)
+    if not cached:
+        return True
+    age = srv_attr("time", time).monotonic() - float(cached[0])
+    fresh_window = min(_PR_REUSE_FRESH_SEC, float(srv_attr("PR_CACHE_TTL_SEC", PR_CACHE_TTL_SEC)))
+    return age >= fresh_window
 
 
 def get_stage_remediation_passes(stage_id: str) -> int:
@@ -99,12 +170,12 @@ def set_automation_enabled(config: MonitorConfig, enabled: bool) -> dict[str, An
             _AUTO_START_STATE["enabled"] = False
             _AUTO_START_STATE["armed_utc"] = None
             _AUTO_START_STATE["seen_keys"] = set()
+            _SEEN_KEYS_ORDER.clear()
             _AUTO_START_STATE.setdefault("stages", {sid: False for sid in PRIMARY_AUTO_START_STAGES})
             _AUTO_START_STATE["stages"]["PRODUCT-MANAGER"] = False
             stages_copy = dict(_AUTO_START_STATE["stages"])
         _save_persisted_auto_start_stages(stages_copy)
-        with _CACHE_LOCK:
-            srv_attr("_CACHE", _CACHE).clear()
+        _invalidate_automation_state_caches(config)
         return get_automation_snapshot()
 
     # Snapshot already-open PRs so arming automation only triggers on genuinely NEW PRs / commits
@@ -123,13 +194,16 @@ def set_automation_enabled(config: MonitorConfig, enabled: bool) -> dict[str, An
     with _AUTO_START_LOCK:
         _AUTO_START_STATE["enabled"] = True
         _AUTO_START_STATE["armed_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        _AUTO_START_STATE["seen_keys"] = seen
+        _SEEN_KEYS_ORDER.clear()
+        bounded_seen: set[str] = set()
+        for sk in seen:
+            _add_bounded_seen_key(bounded_seen, _SEEN_KEYS_ORDER, sk)
+        _AUTO_START_STATE["seen_keys"] = bounded_seen
         _AUTO_START_STATE.setdefault("stages", {sid: False for sid in PRIMARY_AUTO_START_STAGES})
         _AUTO_START_STATE["stages"]["PRODUCT-MANAGER"] = True
         stages_copy = dict(_AUTO_START_STATE["stages"])
     _save_persisted_auto_start_stages(stages_copy)
-    with _CACHE_LOCK:
-        srv_attr("_CACHE", _CACHE).clear()
+    _invalidate_automation_state_caches(config)
     return get_automation_snapshot()
 
 
@@ -160,14 +234,16 @@ def set_stage_auto_start(
         for rk in [k for k in reset_sup if len(k) == 3 and k[2] == norm]:
             reset_sup.pop(rk, None)
         if not enabled:
-            _AUTO_START_STATE["handoff_seen_keys"] = {
+            kept = {
                 k for k in _AUTO_START_STATE.get("handoff_seen_keys", set()) if f":{norm}:" not in k
             }
+            _AUTO_START_STATE["handoff_seen_keys"] = kept
+            for stale_k in [k for k in _HANDOFF_SEEN_ORDER if k not in kept]:
+                _HANDOFF_SEEN_ORDER.pop(stale_k, None)
         stages_copy = dict(_AUTO_START_STATE["stages"])
         sup_copy = dict(reset_sup)
     _save_persisted_auto_start_stages(stages_copy, reset_suppressed=sup_copy)
-    with _CACHE_LOCK:
-        srv_attr("_CACHE", _CACHE).clear()
+    _invalidate_automation_state_caches(config)
 
     if enabled and trigger_handoffs:
         srv_attr("check_and_auto_start_handoffs", check_and_auto_start_handoffs)(config)
@@ -199,8 +275,7 @@ def set_stage_remediation_passes(stage_id: str, passes: Any) -> tuple[int, dict[
         stages_copy = dict(_AUTO_START_STATE["stages"])
         rem_copy = dict(rem)
     _save_persisted_auto_start_stages(stages_copy, remediation_passes=rem_copy)
-    with _CACHE_LOCK:
-        srv_attr("_CACHE", _CACHE).clear()
+    _invalidate_automation_state_caches(None)
     return HTTPStatus.OK, get_automation_snapshot()
 
 
@@ -440,7 +515,7 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                     seen_h = _AUTO_START_STATE.setdefault("handoff_seen_keys", set())
                     if hkey in seen_h:
                         continue
-                    seen_h.add(hkey)
+                    _add_bounded_seen_key(seen_h, _HANDOFF_SEEN_ORDER, hkey)
                 status_code, resp = srv_attr("run_stage_action", run_stage_action)(
                     project_dir=p_dir,
                     orch_dir=o_dir,
@@ -453,7 +528,7 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                 )
                 if status_code == HTTPStatus.CONFLICT:
                     with _AUTO_START_LOCK:
-                        _AUTO_START_STATE.get("handoff_seen_keys", set()).discard(hkey)
+                        _discard_seen_key(_AUTO_START_STATE.get("handoff_seen_keys", set()), _HANDOFF_SEEN_ORDER, hkey)
                     continue
                 ev = {
                     "time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -485,7 +560,9 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
         if _resolve_pipeline_script(p_dir) is None:
             continue
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
-        snap = srv_attr("fetch_github_spec_prs", fetch_github_spec_prs)(p_dir, o_dir, force_refresh=force_refresh, github_slug=proj.get("github_slug") or None)
+        gh_slug = proj.get("github_slug") or None
+        eff_force = True if force_refresh else _pr_cache_needs_refresh(p_dir, gh_slug)
+        snap = srv_attr("fetch_github_spec_prs", fetch_github_spec_prs)(p_dir, o_dir, force_refresh=eff_force, github_slug=gh_slug)
         for pr in snap.get("prs", []):
             if pr.get("is_draft") or pr.get("pipeline_status") == "running":
                 continue
@@ -493,7 +570,7 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
             with _AUTO_START_LOCK:
                 if not _AUTO_START_STATE["enabled"] or skey in _AUTO_START_STATE["seen_keys"]:
                     continue
-                _AUTO_START_STATE["seen_keys"].add(skey)
+                _add_bounded_seen_key(_AUTO_START_STATE["seen_keys"], _SEEN_KEYS_ORDER, skey)
 
             status_code, resp = srv_attr("start_pipeline_run", start_pipeline_run)(
                 project_dir=p_dir,
@@ -507,7 +584,7 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
             )
             if status_code == HTTPStatus.CONFLICT:
                 with _AUTO_START_LOCK:
-                    _AUTO_START_STATE.get("seen_keys", set()).discard(skey)
+                    _discard_seen_key(_AUTO_START_STATE.get("seen_keys", set()), _SEEN_KEYS_ORDER, skey)
                 continue
             ev = {
                 "time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -525,32 +602,51 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
 
 
 def _automation_watcher_loop(config: MonitorConfig, stop_event: threading.Event) -> None:
-    last_pr_poll = 0.0
-    last_persistence_pr_poll = -persistence_pipeline.PR_POLL_INTERVAL_SECONDS
+    """Decoupled background loops: fast 5s local handoffs + overseer never stall behind 30s GitHub `gh` polls."""
+
+    def _pr_poll_worker() -> None:
+        last_pr_poll = 0.0
+        last_persistence_pr_poll = -persistence_pipeline.PR_POLL_INTERVAL_SECONDS
+        while True:
+            poll_sec = max(0.05, float(srv_attr("AUTO_START_POLL_SEC", AUTO_START_POLL_SEC)))
+            handoff_sec = max(0.05, float(srv_attr("HANDOFF_POLL_SEC", HANDOFF_POLL_SEC)))
+            persist_sec = max(1.0, float(persistence_pipeline.PR_POLL_INTERVAL_SECONDS))
+            wait_sec = min(poll_sec, handoff_sec, persist_sec, 1.0)
+            if stop_event.wait(wait_sec):
+                return
+            now = time.monotonic()
+            if (now - last_pr_poll) >= poll_sec:
+                last_pr_poll = now
+                try:
+                    # Reuse cached PR metadata when <25s old to avoid duplicate `gh pr list` calls.
+                    srv_attr("check_and_auto_start_new_prs", check_and_auto_start_new_prs)(config, force_refresh=False)
+                except Exception as exc:
+                    print(f"[watcher] PR poll error: {exc}", file=sys.stderr, flush=True)
+            if (now - last_persistence_pr_poll) >= persist_sec:
+                last_persistence_pr_poll = now
+                try:
+                    persistence_pipeline.poll_and_activate_projects(config.get_projects())
+                except Exception as exc:
+                    print(f"[watcher] persistence PR poll error: {exc}", file=sys.stderr, flush=True)
+
+    pr_thread = threading.Thread(target=_pr_poll_worker, name="automation-pr-poller", daemon=True)
+    pr_thread.start()
+
     last_overseer_hb = 0.0
-    while not stop_event.wait(srv_attr("HANDOFF_POLL_SEC", HANDOFF_POLL_SEC)):
-        now = time.monotonic()
-        if (now - last_pr_poll) >= srv_attr("AUTO_START_POLL_SEC", AUTO_START_POLL_SEC):
-            last_pr_poll = now
+    try:
+        while not stop_event.wait(srv_attr("HANDOFF_POLL_SEC", HANDOFF_POLL_SEC)):
+            now = time.monotonic()
             try:
-                srv_attr("check_and_auto_start_new_prs", check_and_auto_start_new_prs)(config, force_refresh=True)
+                srv_attr("check_and_auto_start_handoffs", check_and_auto_start_handoffs)(config)
             except Exception as exc:
-                print(f"[watcher] PR poll error: {exc}", file=sys.stderr, flush=True)
-        if (now - last_persistence_pr_poll) >= persistence_pipeline.PR_POLL_INTERVAL_SECONDS:
-            last_persistence_pr_poll = now
-            try:
-                persistence_pipeline.poll_and_activate_projects(config.get_projects())
-            except Exception as exc:
-                print(f"[watcher] persistence PR poll error: {exc}", file=sys.stderr, flush=True)
-        try:
-            srv_attr("check_and_auto_start_handoffs", check_and_auto_start_handoffs)(config)
-        except Exception as exc:
-            print(f"[watcher] handoff check error: {exc}", file=sys.stderr, flush=True)
-        if (now - last_overseer_hb) >= OVERSEER_HEARTBEAT_SEC:
-            last_overseer_hb = now
-            try:
-                srv_attr("tick_overseer_watchers", tick_overseer_watchers)(config)
-            except Exception as exc:
-                print(f"[watcher] overseer heartbeat error: {exc}", file=sys.stderr, flush=True)
+                print(f"[watcher] handoff check error: {exc}", file=sys.stderr, flush=True)
+            if (now - last_overseer_hb) >= OVERSEER_HEARTBEAT_SEC:
+                last_overseer_hb = now
+                try:
+                    srv_attr("tick_overseer_watchers", tick_overseer_watchers)(config)
+                except Exception as exc:
+                    print(f"[watcher] overseer heartbeat error: {exc}", file=sys.stderr, flush=True)
+    finally:
+        pr_thread.join(timeout=1.5)
 
 

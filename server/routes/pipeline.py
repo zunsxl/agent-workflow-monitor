@@ -27,14 +27,10 @@ def handle_post(
     if path == "/api/pipeline/start":
         version = str(body.get("version") or "").strip()
         branch = str(body.get("branch") or f"{version}-spec").strip()
-        pr_num = body.get("pr_number")
-        pr_int: int | None = None
-        if pr_num not in (None, ""):
-            try:
-                pr_int = int(pr_num)
-            except (TypeError, ValueError):
-                handler.send_json({"error": f"Invalid pr_number: {pr_num}"}, status=HTTPStatus.BAD_REQUEST)
-                return True
+        pr_int, pr_err = handler.parse_optional_int(body.get("pr_number"), "pr_number")
+        if pr_err:
+            handler.send_json({"error": pr_err}, status=HTTPStatus.BAD_REQUEST)
+            return True
         head_sha = str(body.get("head_sha") or "").strip()
         overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
         skip_arch = bool(body.get("skip_architect"))
@@ -84,14 +80,10 @@ def handle_post(
         stage_id = str(body.get("stage_id") or "").strip()
         action = str(body.get("action") or "").strip().lower()
         branch = str(body.get("branch") or "").strip()
-        pr_num = body.get("pr_number")
-        pr_int: int | None = None
-        if pr_num not in (None, ""):
-            try:
-                pr_int = int(pr_num)
-            except (TypeError, ValueError):
-                handler.send_json({"error": f"Invalid pr_number: {pr_num}"}, status=HTTPStatus.BAD_REQUEST)
-                return True
+        pr_int, pr_err = handler.parse_optional_int(body.get("pr_number"), "pr_number")
+        if pr_err:
+            handler.send_json({"error": pr_err}, status=HTTPStatus.BAD_REQUEST)
+            return True
         stage_action_fn = srv_attr("run_stage_action", run_stage_action)
         status_code, resp = stage_action_fn(
             project_dir=project_dir,

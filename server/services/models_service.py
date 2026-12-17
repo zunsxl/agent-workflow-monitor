@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from http import HTTPStatus
 from pathlib import Path
@@ -19,17 +20,26 @@ from server.state import (
     MODEL_OVERRIDE_HEADING_RE,
     MODELS_CACHE_TTL_SEC,
     PIPELINE_ROLE_ALIASES,
+    PathLRUCache,
     VALID_THINKING_LEVELS,
-    _CACHE,
-    _CACHE_LOCK,
     _MODELS_CACHE_LOCK,
     _clean_pi_child_env,
+    _invalidate_project_cache,
+    _snapshot_future,
+    atomic_write_json,
     persistence_pipeline,
     run_cmd,
     safe_read_json,
     set_srv_attr,
     srv_attr,
+    valid_cli_value,
 )
+
+_MODELS_EMPTY_CACHE_TTL_SEC = 15.0
+_MODELS_LAST_TTL_SEC: float = MODELS_CACHE_TTL_SEC
+_USER_DEFAULTS_WRITE_LOCK = threading.Lock()
+_USER_DEFAULTS_CACHE = PathLRUCache(maxsize=16)
+_PI_PROFILE_FILE_CACHE = PathLRUCache(maxsize=256)
 
 
 def parse_spec_model_overrides(spec_text: str) -> dict[str, dict[str, str]]:
@@ -109,9 +119,7 @@ def default_models_config_path() -> Path:
     return base / "agent-workflow-monitor" / "default-models.json"
 
 
-def load_user_default_models() -> dict[str, dict[str, str]]:
-    """Load persisted user default model selections (provider/model/thinking per role)."""
-    path = default_models_config_path()
+def _parse_user_default_models_file(path: Path) -> dict[str, dict[str, str]]:
     data = safe_read_json(path)
     if not isinstance(data, dict):
         return {}
@@ -129,9 +137,9 @@ def load_user_default_models() -> dict[str, dict[str, str]]:
         prov = str(v.get("provider") or "").strip()
         mod = str(v.get("model") or "").strip()
         think = str(v.get("thinking") or "").strip().lower()
-        if prov:
+        if prov and valid_cli_value(prov):
             entry["provider"] = prov
-        if mod:
+        if mod and valid_cli_value(mod):
             entry["model"] = mod
         if think and think in VALID_THINKING_LEVELS:
             entry["thinking"] = think
@@ -140,21 +148,39 @@ def load_user_default_models() -> dict[str, dict[str, str]]:
     return result
 
 
+def load_user_default_models() -> dict[str, dict[str, str]]:
+    """Load persisted user default model selections (provider/model/thinking per role) with mtime caching."""
+    path = default_models_config_path()
+    try:
+        st = path.stat()
+    except OSError:
+        _USER_DEFAULTS_CACHE.invalidate(path)
+        return {}
+    cached = _USER_DEFAULTS_CACHE.get_or_load(
+        path,
+        lambda: _parse_user_default_models_file(path),
+        mtime_ns=st.st_mtime_ns,
+        size=st.st_size,
+    )
+    return {rk: dict(cfg) for rk, cfg in cached.items()}
+
+
 def save_user_default_models(
     roles_updates: dict[str, Any] | None = None,
     *,
     reset: bool = False,
+    project_id: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Persist or reset user Default Models in ~/.config/agent-workflow-monitor/default-models.json."""
     path = default_models_config_path()
-    cache = srv_attr("_CACHE", _CACHE)
     if reset:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to reset defaults: {exc}"}
-        with _CACHE_LOCK:
-            cache.clear()
+        with _USER_DEFAULTS_WRITE_LOCK:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to reset defaults: {exc}"}
+            _USER_DEFAULTS_CACHE.invalidate(path)
+        _invalidate_project_cache(project_id=project_id)
         return HTTPStatus.OK, {
             "ok": True,
             "reset": True,
@@ -166,52 +192,54 @@ def save_user_default_models(
     if not isinstance(roles_updates, dict):
         return HTTPStatus.BAD_REQUEST, {"error": "Expected 'roles' object mapping role keys to {provider, model, thinking}."}
 
-    existing = load_user_default_models()
-    merged: dict[str, dict[str, str]] = {rk: dict(cfg) for rk, cfg in existing.items()}
+    with _USER_DEFAULTS_WRITE_LOCK:
+        existing = load_user_default_models()
+        merged: dict[str, dict[str, str]] = {rk: dict(cfg) for rk, cfg in existing.items()}
 
-    for raw_role, cfg in roles_updates.items():
-        rk = PIPELINE_ROLE_ALIASES.get(str(raw_role).strip().lower())
-        if not rk:
-            continue
-        if cfg is None:
-            merged.pop(rk, None)
-            continue
-        if not isinstance(cfg, dict):
-            continue
-        cur = dict(merged.get(rk) or FALLBACK_ROLE_DEFAULTS.get(rk) or {})
-        prov = str(cfg.get("provider") or "").strip()
-        mod = str(cfg.get("model") or "").strip()
-        think = str(cfg.get("thinking") or "").strip().lower()
-        if prov:
-            cur["provider"] = prov
-        if mod:
-            cur["model"] = mod
-        if think:
-            if think not in VALID_THINKING_LEVELS:
-                return HTTPStatus.BAD_REQUEST, {"error": f"Invalid thinking level '{think}' for {rk}."}
-            cur["thinking"] = think
-        if cur.get("provider") and cur.get("model") and cur.get("thinking"):
-            merged[rk] = {
-                "provider": cur["provider"],
-                "model": cur["model"],
-                "thinking": cur["thinking"],
-            }
+        for raw_role, cfg in roles_updates.items():
+            rk = PIPELINE_ROLE_ALIASES.get(str(raw_role).strip().lower())
+            if not rk:
+                continue
+            if cfg is None:
+                merged.pop(rk, None)
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            cur = dict(merged.get(rk) or FALLBACK_ROLE_DEFAULTS.get(rk) or {})
+            prov = str(cfg.get("provider") or "").strip()
+            mod = str(cfg.get("model") or "").strip()
+            think = str(cfg.get("thinking") or "").strip().lower()
+            if prov:
+                if not valid_cli_value(prov):
+                    return HTTPStatus.BAD_REQUEST, {"error": f"Invalid provider '{prov}' for {rk}."}
+                cur["provider"] = prov
+            if mod:
+                if not valid_cli_value(mod):
+                    return HTTPStatus.BAD_REQUEST, {"error": f"Invalid model '{mod}' for {rk}."}
+                cur["model"] = mod
+            if think:
+                if think not in VALID_THINKING_LEVELS:
+                    return HTTPStatus.BAD_REQUEST, {"error": f"Invalid thinking level '{think}' for {rk}."}
+                cur["thinking"] = think
+            if cur.get("provider") and cur.get("model") and cur.get("thinking"):
+                merged[rk] = {
+                    "provider": cur["provider"],
+                    "model": cur["model"],
+                    "thinking": cur["thinking"],
+                }
 
-    updated_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    payload = {
-        "updated_utc": updated_utc,
-        "roles": merged,
-    }
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError as exc:
-        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to write default models: {exc}"}
+        updated_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = {
+            "updated_utc": updated_utc,
+            "roles": merged,
+        }
+        try:
+            atomic_write_json(path, payload, indent=2)
+        except OSError as exc:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to write default models: {exc}"}
+        _USER_DEFAULTS_CACHE.invalidate(path)
 
-    with _CACHE_LOCK:
-        cache.clear()
+    _invalidate_project_cache(project_id=project_id)
 
     return HTTPStatus.OK, {
         "ok": True,
@@ -220,6 +248,22 @@ def save_user_default_models(
         "saved_defaults": merged,
         "updated_utc": updated_utc,
     }
+
+
+def _read_pi_profile_defaults(pf: Path, mtime_ns: int, size: int) -> dict[str, str]:
+    def _load() -> dict[str, str]:
+        data = safe_read_json(pf)
+        out: dict[str, str] = {}
+        if isinstance(data, dict):
+            if data.get("defaultProvider"):
+                out["provider"] = str(data["defaultProvider"])
+            if data.get("defaultModel"):
+                out["model"] = str(data["defaultModel"])
+            if data.get("defaultThinkingLevel"):
+                out["thinking"] = str(data["defaultThinkingLevel"])
+        return out
+
+    return _PI_PROFILE_FILE_CACHE.get_or_load(pf, _load, mtime_ns=mtime_ns, size=size)
 
 
 def get_builtin_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
@@ -235,31 +279,44 @@ def get_builtin_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
                 "thinking": getattr(route, "pi_thinking", "high"),
             }
     profiles_dir = project_dir / ".pi" / "profiles"
-    if profiles_dir.is_dir():
-        for rk in list(defaults.keys()):
-            pf = profiles_dir / f"{rk}.json"
-            if not pf.is_file():
-                continue
-            data = safe_read_json(pf)
-            if isinstance(data, dict):
-                if data.get("defaultProvider"):
-                    defaults[rk]["provider"] = str(data["defaultProvider"])
-                if data.get("defaultModel"):
-                    defaults[rk]["model"] = str(data["defaultModel"])
-                if data.get("defaultThinkingLevel"):
-                    defaults[rk]["thinking"] = str(data["defaultThinkingLevel"])
+    try:
+        with os.scandir(profiles_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".json"):
+                    continue
+                rk = name[:-5]
+                if rk not in defaults:
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                prof_vals = _read_pi_profile_defaults(Path(entry.path), st.st_mtime_ns, st.st_size)
+                if prof_vals:
+                    defaults[rk].update(prof_vals)
+    except OSError:
+        pass
     return defaults
 
 
-def get_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
-    """Resolve effective role defaults (saved user defaults > repo/.pi/profiles > fallbacks)."""
-    defaults = get_builtin_role_defaults(project_dir)
-    user_saved = load_user_default_models()
+def _merge_role_defaults(
+    builtin_defaults: dict[str, dict[str, str]],
+    user_saved: dict[str, dict[str, str]],
+) -> dict[str, dict[str, str]]:
+    defaults = {k: dict(v) for k, v in builtin_defaults.items()}
     for rk, cfg in user_saved.items():
         base = dict(defaults.get(rk) or FALLBACK_ROLE_DEFAULTS.get(rk) or {})
         base.update(cfg)
         defaults[rk] = base
     return defaults
+
+
+def get_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
+    """Resolve effective role defaults (saved user defaults > repo/.pi/profiles > fallbacks)."""
+    return _merge_role_defaults(get_builtin_role_defaults(project_dir), load_user_default_models())
 
 
 def _pi_agent_dir() -> Path:
@@ -474,71 +531,135 @@ def _normalize_pipeline_mode(raw: str | None) -> str:
     return "standard"
 
 
-def list_available_models(project_dir: Path, *, pipeline: str = "standard") -> dict[str, Any]:
-    """Return available providers/models limited to Pi's /models catalog (enabledModels scope when set)."""
-    now = time.time()
-    agent_dir = _pi_agent_dir()
-    cache_sig = (
+def _compute_models_cache_sig(agent_dir: Path) -> tuple[Any, ...]:
+    return (
         str(agent_dir),
         _file_mtime_ns(agent_dir / "settings.json"),
         _file_mtime_ns(agent_dir / "models-store.json"),
         _file_mtime_ns(agent_dir / "models.json"),
     )
-    catalog: dict[str, Any] | None = None
+
+
+def _fetch_models_catalog(agent_dir: Path, cache_sig: tuple[Any, ...]) -> dict[str, Any]:
+    global _MODELS_LAST_TTL_SEC
+    now = time.time()
+    meta_map = _load_pi_model_metadata(agent_dir)
+    enabled_patterns = _load_pi_enabled_models(agent_dir)
+    raw_models: list[dict[str, Any]] = []
+    pi_bin = shutil.which("pi")
+    cli_failed = False
+    if pi_bin:
+        out = srv_attr("run_cmd", run_cmd)([pi_bin, "--list-models"], timeout=8.0, env=_clean_pi_child_env())
+        for line in out.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.lower().startswith("provider "):
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2:
+                prov, mod = parts[0], parts[1]
+                cli_thinking = (parts[4].lower() == "yes") if len(parts) >= 5 else True
+                meta = meta_map.get((prov.lower(), mod.lower()))
+                t_levels = _compute_model_thinking_levels(meta, fallback_thinking=cli_thinking)
+                raw_models.append(
+                    {
+                        "provider": prov,
+                        "model": mod,
+                        "thinking": t_levels != ["off"],
+                        "thinking_levels": t_levels,
+                    }
+                )
+        if not raw_models:
+            cli_failed = True
+
+    filtered_models = _filter_models_by_pi_scope(raw_models, enabled_patterns, meta_map)
+    providers: dict[str, list[str]] = {}
+    model_thinking_levels: dict[str, list[str]] = {}
+    union_thinking: set[str] = set()
+    for entry in filtered_models:
+        prov, mod = entry["provider"], entry["model"]
+        providers.setdefault(prov, [])
+        if mod not in providers[prov]:
+            providers[prov].append(mod)
+        t_levels = list(entry.get("thinking_levels") or ["off"])
+        model_thinking_levels[f"{prov}/{mod}"] = t_levels
+        union_thinking.update(t_levels)
+
+    ordered_thinking = [lvl for lvl in VALID_THINKING_LEVELS if lvl in union_thinking] or list(VALID_THINKING_LEVELS)
+    catalog = {
+        "providers": providers,
+        "models": filtered_models,
+        "model_thinking_levels": model_thinking_levels,
+        "thinking_levels": ordered_thinking,
+        "scoped": bool(enabled_patterns),
+    }
+
+    with _MODELS_CACHE_LOCK:
+        prev = srv_attr("_MODELS_CACHE", state._MODELS_CACHE)
+        if cli_failed and prev and prev[1] == cache_sig and prev[2].get("providers"):
+            # Retain last-good catalog for same config signature with short retry TTL
+            _MODELS_LAST_TTL_SEC = _MODELS_EMPTY_CACHE_TTL_SEC
+            set_srv_attr("_MODELS_CACHE", (now, cache_sig, prev[2]))
+            return prev[2]
+        _MODELS_LAST_TTL_SEC = _MODELS_EMPTY_CACHE_TTL_SEC if (cli_failed or not providers) else MODELS_CACHE_TTL_SEC
+        set_srv_attr("_MODELS_CACHE", (now, cache_sig, catalog))
+    return catalog
+
+
+def prewarm_models_async() -> None:
+    """Safely prewarm Pi's model catalog in the background if not already cached."""
+    agent_dir = _pi_agent_dir()
+    cache_sig = _compute_models_cache_sig(agent_dir)
+    now = time.time()
     with _MODELS_CACHE_LOCK:
         cur_cache = srv_attr("_MODELS_CACHE", state._MODELS_CACHE)
-        if cur_cache and cur_cache[1] == cache_sig and (now - cur_cache[0]) < MODELS_CACHE_TTL_SEC:
-            catalog = cur_cache[2]
+        ttl = _MODELS_LAST_TTL_SEC if cur_cache else MODELS_CACHE_TTL_SEC
+        if cur_cache and cur_cache[1] == cache_sig and (now - cur_cache[0]) < ttl:
+            return
+    try:
+        srv_attr("_snapshot_future", _snapshot_future)(
+            ("models-catalog", cache_sig),
+            lambda: _fetch_models_catalog(agent_dir, cache_sig),
+            0,
+            background=True,
+        )
+    except Exception:
+        pass
+
+
+def list_available_models(project_dir: Path, *, pipeline: str = "standard") -> dict[str, Any]:
+    """Return available providers/models limited to Pi's /models catalog (enabledModels scope when set)."""
+    now = time.time()
+    agent_dir = _pi_agent_dir()
+    cache_sig = _compute_models_cache_sig(agent_dir)
+    catalog: dict[str, Any] | None = None
+    stale_catalog: dict[str, Any] | None = None
+
+    with _MODELS_CACHE_LOCK:
+        cur_cache = srv_attr("_MODELS_CACHE", state._MODELS_CACHE)
+        if cur_cache and cur_cache[1] == cache_sig:
+            ttl = _MODELS_LAST_TTL_SEC if cur_cache[2].get("providers") else _MODELS_EMPTY_CACHE_TTL_SEC
+            if (now - cur_cache[0]) < ttl:
+                catalog = cur_cache[2]
+            elif cur_cache[2].get("providers"):
+                stale_catalog = cur_cache[2]
 
     if catalog is None:
-        meta_map = _load_pi_model_metadata(agent_dir)
-        enabled_patterns = _load_pi_enabled_models(agent_dir)
-        raw_models: list[dict[str, Any]] = []
-        pi_bin = shutil.which("pi")
-        if pi_bin:
-            out = srv_attr("run_cmd", run_cmd)([pi_bin, "--list-models"], timeout=8.0, env=_clean_pi_child_env())
-            for line in out.splitlines():
-                stripped = line.strip()
-                if not stripped or stripped.lower().startswith("provider "):
-                    continue
-                parts = stripped.split()
-                if len(parts) >= 2:
-                    prov, mod = parts[0], parts[1]
-                    cli_thinking = (parts[4].lower() == "yes") if len(parts) >= 5 else True
-                    meta = meta_map.get((prov.lower(), mod.lower()))
-                    t_levels = _compute_model_thinking_levels(meta, fallback_thinking=cli_thinking)
-                    raw_models.append(
-                        {
-                            "provider": prov,
-                            "model": mod,
-                            "thinking": t_levels != ["off"],
-                            "thinking_levels": t_levels,
-                        }
-                    )
-
-        filtered_models = _filter_models_by_pi_scope(raw_models, enabled_patterns, meta_map)
-        providers: dict[str, list[str]] = {}
-        model_thinking_levels: dict[str, list[str]] = {}
-        union_thinking: set[str] = set()
-        for entry in filtered_models:
-            prov, mod = entry["provider"], entry["model"]
-            providers.setdefault(prov, [])
-            if mod not in providers[prov]:
-                providers[prov].append(mod)
-            t_levels = list(entry.get("thinking_levels") or ["off"])
-            model_thinking_levels[f"{prov}/{mod}"] = t_levels
-            union_thinking.update(t_levels)
-
-        ordered_thinking = [lvl for lvl in VALID_THINKING_LEVELS if lvl in union_thinking] or list(VALID_THINKING_LEVELS)
-        catalog = {
-            "providers": providers,
-            "models": filtered_models,
-            "model_thinking_levels": model_thinking_levels,
-            "thinking_levels": ordered_thinking,
-            "scoped": bool(enabled_patterns),
-        }
-        with _MODELS_CACHE_LOCK:
-            set_srv_attr("_MODELS_CACHE", (now, cache_sig, catalog))
+        if stale_catalog is not None:
+            # Stale-while-revalidate when config signature is unchanged
+            srv_attr("_snapshot_future", _snapshot_future)(
+                ("models-catalog", cache_sig),
+                lambda: _fetch_models_catalog(agent_dir, cache_sig),
+                0,
+                background=True,
+            )
+            catalog = stale_catalog
+        else:
+            # Coalesce concurrent misses synchronously via _snapshot_future
+            catalog = srv_attr("_snapshot_future", _snapshot_future)(
+                ("models-catalog", cache_sig),
+                lambda: _fetch_models_catalog(agent_dir, cache_sig),
+                0,
+            ).result()
 
     pipeline_mode = _normalize_pipeline_mode(pipeline)
     if pipeline_mode == "persistence":
@@ -549,7 +670,7 @@ def list_available_models(project_dir: Path, *, pipeline: str = "standard") -> d
     else:
         builtin_defaults = get_builtin_role_defaults(project_dir)
         saved_defaults = load_user_default_models()
-        defaults = get_role_defaults(project_dir)
+        defaults = _merge_role_defaults(builtin_defaults, saved_defaults)
         defaults_path = str(default_models_config_path())
 
     providers_out: dict[str, list[str]] = {k: list(v) for k, v in catalog["providers"].items()}

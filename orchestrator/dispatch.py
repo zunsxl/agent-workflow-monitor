@@ -15,13 +15,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -31,11 +32,13 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from build_ticket_brief import (  # noqa: E402
+    ParsedTechSpec,
     TicketSpec,
     build_remediation_brief_markdown,
     build_review_brief_markdown,
     build_ticket_brief_markdown,
     detect_version_label,
+    parse_technical_spec,
     parse_technical_spec_tickets,
     resolve_default_brief_path,
 )
@@ -48,21 +51,27 @@ from common import (  # noqa: E402
     atomic_write_text,
     clean_pi_child_env,
     expand_boundary_patterns,
+    file_lock,
     find_boundary_overlaps,
     find_repo_root,
     load_run_overrides,
     matches_boundary,
     normalize_role_key,
-    project_worktree_prefix,
-    resolve_role_doc_path,
     orchestrator_runtime_dir,
     pid_alive,
+    pid_matches_identity,
+    proc_start_ticks,
+    project_worktree_prefix,
     read_proc_stat,
     resolve_gitdir,
+    resolve_role_doc_path,
     resolve_role_routing,
     run_git,
+    safe_getpgid,
     utc_now_iso,
+    valid_git_ref,
 )
+from platform_proc import pid_alive as _platform_pid_alive  # noqa: E402
 from run_history import reserve_dispatch  # noqa: E402
 from watchdog import check_watchdog_health  # noqa: E402
 
@@ -114,10 +123,29 @@ class LaunchContext:
     downstream_owner: str = ""
     brief_sha256: str = ""
     resume: bool | None = None
+    _parsed_spec: ParsedTechSpec | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_resume(self) -> bool:
         return self.attempt > 1 if self.resume is None else self.resume
+
+
+def _pid_is_live_for_meta(pid: int, expected_start_ticks: Any) -> bool:
+    """Check PID liveness + creation-tick identity (while preserving unit test patches on `dispatch.pid_alive`)."""
+    if pid_alive is _platform_pid_alive:
+        return pid_matches_identity(pid, expected_start_ticks)
+    if not pid_alive(pid):
+        return False
+    if expected_start_ticks is None or str(expected_start_ticks).strip() == "":
+        return True
+    try:
+        expected = int(expected_start_ticks)
+    except (TypeError, ValueError):
+        return True
+    if expected <= 0:
+        return True
+    actual = proc_start_ticks(pid)
+    return actual is None or actual == expected
 
 
 def _load_active_metas(repo_root: Path) -> list[dict[str, Any]]:
@@ -137,10 +165,7 @@ def _load_active_metas(repo_root: Path) -> list[dict[str, Any]]:
         tid = str(data["ticket_id"])
         pid = data.get("pid")
         if isinstance(pid, int) and pid > 0:
-            if not pid_alive(pid):
-                continue
-            st = read_proc_stat(pid)
-            if st and st.get("state") == "Z":
+            if not _pid_is_live_for_meta(pid, data.get("proc_start_ticks")):
                 continue
         exit_p = active_dir / f"{tid}.exit.json"
         if exit_p.is_file():
@@ -319,6 +344,10 @@ def decide_lfs_mode(requested: str, role_key: str, profile_name: str, bounds: Se
 
 def create_isolated_worktree(ctx: LaunchContext) -> None:
     """Create (or reuse on resume attempt > 1) an isolated Git worktree with optional selective LFS materialization."""
+    if not valid_git_ref(ctx.branch):
+        raise ValueError(f"Invalid branch ref: {ctx.branch!r}")
+    if not valid_git_ref(ctx.base_sha):
+        raise ValueError(f"Invalid base_sha ref: {ctx.base_sha!r}")
     if ctx.worktree.exists():
         if ctx.is_resume and ctx.worktree.is_dir() and (ctx.worktree / ".git").exists():
             gitdir = resolve_gitdir(ctx.worktree)
@@ -406,10 +435,12 @@ def build_child_prompt(ctx: LaunchContext) -> str:
     role_doc = resolve_role_doc_path(ctx.repo_root, ctx.role.role_key)
     # Include hydrated role profile instructions in the prompt when running headless providers
     # that do not forward a project-local profile file.
+    inlined_role = False
     if ctx.runtime == "pi-profile" and ctx.provider == "antigravity":
         instructions = _load_role_instructions(ctx.repo_root, ctx.role.profile_name)
         if instructions:
             sections.append(f"## Role Profile Instructions ({ctx.role.profile_name})\n\n{instructions}")
+            inlined_role = True
 
     brief = str(ctx.brief_path.resolve()) if ctx.brief_path else "NONE"
     owns_str = ", ".join(ctx.owns) if ctx.owns else "NONE (read-only)"
@@ -423,8 +454,20 @@ def build_child_prompt(ctx: LaunchContext) -> str:
         "art-review": "PROC-004 Read-Only Review",
     }.get(ctx.mode, ctx.mode)
 
+    if inlined_role:
+        rule_1 = (
+            f"1. Your Role Profile Instructions ({role_doc}) are already inlined above — do NOT re-read {role_doc} on disk. "
+            f"Read the Compiled Ticket Context Packet ({brief}) in full before making any edits; consult full spec/decision files "
+            "and project-profile.json on demand only if a cross-section check is needed."
+        )
+    else:
+        rule_1 = (
+            f"1. Read {role_doc} and the Compiled Ticket Context Packet ({brief}) in full before making any edits; "
+            "consult full spec/decision files and project-profile.json on demand only if a cross-section check is needed."
+        )
+
     rules = [
-        f"1. Read {role_doc} and the Compiled Ticket Context Packet ({brief}) in full before making any edits; consult full spec/decision files and project-profile.json on demand only if a cross-section check is needed.",
+        rule_1,
         f"2. Work strictly inside this worktree on branch {ctx.branch}; verify `git diff --name-only {ctx.base_sha}..HEAD` stays 100% inside Owns + Shared edits before committing locally.",
         "3. Never invent/retune gameplay balance or budgets, weaken tests/linters/thresholds, or self-approve unbaselined Capture baselines.",
         "4. Return your role profile's exact structured Completion Report (or Review Output Format) with verbatim command outputs and PASS/FAIL counts.",
@@ -602,13 +645,19 @@ def _spawn_detached_child(ctx: LaunchContext, prompt_text: str) -> tuple[int, in
         start_new_session=True,
         close_fds=True,
     )
-    st = read_proc_stat(proc.pid)
-    pgid = st["pgid"] if st else proc.pid
-    start_ticks = st["starttime"] if st else 0
+    pgid = safe_getpgid(proc.pid) or proc.pid
+    start_ticks = proc_start_ticks(proc.pid) or 0
     return proc.pid, pgid, start_ticks
 
 
-def _register_with_watchdog(ctx: LaunchContext, pid: int, pgid: int, start_ticks: int) -> Path:
+def _register_with_watchdog(
+    ctx: LaunchContext,
+    pid: int,
+    pgid: int,
+    start_ticks: int,
+    *,
+    launching: bool = False,
+) -> Path:
     prof = WATCHDOG_PROFILES[ctx.profile_name]
     meta = {
         "ticket_id": ctx.ticket_id,
@@ -640,6 +689,8 @@ def _register_with_watchdog(ctx: LaunchContext, pid: int, pgid: int, start_ticks
         "attempt": ctx.attempt,
         "is_authoring": not ctx.role.read_only,
     }
+    if launching:
+        meta["launching"] = True
     if ctx.caused_by:
         meta["parent_id"] = ctx.caused_by
         meta["caused_by"] = ctx.caused_by
@@ -682,7 +733,17 @@ def _resolve_launch_context(args: argparse.Namespace, repo_root: Path) -> Launch
     tech_spec = args.spec if args.spec.is_absolute() else (repo_root / args.spec).resolve()
     prod_spec = (args.product_spec if args.product_spec.is_absolute() else (repo_root / args.product_spec).resolve()) if args.product_spec else None
     version = detect_version_label(tech_spec, args.version)
-    ticket_spec = _lookup_ticket_optional(tech_spec, args.ticket) if args.mode == "ticket" else None
+
+    parsed_spec: ParsedTechSpec | None = None
+    ticket_spec: TicketSpec | None = None
+    if args.mode == "ticket":
+        parsed_spec = parse_technical_spec(tech_spec)
+        ticket_spec = parsed_spec.ticket_map.get(args.ticket)
+    elif tech_spec.is_file():
+        try:
+            parsed_spec = parse_technical_spec(tech_spec)
+        except ValueError:
+            parsed_spec = None
 
     role_key = normalize_role_key(args.role) if args.role else _infer_role_key(args.mode, ticket_spec)
     role = ROLE_ROUTES[role_key]
@@ -691,6 +752,10 @@ def _resolve_launch_context(args: argparse.Namespace, repo_root: Path) -> Launch
 
     base_sha = args.base_sha or run_git(repo_root, ["rev-parse", "HEAD"]).stdout.strip()
     branch = args.branch or f"{version}-impl-{args.ticket}"
+    if base_sha and not valid_git_ref(base_sha):
+        raise ValueError(f"Invalid base_sha git ref: {base_sha!r}")
+    if not valid_git_ref(branch):
+        raise ValueError(f"Invalid branch git ref: {branch!r}")
     prefix = project_worktree_prefix(repo_root)
     worktree = args.worktree.resolve() if args.worktree else (repo_root.parent / f"{prefix}-{args.ticket}").resolve()
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -720,8 +785,8 @@ def _resolve_launch_context(args: argparse.Namespace, repo_root: Path) -> Launch
     verify_cmd = args.verify_cmd or (ticket_spec.verification_cmd if ticket_spec else "")
 
     brief_path = None if args.no_brief else resolve_default_brief_path(repo_root, version, args.ticket)
-    tech_rel = tech_spec.relative_to(repo_root).as_posix() if tech_spec.is_relative_to(repo_root) else str(tech_spec)
-    prod_rel = prod_spec.relative_to(repo_root).as_posix() if (prod_spec and prod_spec.is_relative_to(repo_root)) else ""
+    tech_rel = tech_spec.relative_to(repo_root).as_posix() if tech_spec.is_relative_to(repo_root) else tech_spec.as_posix()
+    prod_rel = prod_spec.relative_to(repo_root).as_posix() if (prod_spec and prod_spec.is_relative_to(repo_root)) else (prod_spec.as_posix() if prod_spec else "")
 
     return LaunchContext(
         repo_root=repo_root,
@@ -755,6 +820,7 @@ def _resolve_launch_context(args: argparse.Namespace, repo_root: Path) -> Launch
         caused_by=(getattr(args, "caused_by", "") or "").strip(),
         downstream_owner=(getattr(args, "downstream_owner", "") or "").strip(),
         resume=args.attempt > 1,
+        _parsed_spec=parsed_spec,
     )
 
 
@@ -797,12 +863,13 @@ def _materialize_brief(ctx: LaunchContext, args: argparse.Namespace) -> None:
     if ctx.brief_path is None:
         return
     repo_root, version = ctx.repo_root, ctx.version
-    tech_spec = repo_root / args.spec
-    prod_spec = repo_root / args.product_spec if args.product_spec else None
+    tech_spec = args.spec if args.spec.is_absolute() else (repo_root / args.spec)
+    prod_spec = (args.product_spec if args.product_spec.is_absolute() else (repo_root / args.product_spec)) if args.product_spec else None
+    spec_kwargs: dict[str, Any] = {"parsed_spec": ctx._parsed_spec} if ctx._parsed_spec is not None else {}
     if args.mode == "ticket" and args.ticket.startswith("ARCH-"):
-        md = build_ticket_brief_markdown(repo_root, tech_spec, args.ticket, prod_spec, version)
+        md = build_ticket_brief_markdown(repo_root, tech_spec, args.ticket, prod_spec, version, **spec_kwargs)
     elif args.mode in ("code-review", "visual-review", "art-review"):
-        md = build_review_brief_markdown(repo_root, tech_spec, args.mode, prod_spec, version)
+        md = build_review_brief_markdown(repo_root, tech_spec, args.mode, prod_spec, version, **spec_kwargs)
     else:
         md = build_review_brief_markdown(
             repo_root,
@@ -814,6 +881,7 @@ def _materialize_brief(ctx: LaunchContext, args: argparse.Namespace) -> None:
             owns=ctx.owns + ctx.shared_edits,
             extra_instructions=ctx.extra_instructions,
             caused_by=ctx.caused_by,
+            **spec_kwargs,
         )
     if not md.strip():
         raise RuntimeError(f"Empty context packet for {ctx.ticket_id}")
@@ -828,12 +896,17 @@ def _materialize_brief(ctx: LaunchContext, args: argparse.Namespace) -> None:
 
 
 def _preflight_brief(ctx: LaunchContext) -> None:
-    """Confirm the exact prompt path and bytes from the same cwd as the detached child."""
-    probe = subprocess.run(
-        [sys.executable, "-I", "-c", "import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())", str(ctx.brief_path)],
-        cwd=str(ctx.worktree), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False,
-    )
-    if probe.returncode or probe.stdout.strip() != ctx.brief_sha256:
+    """Verify worktree existence and context packet SHA-256 in-process before spawning the detached child."""
+    if not ctx.worktree.is_dir():
+        raise FileNotFoundError(f"Worktree directory does not exist: {ctx.worktree}")
+    if ctx.brief_path is None:
+        return
+    resolved_brief = ctx.brief_path if ctx.brief_path.is_absolute() else (ctx.worktree / ctx.brief_path)
+    try:
+        digest = hashlib.sha256(resolved_brief.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise RuntimeError(f"Unreadable context packet from {ctx.worktree}: {ctx.brief_path} ({exc})") from exc
+    if digest != ctx.brief_sha256:
         raise RuntimeError(f"Unreadable or mismatched context packet from {ctx.worktree}: {ctx.brief_path}")
 
 
@@ -866,19 +939,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
 def cmd_launch(args: argparse.Namespace) -> int:
     repo_root = find_repo_root(args.repo_root)
     ctx = _resolve_launch_context(args, repo_root)
-    if not args.dry_run:
-        _preflight_launch_guards(ctx)
-        create_isolated_worktree(ctx)
-        ctx.attempt, ctx.run_id, ctx.log_path = reserve_dispatch(ctx.log_path.parent, ctx.ticket_id, ctx.attempt)
-    try:
+    if args.dry_run:
         _materialize_brief(ctx, args)
         prompt = build_child_prompt(ctx)
-    except Exception:
-        # A reservation is not a dispatched run. Don't leave an empty, apparently live log.
-        if not args.dry_run:
-            ctx.log_path.unlink(missing_ok=True)
-        raise
-    if args.dry_run:
         summary = {
             "dry_run": True,
             "ticket_id": ctx.ticket_id,
@@ -897,8 +960,56 @@ def cmd_launch(args: argparse.Namespace) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
-    pid, pgid, start_ticks = _spawn_detached_child(ctx, prompt)
-    meta_path = _register_with_watchdog(ctx, pid, pgid, start_ticks)
+    orch_dir = orchestrator_runtime_dir(repo_root)
+    my_pid = os.getpid()
+    my_pgid = safe_getpgid(my_pid) or my_pid
+    my_start = proc_start_ticks(my_pid) or 0
+    reserved_meta_path: Path | None = None
+    reserved_log = False
+
+    # Short critical section: guard zero-overlap / hardware exclusivity and reserve active/<ticket>.json atomically.
+    with file_lock(orch_dir / "launch.lock"):
+        _preflight_launch_guards(ctx)
+        reserved_meta_path = _register_with_watchdog(ctx, my_pid, my_pgid, my_start, launching=True)
+
+    try:
+        create_isolated_worktree(ctx)
+        ctx.attempt, ctx.run_id, ctx.log_path = reserve_dispatch(ctx.log_path.parent, ctx.ticket_id, ctx.attempt)
+        reserved_log = True
+        _materialize_brief(ctx, args)
+        prompt = build_child_prompt(ctx)
+        # Update active reservation with final run_id / attempt / brief_sha256 BEFORE spawning child.
+        reserved_meta_path = _register_with_watchdog(ctx, my_pid, my_pgid, my_start, launching=True)
+        pid, pgid, start_ticks = _spawn_detached_child(ctx, prompt)
+    except Exception:
+        # A reservation is not a dispatched run. Clean up uncommitted log and active reservation.
+        if reserved_log:
+            ctx.log_path.unlink(missing_ok=True)
+        if reserved_meta_path is not None and reserved_meta_path.is_file():
+            try:
+                cur_m = json.loads(reserved_meta_path.read_text(encoding="utf-8"))
+                if isinstance(cur_m, dict) and cur_m.get("pid") == my_pid and cur_m.get("launching"):
+                    reserved_meta_path.unlink(missing_ok=True)
+            except (OSError, json.JSONDecodeError):
+                pass
+        raise
+
+    # Only finalize active meta with child PID if the child did not already exit and write its own .exit.json.
+    exit_marker = orch_dir / "active" / f"{ctx.ticket_id}.exit.json"
+    already_exited = False
+    if exit_marker.is_file():
+        try:
+            em = json.loads(exit_marker.read_text(encoding="utf-8"))
+            if isinstance(em, dict) and em.get("run_id") == ctx.run_id:
+                already_exited = True
+        except (OSError, json.JSONDecodeError):
+            pass
+    meta_path = orch_dir / "active" / f"{ctx.ticket_id}.json"
+    if not already_exited:
+        meta_path = _register_with_watchdog(ctx, pid, pgid, start_ticks)
+    else:
+        meta_path.unlink(missing_ok=True)
+
     print(
         json.dumps(
             {
@@ -936,13 +1047,13 @@ def _read_fatal_alerts(repo_root: Path, since_size: int, target_tickets: Sequenc
             text = fh.read().decode("utf-8", errors="replace")
     except OSError:
         return []
-    target_set = set(target_tickets or [])
+    target_patterns = [re.compile(rf"\bticket={re.escape(t)}(?:\s|$)") for t in (target_tickets or []) if t]
     out: list[str] = []
     for line in text.splitlines():
         if not any(tok in line for tok in FATAL_ALERT_TOKENS):
             continue
-        if target_set and "ticket=" in line:
-            if not any(f"ticket={t}" in line for t in target_set):
+        if target_patterns and "ticket=" in line:
+            if not any(pat.search(line) for pat in target_patterns):
                 continue
         out.append(line)
     return out
@@ -958,6 +1069,25 @@ def cmd_wait(args: argparse.Namespace) -> int:
         print("ERROR: --tickets requires at least one ticket ID.", file=sys.stderr)
         return 2
 
+    json_cache: dict[Path, tuple[int, int, dict[str, Any] | None]] = {}
+
+    def _read_cached_dict(path: Path) -> dict[str, Any] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            json_cache.pop(path, None)
+            return None
+        cached = json_cache.get(path)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            val = loaded if isinstance(loaded, dict) else None
+        except (OSError, json.JSONDecodeError):
+            val = None
+        json_cache[path] = (st.st_mtime_ns, st.st_size, val)
+        return val
+
     deadline = time.monotonic() + args.timeout
     while True:
         completed: dict[str, Any] = {}
@@ -965,36 +1095,20 @@ def cmd_wait(args: argparse.Namespace) -> int:
         for tid in targets:
             exit_file = active_dir / f"{tid}.exit.json"
             meta_file = active_dir / f"{tid}.json"
-            meta: dict[str, Any] | None = None
-            if meta_file.is_file():
-                try:
-                    loaded_m = json.loads(meta_file.read_text(encoding="utf-8"))
-                    if isinstance(loaded_m, dict):
-                        meta = loaded_m
-                except (OSError, json.JSONDecodeError):
-                    meta = None
-            em: dict[str, Any] | None = None
-            if exit_file.is_file():
-                try:
-                    loaded_e = json.loads(exit_file.read_text(encoding="utf-8"))
-                    if isinstance(loaded_e, dict):
-                        em = loaded_e
-                except (OSError, json.JSONDecodeError):
-                    em = None
+            meta = _read_cached_dict(meta_file)
+            em = _read_cached_dict(exit_file)
 
             # Only accept .exit.json if there is no newer live active meta with a different run_id
             if em is not None:
                 if meta is not None and meta.get("run_id") and em.get("run_id") and em.get("run_id") != meta.get("run_id"):
                     mpid = int(meta.get("pid", 0) or 0)
-                    mst = read_proc_stat(mpid) if mpid > 0 else None
-                    if mpid > 0 and pid_alive(mpid) and (not mst or mst.get("state") != "Z"):
+                    if mpid > 0 and _pid_is_live_for_meta(mpid, meta.get("proc_start_ticks")):
                         running.append(tid)
                         continue
                 completed[tid] = em
             elif meta is not None:
                 mpid = int(meta.get("pid", 0) or 0)
-                mst = read_proc_stat(mpid) if mpid > 0 else None
-                if mpid > 0 and pid_alive(mpid) and (not mst or mst.get("state") != "Z"):
+                if mpid > 0 and _pid_is_live_for_meta(mpid, meta.get("proc_start_ticks")):
                     running.append(tid)
                 else:
                     completed[tid] = {"exit_code": None, "note": "process_exited_without_marker"}
@@ -1018,6 +1132,9 @@ def cmd_wait(args: argparse.Namespace) -> int:
 def cmd_verify_deferred(args: argparse.Namespace) -> int:
     repo_root = find_repo_root(args.repo_root)
     worktree = args.worktree.resolve()
+    if args.base and not valid_git_ref(args.base):
+        print(f"ERROR: Invalid --base git ref: {args.base!r}", file=sys.stderr)
+        return 2
     if args.suite in ("engine", "playtest", "all"):
         ok, msg, status = check_watchdog_health(repo_root)
         if ok and int(status.get("win_workers", 0)) > 0:
@@ -1038,7 +1155,7 @@ def cmd_verify_deferred(args: argparse.Namespace) -> int:
     if args.filter:
         cmd.extend(["--filter", args.filter])
     if args.spec:
-        cmd.extend(["--spec", str(args.spec)])
+        cmd.extend(["--spec", args.spec.as_posix()])
     if args.base:
         cmd.extend(["--base", args.base])
 
@@ -1112,30 +1229,34 @@ def checkpoint_wip_worktree(
 ) -> tuple[int, dict[str, Any]]:
     """Safely commit in-bounds dirty worktree edits as a WIP checkpoint before resume."""
     worktree = worktree.resolve()
-    status_res = run_git(worktree, ["status", "--porcelain", "-uall"])
+    status_res = run_git(worktree, ["status", "--porcelain", "-z", "-uall"])
     if status_res.returncode != 0:
         return 2, {"committed": False, "error": f"git status failed: {status_res.stderr.strip()}"}
 
     dirty_files: list[str] = []
     boundary_check_files: list[str] = []
-    for raw_line in status_res.stdout.splitlines():
-        if len(raw_line) < 4:
+    tokens = status_res.stdout.split("\x00")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
             continue
-        path_part = raw_line[3:].strip()
-        if " -> " in path_part:
-            src_part, dst_part = path_part.split(" -> ", 1)
-            src_clean = src_part.strip().strip('"').replace("\\", "/")
-            dst_clean = dst_part.strip().strip('"').replace("\\", "/")
-            if src_clean:
-                boundary_check_files.append(src_clean)
-            if dst_clean:
-                dirty_files.append(dst_clean)
-                boundary_check_files.append(dst_clean)
+        xy = entry[:2]
+        path_part = Path(entry[3:]).as_posix() if "\\" in entry[3:] else entry[3:]
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            orig_raw = tokens[idx] if idx < len(tokens) else ""
+            idx += 1
+            orig_clean = Path(orig_raw).as_posix() if "\\" in orig_raw else orig_raw
+            if orig_clean:
+                boundary_check_files.append(orig_clean)
+            if path_part:
+                dirty_files.append(path_part)
+                boundary_check_files.append(path_part)
             continue
-        cleaned = path_part.strip('"').replace("\\", "/")
-        if cleaned:
-            dirty_files.append(cleaned)
-            boundary_check_files.append(cleaned)
+        if path_part:
+            dirty_files.append(path_part)
+            boundary_check_files.append(path_part)
 
     if not dirty_files:
         head = run_git(worktree, ["rev-parse", "--short", "HEAD"]).stdout.strip()

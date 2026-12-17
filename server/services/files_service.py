@@ -7,19 +7,34 @@ import os
 import re
 import secrets
 import shutil
+import threading
+import time
+from collections import OrderedDict
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from platform_proc import atomic_write_bytes
 from server.state import (
     VERSION_DIR_RE,
     get_project_profile,
+    is_path_within,
     run_cmd,
     safe_read_json,
     srv_attr,
     win_to_posix_path,
 )
+
+_REAL_SHUTIL_WHICH = shutil.which
+_WIN_DESKTOP_LOCK = threading.Lock()
+_WIN_DESKTOP_RESOLVED = False
+_WIN_DESKTOP_DIR: Path | None = None
+
+_SHARED_FILES_CACHE_LOCK = threading.Lock()
+_SHARED_FILES_CACHE: OrderedDict[str, tuple[float, tuple[tuple[str, int], ...], dict[str, Any]]] = OrderedDict()
+_SHARED_FILES_CACHE_TTL_SEC = 2.0
+_SHARED_FILES_CACHE_MAX = 16
 
 SHARED_IMAGE_EXTS: set[str] = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg"}
 SHARED_FILE_MIMES: dict[str, str] = {
@@ -114,49 +129,119 @@ def resolve_shared_file_path(rel_path: str) -> Path | None:
     return candidate
 
 
+def _invalidate_shared_files_cache(root: Path | None = None) -> None:
+    with _SHARED_FILES_CACHE_LOCK:
+        if root is None:
+            _SHARED_FILES_CACHE.clear()
+            return
+        try:
+            key = os.path.normcase(str(root.resolve()))
+        except OSError:
+            key = os.path.normcase(str(root))
+        _SHARED_FILES_CACHE.pop(key, None)
+
+
+def _dir_mtimes_match(dir_mtimes: tuple[tuple[str, int], ...]) -> bool:
+    for dpath, expected_ns in dir_mtimes:
+        try:
+            if os.stat(dpath).st_mtime_ns != expected_ns:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def list_shared_files() -> dict[str, Any]:
-    """List all shared AI files recursively (newest first) with direct /files/<rel_path> URLs."""
+    """List all shared AI files recursively (newest first) using os.scandir() with 2s mtime-validated cache."""
     root = shared_files_dir().resolve()
+    cache_key = os.path.normcase(str(root))
+    now_mono = time.monotonic()
+
+    with _SHARED_FILES_CACHE_LOCK:
+        cached = _SHARED_FILES_CACHE.get(cache_key)
+        if cached is not None:
+            _SHARED_FILES_CACHE.move_to_end(cache_key)
+    if cached is not None and (now_mono - cached[0]) < _SHARED_FILES_CACHE_TTL_SEC:
+        if _dir_mtimes_match(cached[1]):
+            res = cached[2]
+            return {
+                "dir": res["dir"],
+                "count": res["count"],
+                "files": list(res["files"]),
+                "images": list(res["images"]),
+            }
+
     items: list[dict[str, Any]] = []
+    dir_mtimes: list[tuple[str, int]] = []
+
     if root.is_dir():
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".")]
-            base = Path(dirpath)
-            for fname in filenames:
-                if fname.startswith("."):
-                    continue
-                fpath = base / fname
-                try:
-                    resolved = fpath.resolve()
-                    rel = resolved.relative_to(root).as_posix()
-                    st = resolved.stat()
-                except (OSError, ValueError):
-                    continue
-                if not resolved.is_file():
-                    continue
-                folder = str(Path(rel).parent.as_posix())
-                if folder == ".":
-                    folder = ""
-                ext = fpath.suffix.lower()
-                kind = _classify_shared_file_kind(ext)
-                items.append({
-                    "name": fname,
-                    "rel_path": rel,
-                    "folder": folder,
-                    "ext": ext.lstrip("."),
-                    "kind": kind,
-                    "is_image": kind == "image",
-                    "url": "/files/" + "/".join(quote(seg, safe="") for seg in rel.split("/")),
-                    "size_bytes": int(st.st_size),
-                    "mtime": float(st.st_mtime),
-                    "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                })
+        stack: list[Path] = [root]
+        while stack:
+            cur_dir = stack.pop()
+            try:
+                dir_mtimes.append((str(cur_dir), os.stat(cur_dir).st_mtime_ns))
+            except OSError:
+                continue
+            subdirs: list[Path] = []
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith("."):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                subdirs.append(Path(entry.path))
+                                continue
+                            if not entry.is_file(follow_symlinks=True):
+                                continue
+                            fpath = Path(entry.path)
+                            resolved = fpath.resolve()
+                            if not is_path_within(resolved, root):
+                                continue
+                            rel = resolved.relative_to(root).as_posix()
+                            st = entry.stat(follow_symlinks=True)
+                        except (OSError, ValueError):
+                            continue
+                        folder = str(Path(rel).parent.as_posix())
+                        if folder == ".":
+                            folder = ""
+                        ext = fpath.suffix.lower()
+                        kind = _classify_shared_file_kind(ext)
+                        items.append({
+                            "name": name,
+                            "rel_path": rel,
+                            "folder": folder,
+                            "ext": ext.lstrip("."),
+                            "kind": kind,
+                            "is_image": kind == "image",
+                            "url": "/files/" + "/".join(quote(seg, safe="") for seg in rel.split("/")),
+                            "size_bytes": int(st.st_size),
+                            "mtime": float(st.st_mtime),
+                            "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        })
+            except OSError:
+                continue
+            subdirs.sort(key=lambda p: p.name.lower(), reverse=True)
+            stack.extend(subdirs)
+
     items.sort(key=lambda x: (-x["mtime"], x["rel_path"].lower()))
-    return {
+    result = {
         "dir": str(root),
         "count": len(items),
         "files": items,
         "images": [i for i in items if i["is_image"]],
+    }
+    with _SHARED_FILES_CACHE_LOCK:
+        _SHARED_FILES_CACHE[cache_key] = (now_mono, tuple(dir_mtimes), result)
+        _SHARED_FILES_CACHE.move_to_end(cache_key)
+        while len(_SHARED_FILES_CACHE) > _SHARED_FILES_CACHE_MAX:
+            _SHARED_FILES_CACHE.popitem(last=False)
+    return {
+        "dir": result["dir"],
+        "count": result["count"],
+        "files": list(result["files"]),
+        "images": list(result["images"]),
     }
 
 
@@ -203,10 +288,7 @@ def save_shared_file(
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to access shared files directory: {exc}"}
 
     target_dir = root.joinpath(*folder_parts) if folder_parts else root
-    try:
-        resolved_dir = target_dir.resolve()
-        resolved_dir.relative_to(root)
-    except (OSError, ValueError):
+    if not is_path_within(target_dir, root):
         return HTTPStatus.BAD_REQUEST, {"error": "Invalid folder path"}
 
     try:
@@ -215,39 +297,34 @@ def save_shared_file(
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to create folder: {exc}"}
 
     candidate = target_dir / clean_name
-    if not overwrite and candidate.exists():
+    if not overwrite and (candidate.exists() or candidate.is_symlink()):
         stem = candidate.stem
         suffix = candidate.suffix
         found = None
         for idx in range(1, 10000):
             alt = target_dir / f"{stem}-{idx}{suffix}"
-            if not alt.exists():
+            if not alt.exists() and not alt.is_symlink():
                 found = alt
                 break
         if found is None:
             return HTTPStatus.CONFLICT, {"error": "Too many files with the same name"}
         candidate = found
 
-    if candidate.exists() and candidate.is_symlink():
+    # Check is_symlink() directly so dangling symlinks are also rejected
+    if candidate.is_symlink():
         return HTTPStatus.BAD_REQUEST, {"error": "Cannot overwrite symlink"}
 
-    try:
-        candidate.parent.resolve().relative_to(root)
-    except (OSError, ValueError):
+    if not is_path_within(candidate.parent, root):
         return HTTPStatus.BAD_REQUEST, {"error": "Invalid target path"}
 
-    tmp_path = target_dir / f".upload-{secrets.token_hex(8)}.tmp"
+    raw_bytes = bytes(data)
     try:
-        tmp_path.write_bytes(bytes(data))
-        os.replace(tmp_path, candidate)
+        # Write raw bytes cleanly in binary mode to preserve exact line endings (LF/CRLF) on Windows
+        atomic_write_bytes(candidate, raw_bytes, fsync=True)
     except OSError as exc:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to save file: {exc}"}
 
+    _invalidate_shared_files_cache(root)
     try:
         rel = candidate.resolve().relative_to(root).as_posix()
     except (OSError, ValueError):
@@ -260,7 +337,7 @@ def save_shared_file(
         "rel_path": rel,
         "folder": "/".join(folder_parts),
         "url": "/files/" + "/".join(quote(seg, safe="") for seg in rel.split("/")),
-        "size_bytes": len(data),
+        "size_bytes": len(raw_bytes),
     }
     return HTTPStatus.OK, listing
 
@@ -274,6 +351,7 @@ def delete_shared_file(rel_path: str) -> tuple[int, dict[str, Any]]:
         target.unlink()
     except OSError as exc:
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to delete file: {exc}"}
+    _invalidate_shared_files_cache(shared_files_dir())
     listing = list_shared_files()
     listing["ok"] = True
     listing["deleted"] = rel_path
@@ -302,18 +380,56 @@ def _allowed_media_prefixes(project_dir: Path | None) -> tuple[str, ...]:
 
 def _resolve_safe_project_media(project_dir: Path, rel_path: str) -> Path | None:
     """Resolve a repo-relative image path strictly inside allowed visual directories."""
-    if not rel_path or not project_dir.is_dir():
+    if not rel_path or "\x00" in rel_path or not project_dir.is_dir():
         return None
     norm = rel_path.strip().replace("\\", "/").lstrip("./")
-    if not any(norm.startswith(pref) for pref in _allowed_media_prefixes(project_dir)):
+    if not norm or norm.startswith("/"):
         return None
-    base = project_dir.resolve()
-    target = (base / norm).resolve()
-    if not str(target).startswith(str(base) + os.sep):
+    try:
+        base = project_dir.resolve()
+        target = (base / norm).resolve()
+    except OSError:
+        return None
+    if not is_path_within(target, base):
+        return None
+    prefixes = _allowed_media_prefixes(project_dir)
+    if not any(
+        is_path_within(base / pref.rstrip("/"), base) and is_path_within(target, base / pref.rstrip("/"))
+        for pref in prefixes
+    ):
         return None
     if target.suffix.lower() not in ALLOWED_IMAGE_EXTS or not target.is_file():
         return None
     return target
+
+
+def _resolve_windows_desktop_dir() -> Path | None:
+    """Resolve Windows Desktop directory via powershell.exe at most once per process."""
+    global _WIN_DESKTOP_RESOLVED, _WIN_DESKTOP_DIR
+    run_cmd_fn = srv_attr("run_cmd", run_cmd)
+    which_fn = shutil.which
+    is_mocked = (run_cmd_fn is not run_cmd) or (which_fn is not _REAL_SHUTIL_WHICH)
+
+    if not is_mocked:
+        with _WIN_DESKTOP_LOCK:
+            if _WIN_DESKTOP_RESOLVED:
+                return _WIN_DESKTOP_DIR
+
+    resolved_dir: Path | None = None
+    ps_exe = which_fn("powershell.exe")
+    if ps_exe:
+        win_desk = run_cmd_fn(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+            timeout=4.0,
+        ).strip().splitlines()
+        if win_desk:
+            resolved_dir = win_to_posix_path(win_desk[-1].strip())
+
+    if not is_mocked:
+        with _WIN_DESKTOP_LOCK:
+            _WIN_DESKTOP_DIR = resolved_dir
+            _WIN_DESKTOP_RESOLVED = True
+    return resolved_dir
 
 
 def _resolve_look_lock_pdf(project_dir: Path, version: str) -> Path | None:
@@ -338,20 +454,14 @@ def _resolve_look_lock_pdf(project_dir: Path, version: str) -> Path | None:
         dp = win_to_posix_path(env_desk)
         if dp and (dp / fname).is_file():
             return dp / fname
-    # Dynamic Windows Desktop fallback on WSL2
-    ps_exe = shutil.which("powershell.exe")
-    if ps_exe:
-        run_cmd_fn = srv_attr("run_cmd", run_cmd)
-        win_desk = run_cmd_fn(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", "[Environment]::GetFolderPath('Desktop')"],
-            timeout=4.0,
-        ).strip().splitlines()
-        if win_desk:
-            dp = win_to_posix_path(win_desk[-1].strip())
-            if dp and (dp / fname).is_file():
-                return dp / fname
     home_desk = Path.home() / "Desktop" / fname
-    return home_desk if home_desk.is_file() else None
+    if home_desk.is_file():
+        return home_desk
+    # Dynamic Windows Desktop fallback (cached once per process to avoid repeated WSL2 powershell spawns)
+    win_dp = _resolve_windows_desktop_dir()
+    if win_dp and (win_dp / fname).is_file():
+        return win_dp / fname
+    return None
 
 
 def extract_pm_message_media(

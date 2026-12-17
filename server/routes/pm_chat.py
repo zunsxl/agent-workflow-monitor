@@ -16,7 +16,10 @@ from server.services.pm_chat_service import (
 def handle_get(handler: Any, path: str, project_id: str | None) -> bool:
     if path != "/api/pm-chat":
         return False
-    proj, _ = handler.config.resolve_project(project_id)
+    proj, _, err_status, err_msg = handler._resolve_strict_project(project_id)
+    if proj is None:
+        handler.send_json({"error": err_msg}, status=err_status)
+        return True
     p_dir = Path(proj["path"]) if proj.get("path") else None
     o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
     handler.send_json(get_pm_chat_state(proj["id"], p_dir, o_dir))

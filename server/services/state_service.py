@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -39,10 +40,10 @@ from server.services.parsers_service import (
     parse_ticket_substeps,
 )
 from server.services.pipeline_service import (
-    _find_live_ps_stage_pid,
     _get_live_launched_pid,
     _is_runner_moved_past_stage,
     _meta_matches_version,
+    _parse_pipeline_cli_tokens,
     _stage_reset_id_set,
 )
 from server.services.projects_service import (
@@ -64,15 +65,192 @@ from server.state import (
     STATUS_WAIT_SEC,
     TICK_LOG_RE,
     WIP_COMMIT_RE,
+    _CACHE,
+    _CACHE_LOCK,
     _command_output,
     _snapshot_future,
+    immutable_git_cache_get,
+    immutable_git_cache_set,
+    is_path_within,
     parse_iso_utc,
     pid_alive,
     run_cmd,
     safe_read_json,
     safe_read_tail,
     srv_attr,
+    valid_git_ref,
 )
+
+_FULL_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+_STATE_DIR_SIGS: dict[tuple[Any, ...], tuple[str, int, int]] = {}
+
+
+def _dir_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _build_ps_stage_lookup(
+    project_dir: Path | None,
+    version: str,
+    live_procs: list[dict[str, Any]],
+) -> tuple[dict[str, list[int]], list[tuple[int, dict[str, str]]]]:
+    """Parse `live_processes_raw` ONCE per snapshot into `(stage_start_pids_by_stage, run_pids)`."""
+    stage_start_pids: dict[str, list[int]] = {}
+    run_pids: list[tuple[int, dict[str, str]]] = []
+    if not version or not live_procs:
+        return stage_start_pids, run_pids
+    repo_raw = str(project_dir) if project_dir is not None else ""
+    repo_resolved = ""
+    if project_dir is not None:
+        try:
+            repo_resolved = str(project_dir.resolve())
+        except OSError:
+            repo_resolved = repo_raw
+
+    for p in live_procs:
+        cmd = str(p.get("_full_cmd") or p.get("cmd") or "")
+        parsed = _parse_pipeline_cli_tokens(cmd)
+        if parsed is None:
+            continue
+        subcmd, flags, script_tok = parsed
+        if subcmd not in ("stage-start", "run"):
+            continue
+        if flags.get("--version") != version:
+            continue
+        if repo_raw and project_dir is not None:
+            flag_root = flags.get("--repo-root") or ""
+            matched_repo = False
+            if flag_root:
+                try:
+                    matched_repo = (flag_root == repo_raw) or (str(Path(flag_root).resolve()) == repo_resolved)
+                except OSError:
+                    matched_repo = flag_root == repo_raw
+            else:
+                try:
+                    matched_repo = is_path_within(Path(script_tok), project_dir)
+                except OSError:
+                    matched_repo = False
+            if not matched_repo:
+                continue
+
+        pid = p.get("pid")
+        if not (isinstance(pid, int) and pid > 0 and srv_attr("pid_alive", pid_alive)(pid)):
+            continue
+        if subcmd == "stage-start":
+            st_flag = flags.get("--stage") or ""
+            if st_flag:
+                stage_start_pids.setdefault(st_flag, []).append(pid)
+        elif subcmd == "run":
+            run_pids.append((pid, flags))
+    return stage_start_pids, run_pids
+
+
+def _index_briefs_dir(orch_dir: Path, version: str) -> tuple[dict[str, tuple[str, int]], list[str]]:
+    """Scan `orch_dir/<version>/briefs` ONCE per snapshot into `{filename: (rel_posix_path, size)}`."""
+    briefs_index: dict[str, tuple[str, int]] = {}
+    if not version:
+        return briefs_index, []
+    briefs_dir = orch_dir / version / "briefs"
+    if not briefs_dir.is_dir():
+        return briefs_index, []
+    try:
+        orch_resolved = orch_dir.resolve()
+    except OSError:
+        orch_resolved = orch_dir
+    try:
+        with os.scandir(briefs_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".md"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    rel = Path(entry.path).resolve().relative_to(orch_resolved).as_posix()
+                    briefs_index[name] = (rel, entry.stat().st_size)
+                except (OSError, ValueError):
+                    continue
+    except OSError:
+        pass
+    return briefs_index, sorted(briefs_index.keys())
+
+
+def _reconcile_failed_review_md(stage_id: str, md: dict[str, Any]) -> None:
+    """Update review substep statuses in-place when verdict validation flips `completed` -> `failed`."""
+    substeps = md.get("substeps") or []
+    metrics = md.get("metrics") or []
+    if stage_id == "STAGE1-GATES":
+        parsed_codes = {
+            str(g.get("key") or "").lower()
+            for g in (md.get("gates") or [])
+            if isinstance(g, dict) and g.get("key")
+        }
+        for s in substeps:
+            if isinstance(s, dict):
+                code = str(s.get("id") or "").removeprefix("gate-")
+                if code not in parsed_codes:
+                    s["status"] = "pending"
+                    s["detail"] = "Pending"
+    elif stage_id == "REVIEW-DESIGN":
+        by_s = {s.get("id"): s for s in substeps if isinstance(s, dict)}
+        rev_doc = by_s.get("review-doc")
+        boards = by_s.get("boards")
+        if boards and rev_doc and rev_doc.get("detail") in ("visual-review.md", "FAIL"):
+            boards["status"] = "pending"
+    elif stage_id == "REVIEW-ART":
+        by_s = {s.get("id"): s for s in substeps if isinstance(s, dict)}
+        prov = by_s.get("provenance")
+        like = by_s.get("likeness")
+        verdict_val = str(metrics[0].get("value") or "") if metrics and isinstance(metrics[0], dict) else ""
+        if prov and verdict_val != "PASS":
+            prov["status"] = "failed" if (like and like.get("status") == "failed") else "pending"
+        if metrics and isinstance(metrics[0], dict) and metrics[0].get("value") == "COMPLETED":
+            metrics[0]["value"] = "FAILED"
+    elif stage_id == "CODE-REVIEW":
+        has_gates = bool(md.get("gates"))
+        for s in substeps:
+            if not isinstance(s, dict):
+                continue
+            sid_s = s.get("id")
+            if sid_s in ("diff", "verdict"):
+                s["status"] = "failed"
+            elif sid_s == "gates" and not has_gates:
+                s["status"] = "pending"
+                s["detail"] = "CQ · RC · SP"
+        if metrics and isinstance(metrics[0], dict) and metrics[0].get("value") == "COMPLETED":
+            metrics[0]["value"] = "FAILED"
+
+
+def _copy_state_response(
+    payload: dict[str, Any],
+    projects_list: list[dict[str, Any]],
+    project_name_override: str | None,
+    github_url: str,
+) -> dict[str, Any]:
+    """Return a mutation-safe shallow copy of a cached snapshot with caller-specific cosmetic fields applied."""
+    out = dict(payload)
+    out["projects"] = projects_list
+    if isinstance(payload.get("project"), dict):
+        proj_copy = dict(payload["project"])
+        if project_name_override:
+            proj_copy["name"] = project_name_override
+            gh_s = str(proj_copy.get("github_slug") or "")
+            proj_copy["display_name"] = gh_s or project_name_override
+        if github_url:
+            proj_copy["github_url"] = github_url
+        out["project"] = proj_copy
+    if isinstance(payload.get("summary"), dict):
+        out["summary"] = dict(payload["summary"])
+    if isinstance(payload.get("nodes"), list):
+        out["nodes"] = [dict(n) if isinstance(n, dict) else n for n in payload["nodes"]]
+    if isinstance(payload.get("edges"), list):
+        out["edges"] = list(payload["edges"])
+    if isinstance(payload.get("alerts"), list):
+        out["alerts"] = list(payload["alerts"])
+    return out
 
 
 def collect_state(
@@ -103,15 +281,82 @@ def collect_state(
     has_local = bool(local_cloned and project_dir is not None and project_dir.is_dir())
     effective_dir = project_dir.resolve() if project_dir else Path.home()
     orch_dir = resolve_orch_dir(effective_dir, explicit_orch_rel).resolve() if has_local else Path("/nonexistent-remote-orch")
-    key = ("state", project_id, effective_dir, orch_dir, has_local, github_slug, requested_version,
-           project_name_override, github_url)
+    # Strip cosmetic fields (project_name_override, github_url) from cache key so UI and watcher share snapshots.
+    base_key = ("state", project_id, effective_dir, orch_dir, has_local, github_slug)
+    key = (*base_key, requested_version)
+
     def snapshot():
         return srv_attr("_collect_state_snapshot", _collect_state_snapshot)(
             effective_dir, orch_dir, has_local, project_id, requested_version, github_slug,
             project_name_override, github_url, fresh=fresh,
         )
-    payload = snapshot() if fresh else srv_attr("_snapshot_future", _snapshot_future)(key, snapshot, srv_attr("CACHE_TTL_SEC", CACHE_TTL_SEC)).result()
-    return {**payload, "projects": projects_list}
+
+    if fresh:
+        payload = snapshot()
+        if has_local:
+            cache = srv_attr("_CACHE", _CACHE)
+            r_ver = str(payload["project"].get("version") or "") if (isinstance(payload, dict) and isinstance(payload.get("project"), dict)) else ""
+            with _CACHE_LOCK:
+                for ck in (key, (*base_key, None), (*base_key, r_ver) if r_ver else None):
+                    if ck is None:
+                        continue
+                    ent = cache.get(ck)
+                    if ent is not None and ent[0] is not None:
+                        cache.pop(ck, None)
+                    _STATE_DIR_SIGS.pop(ck, None)
+    else:
+        if has_local:
+            cache = srv_attr("_CACHE", _CACHE)
+            with _CACHE_LOCK:
+                sig = _STATE_DIR_SIGS.get(key)
+                ent = cache.get(key)
+                if sig is not None and ent is not None and ent[0] is not None:
+                    sig_ver, saved_ver_mt, saved_act_mt = sig
+                    cur_ver_mt = _dir_mtime_ns(orch_dir / sig_ver) if sig_ver else 0
+                    cur_act_mt = _dir_mtime_ns(orch_dir / "active")
+                    if cur_ver_mt != saved_ver_mt or cur_act_mt != saved_act_mt:
+                        cache.pop(key, None)
+                        _STATE_DIR_SIGS.pop(key, None)
+                        if requested_version is None and sig_ver:
+                            cache.pop((*base_key, sig_ver), None)
+                            _STATE_DIR_SIGS.pop((*base_key, sig_ver), None)
+                        elif requested_version is not None:
+                            cache.pop((*base_key, None), None)
+                            _STATE_DIR_SIGS.pop((*base_key, None), None)
+        fut = srv_attr("_snapshot_future", _snapshot_future)(key, snapshot, srv_attr("CACHE_TTL_SEC", CACHE_TTL_SEC))
+        payload = fut.result()
+        # Alias resolved version <-> None so UI (requested_version=None) and watcher/overseer
+        # (requested_version="v0.2.0") share the same cached snapshot without double computation.
+        if isinstance(payload, dict) and isinstance(payload.get("project"), dict):
+            resolved_ver = str(payload["project"].get("version") or "")
+            versions_list = payload["project"].get("versions") or []
+            if resolved_ver:
+                dir_sig = (
+                    resolved_ver,
+                    _dir_mtime_ns(orch_dir / resolved_ver) if has_local else 0,
+                    _dir_mtime_ns(orch_dir / "active") if has_local else 0,
+                )
+                cache = srv_attr("_CACHE", _CACHE)
+                with _CACHE_LOCK:
+                    if len(_STATE_DIR_SIGS) >= 512:
+                        _STATE_DIR_SIGS.clear()
+                    entry = cache.get(key)
+                    if entry is not None and entry[1] is fut and entry[0] is not None:
+                        if has_local:
+                            _STATE_DIR_SIGS[key] = dir_sig
+                        if requested_version is None:
+                            alias_k = (*base_key, resolved_ver)
+                            if alias_k not in cache:
+                                cache[alias_k] = entry
+                                if has_local:
+                                    _STATE_DIR_SIGS[alias_k] = dir_sig
+                        elif versions_list and resolved_ver == versions_list[0]:
+                            alias_k = (*base_key, None)
+                            if alias_k not in cache:
+                                cache[alias_k] = entry
+                                if has_local:
+                                    _STATE_DIR_SIGS[alias_k] = dir_sig
+    return _copy_state_response(payload, projects_list, project_name_override, github_url)
 
 
 def _collect_state_snapshot(
@@ -263,21 +508,30 @@ def _collect_state_snapshot(
                     continue
             active_meta[tid] = data
 
-    # Parse version logs (or root orchestrator logs if no version folder exists)
+    # Parse version logs (or root orchestrator logs if no version folder exists) using os.scandir()
     ver_log_dir = orch_dir / version if (orch_dir / version).is_dir() else orch_dir
     raw_log_metas: list[dict[str, Any]] = []
     if ver_log_dir.is_dir():
         log_entries: list[tuple[float, Path]] = []
-        for log_file in ver_log_dir.glob("*.log"):
-            if (
-                log_file.name in ("health.log", "alerts.log", "pipeline-runner.log", "monitor.log")
-                or log_file.name.startswith("stage-action-")
-            ):
-                continue
-            try:
-                log_entries.append((log_file.stat().st_mtime, log_file))
-            except OSError:
-                continue
+        try:
+            with os.scandir(ver_log_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".log"):
+                        continue
+                    if (
+                        name in ("health.log", "alerts.log", "pipeline-runner.log", "monitor.log")
+                        or name.startswith("stage-action-")
+                    ):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        log_entries.append((entry.stat().st_mtime, Path(entry.path)))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
         for _, log_file in sorted(log_entries, key=lambda item: item[0]):
             try:
                 raw_log_metas.append(parse_log_metadata(log_file, orch_dir, exit_markers=exit_markers))
@@ -306,9 +560,29 @@ def _collect_state_snapshot(
             }
 
     def immutable_git(*args: str) -> str:
-        # Only cache object-ID queries; live branch, status and launch checks must remain fresh.
-        def query():
+        # Validate refs and cache full-SHA object-ID proofs permanently in _IMMUTABLE_GIT_CACHE.
+        def query() -> str:
             return srv_attr("run_cmd", run_cmd)(["git", "-C", str(effective_dir), *args]).strip()
+
+        is_full_sha_query = False
+        if args and args[0] == "show" and len(args) >= 4:
+            if not valid_git_ref(args[3]):
+                return ""
+            is_full_sha_query = bool(_FULL_GIT_SHA_RE.fullmatch(args[3]))
+        elif args and args[0] == "merge-base" and len(args) >= 3:
+            if not (valid_git_ref(args[1]) and valid_git_ref(args[2])):
+                return ""
+            is_full_sha_query = bool(_FULL_GIT_SHA_RE.fullmatch(args[1]) and _FULL_GIT_SHA_RE.fullmatch(args[2]))
+
+        if is_full_sha_query:
+            imm_key = ("git-proof", str(effective_dir), args)
+            hit, cached = immutable_git_cache_get(imm_key)
+            if hit:
+                return cached
+            out = query()
+            if out:
+                immutable_git_cache_set(imm_key, out)
+            return out
         if fresh:
             return query()
         return srv_attr("_snapshot_future", _snapshot_future)(("git-proof", effective_dir, args), query, 60.0).result()
@@ -319,45 +593,75 @@ def _collect_state_snapshot(
     impl_merge_by_branch: dict[str, dict[str, Any]] = {}
     impl_base_sha = local_branches.get(f"{version}-impl")
     merge_known = False
-    if impl_base_sha and inventory_known:
-        merged_out = srv_attr("_command_output", _command_output)(["git", "-C", str(effective_dir), "branch", "--merged", impl_base_sha], timeout=3.0)
-        for line in (merged_out or "").splitlines():
-            b = line.strip().lstrip("*+ ").strip()
-            if b:
-                impl_merged_branches.add(b)
-        merges_out = srv_attr("_command_output", _command_output)(
-            [
-                "git",
-                "-C",
-                str(effective_dir),
-                "log",
-                "--merges",
-                "--first-parent",
-                "--format=%h|%P|%ct|%s",
-                "-n",
-                "200",
-                impl_base_sha,
-            ],
-            timeout=3.0,
-        )
-        merge_known = merged_out is not None and merges_out is not None
-        for line in (merges_out or "").splitlines():
-            parts = line.split("|", 3)
-            if len(parts) != 4:
-                continue
-            m_sha, parents_str, epoch_str, subj = parts
-            parents = [p.strip() for p in parents_str.split() if p.strip()]
-            try:
-                m_epoch = int(epoch_str.strip())
-            except ValueError:
-                m_epoch = 0
-            mc_info = {"sha": m_sha.strip(), "subject": subj.strip(), "epoch": m_epoch,
-                       "tip": parents[1] if len(parents) == 2 else ""}
-            for p_sha in parents[1:]:
-                impl_merge_by_parent.setdefault(p_sha, mc_info)
-            bm = MERGE_BRANCH_SUBJECT_RE.match(subj.strip())
-            if bm:
-                impl_merge_by_branch.setdefault(bm.group(1), mc_info)
+    if impl_base_sha and inventory_known and valid_git_ref(impl_base_sha):
+        is_full_impl_sha = bool(_FULL_GIT_SHA_RE.fullmatch(impl_base_sha))
+        branches_sig = tuple(sorted(local_branches.items()))
+        merged_key = ("branch-merged", str(effective_dir), impl_base_sha, branches_sig)
+        merged_hit = False
+        merged_out: str | None = None
+        if is_full_impl_sha:
+            merged_hit, cached_merged = immutable_git_cache_get(merged_key)
+            if merged_hit:
+                impl_merged_branches = set(cached_merged)
+        if not merged_hit:
+            merged_out = srv_attr("_command_output", _command_output)(
+                ["git", "-C", str(effective_dir), "branch", "--merged", impl_base_sha],
+                timeout=3.0,
+            )
+            for line in (merged_out or "").splitlines():
+                b = line.strip().lstrip("*+ ").strip()
+                if b:
+                    impl_merged_branches.add(b)
+            if is_full_impl_sha and merged_out is not None:
+                immutable_git_cache_set(merged_key, frozenset(impl_merged_branches))
+
+        merges_key = ("impl-merges", str(effective_dir), impl_base_sha)
+        merges_hit = False
+        merges_out: str | None = None
+        if is_full_impl_sha:
+            merges_hit, cached_merges = immutable_git_cache_get(merges_key)
+            if merges_hit:
+                c_by_parent, c_by_branch = cached_merges
+                impl_merge_by_parent = dict(c_by_parent)
+                impl_merge_by_branch = dict(c_by_branch)
+        if not merges_hit:
+            merges_out = srv_attr("_command_output", _command_output)(
+                [
+                    "git",
+                    "-C",
+                    str(effective_dir),
+                    "log",
+                    "--merges",
+                    "--first-parent",
+                    "--format=%h|%P|%ct|%s",
+                    "-n",
+                    "200",
+                    impl_base_sha,
+                    "--",
+                ],
+                timeout=3.0,
+            )
+            for line in (merges_out or "").splitlines():
+                parts = line.split("|", 3)
+                if len(parts) != 4:
+                    continue
+                m_sha, parents_str, epoch_str, subj = parts
+                parents = [p.strip() for p in parents_str.split() if p.strip()]
+                try:
+                    m_epoch = int(epoch_str.strip())
+                except ValueError:
+                    m_epoch = 0
+                mc_info = {"sha": m_sha.strip(), "subject": subj.strip(), "epoch": m_epoch,
+                           "tip": parents[1] if len(parents) == 2 else ""}
+                for p_sha in parents[1:]:
+                    impl_merge_by_parent.setdefault(p_sha, mc_info)
+                bm = MERGE_BRANCH_SUBJECT_RE.match(subj.strip())
+                if bm:
+                    impl_merge_by_branch.setdefault(bm.group(1), mc_info)
+            if is_full_impl_sha and merges_out is not None:
+                immutable_git_cache_set(merges_key, (dict(impl_merge_by_parent), dict(impl_merge_by_branch)))
+
+        merge_known = (merged_hit or merged_out is not None) and (merges_hit or merges_out is not None)
 
     spec_ids = {t["id"] for t in spec_tickets}
     pre_exec_ids = {
@@ -598,24 +902,61 @@ def _collect_state_snapshot(
             status_tickets[st_tid] = st_val
 
     live_processes_raw = srv_attr("get_live_processes", get_live_processes)(project_name_override or effective_dir.name) if has_local else []
+    ps_stage_start_pids, ps_run_pids = _build_ps_stage_lookup(effective_dir if has_local else None, version, live_processes_raw)
+    pstate_dict = pipeline_state if isinstance(pipeline_state, dict) else None
+    pm_terminal = bool(
+        pstate_dict
+        and str(((pstate_dict.get("stages") or {}).get("PRODUCT-MANAGER") or {}).get("status") or "")
+        in ("completed", "skipped", "failed")
+    )
+    pstate_phase = str((pstate_dict or {}).get("phase") or "").upper().replace("_", "-")
+    pstate_stages = (pstate_dict or {}).get("stages") or {}
 
     def _has_live_stage_process(sid: str) -> bool:
         if not has_local or not version:
             return False
-        pstate_dict = pipeline_state if isinstance(pipeline_state, dict) else None
         alias_ids = _stage_reset_id_set(sid, version)
         launched_pid = _get_live_launched_pid(orch_dir, version, alias_ids)
         if launched_pid is not None and not _is_runner_moved_past_stage(pstate_dict, sid, launched_pid):
             return True
-        if _find_live_ps_stage_pid(
-            effective_dir,
-            version,
-            sid,
-            live_procs=live_processes_raw,
-            pipeline_state=pstate_dict,
-        ) is not None:
-            return True
+        for alias in alias_ids:
+            for pid in ps_stage_start_pids.get(alias, ()):
+                if not _is_runner_moved_past_stage(pstate_dict, sid, pid):
+                    return True
+        if ps_run_pids:
+            for pid, flags in ps_run_pids:
+                is_match = False
+                if sid == "PRODUCT-MANAGER" and not pm_terminal and "--skip-pm" not in flags:
+                    is_match = True
+                elif sid in ("SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK") and pstate_dict is not None:
+                    st_dict = pstate_stages.get(sid)
+                    st_val = str((st_dict or {}).get("status") or "").lower()
+                    if st_val == "running" or (pstate_phase == sid and st_val not in ("completed", "skipped", "failed")):
+                        is_match = True
+                if is_match and not _is_runner_moved_past_stage(pstate_dict, sid, pid):
+                    return True
         return False
+
+    briefs_index, briefs_sorted_names = _index_briefs_dir(orch_dir, version) if has_local else ({}, [])
+    orch_resolved = orch_dir.resolve() if has_local else orch_dir
+
+    def _lookup_brief(tid: str, act_meta: dict[str, Any] | None) -> tuple[str | None, int]:
+        if act_meta and act_meta.get("brief_file"):
+            p = Path(str(act_meta["brief_file"]))
+            if p.is_file():
+                try:
+                    rel = p.resolve().relative_to(orch_resolved).as_posix()
+                    return rel, p.stat().st_size
+                except (OSError, ValueError):
+                    pass
+        exact = briefs_index.get(f"{tid}.md")
+        if exact is not None:
+            return exact
+        if briefs_sorted_names:
+            for name in briefs_sorted_names:
+                if name.startswith(tid):
+                    return briefs_index[name]
+        return None, 0
 
     live_processes = [{k: v for k, v in p.items() if k != "_full_cmd"} for p in live_processes_raw]
 
@@ -740,7 +1081,7 @@ def _collect_state_snapshot(
         runtime = (latest_run or {}).get("runtime") or ""
         owns = list((act or {}).get("owns") or t.get("owns") or [])
         shared_edits = list((act or {}).get("shared_edits") or t.get("shared_edits") or [])
-        brief_rel, brief_bytes = find_brief_file(orch_dir, version, tid, act)
+        brief_rel, brief_bytes = _lookup_brief(tid, act)
 
         nodes.append({
             "id": tid,
@@ -1306,7 +1647,7 @@ def _collect_state_snapshot(
                 if (runs or act or wt)
                 else {"exists": False}
             )
-            brief_rel, brief_bytes = find_brief_file(orch_dir, version, primary_tid, act)
+            brief_rel, brief_bytes = _lookup_brief(primary_tid, act)
             stage_running = bool(act or live_stat or _has_live_stage_process(stage_id))
             release_tagged = bool(stage_id == "RELEASE-LOCK" and version and version in git_tags and prereqs_done)
 
@@ -1437,7 +1778,7 @@ def _collect_state_snapshot(
                 if verdict_failed:
                     st = "failed"
                     node_obj["status"] = st
-                    md = parse_review_stage_substeps(effective_dir, orch_dir, version, node_obj, known_tags=git_tags)
+                    _reconcile_failed_review_md(stage_id, md)
 
             node_obj["substeps"] = md["substeps"]
             node_obj["stage_details"] = md
@@ -1704,7 +2045,7 @@ def _collect_state_snapshot(
     previews: list[str] = []
     preview_dir = ver_log_dir / "previews"
     if preview_dir.is_dir():
-        previews = [str(p.relative_to(orch_dir)) for p in sorted(preview_dir.glob("*.png"))]
+        previews = [p.relative_to(orch_dir).as_posix() for p in sorted(preview_dir.glob("*.png"))]
 
     ticket_nodes = [n for n in nodes if n["kind"] == "ticket"]
     summary = {
@@ -1716,6 +2057,16 @@ def _collect_state_snapshot(
         "failed": sum(1 for n in ticket_nodes if n["status"] == "failed"),
         "next_wave": len(dag_plan.get("next_wave", [])),
     }
+
+    token_summary = collect_token_telemetry(orch_dir if has_local else None, version)
+    overseer_snapshot = get_overseer_snapshot(
+        project_id=project_id,
+        project_dir=effective_dir if has_local else None,
+        orch_dir=orch_dir if has_local else None,
+        version=version,
+        token_summary=token_summary,
+        role_defaults=role_defaults,
+    )
 
     proj_name = project_name_override or (effective_dir.name if has_local else (gh_slug.split("/")[-1] if gh_slug else project_id))
     payload = {
@@ -1754,13 +2105,8 @@ def _collect_state_snapshot(
         "role_defaults": role_defaults,
         "run_overrides": run_overrides,
         "automation": get_automation_snapshot(),
-        "overseer": get_overseer_snapshot(
-            project_id=project_id,
-            project_dir=effective_dir if has_local else None,
-            orch_dir=orch_dir if has_local else None,
-            version=version,
-        ),
-        "token_summary": collect_token_telemetry(orch_dir if has_local else None, version),
+        "overseer": overseer_snapshot,
+        "token_summary": token_summary,
         "github_prs": gh_snapshot,
         "dag_plan": {
             "next_wave": [w.get("ticket_id") for w in dag_plan.get("next_wave", [])],

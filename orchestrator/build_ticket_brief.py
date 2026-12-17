@@ -26,6 +26,17 @@ from common import (  # noqa: E402
     find_repo_root,
     normalize_role_key,
     orchestrator_runtime_dir,
+    project_profile,
+)
+
+DEFAULT_REVIEW_DECISION_IDS: tuple[str, ...] = ("DEC-093", "DEC-094", "DEC-095")
+DEFAULT_PIVOT_DECISION_SECTION: str = "open-world pivot decisions (`v0.2.0+`)"
+PRODUCT_SPEC_VISUAL_SLICE_THRESHOLD: int = 24 * 1024
+_VISUAL_REVIEW_PROD_SECTION_RE = re.compile(
+    r"(?:visual|art|look|aesthetic|acceptance|criteria|\bAC\b|capture|playtest|camera|"
+    r"lighting|character|environment|material|shader|\bUI\b|\bHUD\b|budget|quality|"
+    r"scope|overview|release|tier|feature|inventory|direction|framing|silhouette|style|palette)",
+    re.IGNORECASE,
 )
 
 TICKET_ID_RE = re.compile(r"\bARCH-\d+\b")
@@ -72,6 +83,18 @@ class TicketSpec:
     hardware_notes: str = ""
 
 
+@dataclass
+class ParsedTechSpec:
+    """Single-pass parsed technical spec reused across planning, launch, and brief slicing."""
+
+    path: Path
+    text: str
+    preamble: str
+    sections: list[MarkdownSection]
+    tickets: list[TicketSpec]
+    ticket_map: dict[str, TicketSpec]
+
+
 def slugify_heading(title: str) -> str:
     """Match GitHub-flavored markdown heading anchor slug generation with collapsed hyphens."""
     cleaned = re.sub(r"[`*_]", "", title.lower())
@@ -109,13 +132,44 @@ def parse_markdown_sections(text: str) -> tuple[str, list[MarkdownSection]]:
 
 
 def split_md_row(line: str) -> list[str]:
-    """Split a markdown pipe table row into stripped cell strings."""
+    """Split a markdown pipe table row into stripped cell strings, respecting backticks and \\| escapes."""
     stripped = line.strip()
     if stripped.startswith("|"):
         stripped = stripped[1:]
-    if stripped.endswith("|"):
+    if stripped.endswith("|") and not stripped.endswith("\\|"):
         stripped = stripped[:-1]
-    return [cell.strip() for cell in stripped.split("|")]
+    cells: list[str] = []
+    buf: list[str] = []
+    code_ticks = 0
+    i = 0
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if ch == "\\" and code_ticks == 0 and i + 1 < n and stripped[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and stripped[j] == "`":
+                j += 1
+            run = j - i
+            if code_ticks == 0:
+                code_ticks = run
+            elif run == code_ticks:
+                code_ticks = 0
+            buf.append(stripped[i:j])
+            i = j
+            continue
+        if ch == "|" and code_ticks == 0:
+            cells.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
 
 
 def parse_md_table(section_body: str) -> list[dict[str, str]]:
@@ -255,10 +309,10 @@ def _apply_verification_map(tickets: dict[str, TicketSpec], sections: Sequence[M
             tickets[tids[0]].hardware_notes = row[hw_key]
 
 
-def parse_technical_spec_tickets(tech_spec_path: Path) -> list[TicketSpec]:
-    """Parse all ARCH-NNN tickets, dependencies, boundaries, and verification commands."""
+def parse_technical_spec(tech_spec_path: Path) -> ParsedTechSpec:
+    """Read and parse a technical spec once into preamble, sections, and ARCH-NNN ticket metadata."""
     text = tech_spec_path.read_text(encoding="utf-8", errors="replace")
-    _, sections = parse_markdown_sections(text)
+    preamble, sections = parse_markdown_sections(text)
     impl_sec = next((s for s in sections if s.title.strip().lower() == "implementation tickets"), None)
     if impl_sec is None:
         raise ValueError(f"Missing '## Implementation Tickets' section in {tech_spec_path}")
@@ -295,7 +349,26 @@ def parse_technical_spec_tickets(tech_spec_path: Path) -> list[TicketSpec]:
 
     _apply_execution_plan(tickets, sections)
     _apply_verification_map(tickets, sections)
-    return [tickets[tid] for tid in ordered_ids]
+    ordered = [tickets[tid] for tid in ordered_ids]
+    return ParsedTechSpec(
+        path=tech_spec_path,
+        text=text,
+        preamble=preamble,
+        sections=sections,
+        tickets=ordered,
+        ticket_map=tickets,
+    )
+
+
+def parse_technical_spec_tickets(
+    tech_spec_path: Path,
+    *,
+    parsed_spec: ParsedTechSpec | None = None,
+) -> list[TicketSpec]:
+    """Parse all ARCH-NNN tickets, dependencies, boundaries, and verification commands."""
+    if parsed_spec is not None:
+        return list(parsed_spec.tickets)
+    return parse_technical_spec(tech_spec_path).tickets
 
 
 def detect_version_label(tech_spec_path: Path, explicit: str | None) -> str:
@@ -313,6 +386,31 @@ def _is_v020_or_newer(version_label: str) -> bool:
     return tuple(nums) >= (0, 2, 0)
 
 
+def _profile_decision_config(repo_root: Path) -> tuple[Path, set[str], str]:
+    """Resolve profile-overridable decisions doc path, default review decision IDs, and pivot section label."""
+    try:
+        prof = project_profile(repo_root)
+    except Exception:
+        prof = {}
+    paths = prof.get("paths") or {}
+    review = prof.get("review_artifacts") or {}
+    decisions_cfg = prof.get("decisions") or {}
+
+    decisions_rel = str(paths.get("decisions_doc") or "docs/decisions.md").strip() or "docs/decisions.md"
+    raw_ids = review.get("review_decision_ids") or decisions_cfg.get("review_decision_ids")
+    if isinstance(raw_ids, list) and any(str(x).strip() for x in raw_ids):
+        dec_ids = {str(x).strip() for x in raw_ids if str(x).strip()}
+    else:
+        dec_ids = set(DEFAULT_REVIEW_DECISION_IDS)
+
+    pivot_label = str(
+        review.get("pivot_decision_section")
+        or decisions_cfg.get("pivot_decision_section")
+        or DEFAULT_PIVOT_DECISION_SECTION
+    ).strip()
+    return repo_root / Path(decisions_rel), dec_ids, pivot_label or DEFAULT_PIVOT_DECISION_SECTION
+
+
 def slice_decisions(
     decisions_path: Path,
     version_label: str,
@@ -320,6 +418,7 @@ def slice_decisions(
     *,
     include_art_rules: bool = True,
     include_pivot_full: bool = False,
+    pivot_section_title: str = DEFAULT_PIVOT_DECISION_SECTION,
 ) -> str:
     """Extract active standing rules, current version decisions, optional art rules, and cited DEC-* bullets."""
     if not decisions_path.is_file():
@@ -329,8 +428,8 @@ def slice_decisions(
     keep_titles = {"standing rules", f"{version_label.lower()} decisions"}
     if include_art_rules:
         keep_titles.add("art sourcing rules")
-    if include_pivot_full and _is_v020_or_newer(version_label):
-        keep_titles.add("open-world pivot decisions (`v0.2.0+`)")
+    if include_pivot_full and _is_v020_or_newer(version_label) and pivot_section_title:
+        keep_titles.add(pivot_section_title.strip().lower())
 
     kept_blocks: list[str] = []
     captured_decs: set[str] = set()
@@ -625,29 +724,62 @@ def _format_assignment_header(
     ]
 
 
+def _slice_product_spec_for_review(product_spec_path: Path, repo_root: Path) -> str:
+    """Keep full product spec when compact, or slice to visual/ART/AC/relevant sections when large."""
+    text = product_spec_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    if len(text.encode("utf-8")) <= PRODUCT_SPEC_VISUAL_SLICE_THRESHOLD:
+        return text
+    preamble, sections = parse_markdown_sections(text)
+    prod_rel = (
+        product_spec_path.relative_to(repo_root).as_posix()
+        if product_spec_path.is_relative_to(repo_root)
+        else product_spec_path.as_posix()
+    )
+    chunks: list[str] = [
+        f"> Focused visual/ART/AC slice from `{prod_rel}` (consult full product spec on demand if needed)."
+    ]
+    if preamble.strip():
+        chunks.append(preamble.strip())
+    kept_any = False
+    for sec in sections:
+        if _VISUAL_REVIEW_PROD_SECTION_RE.search(sec.title) or (
+            _has_markdown_table(sec.body)
+            and bool(expand_prefixed_ids(sec.body, {"ART", "AC", "PT"}))
+        ):
+            chunks.append(sec.body)
+            kept_any = True
+    return "\n\n".join(chunks) if kept_any else text
+
+
 def build_ticket_brief_markdown(
     repo_root: Path,
     tech_spec_path: Path,
     ticket_id: str,
     product_spec_path: Path | None = None,
     version_label: str | None = None,
+    *,
+    parsed_spec: ParsedTechSpec | None = None,
 ) -> str:
     """Compile a lossless verbatim Ticket Context Packet for one ARCH-NNN ticket."""
-    tickets = parse_technical_spec_tickets(tech_spec_path)
-    ticket_map = {t.ticket_id: t for t in tickets}
+    parsed = parsed_spec if parsed_spec is not None else parse_technical_spec(tech_spec_path)
+    tickets = parsed.tickets
+    ticket_map = parsed.ticket_map
     if ticket_id not in ticket_map:
         raise ValueError(f"Ticket '{ticket_id}' not found in {tech_spec_path}. Available: {', '.join(ticket_map)}")
     ticket = ticket_map[ticket_id]
     version = detect_version_label(tech_spec_path, version_label)
 
-    tech_text = tech_spec_path.read_text(encoding="utf-8", errors="replace")
-    preamble, sections = parse_markdown_sections(tech_text)
+    preamble, sections = parsed.preamble, parsed.sections
     version_sec = next((s.body for s in sections if s.level == 2 and s.title.strip().lower() == "version"), "")
+    decisions_path, _, pivot_label = _profile_decision_config(repo_root)
     decisions_slice = slice_decisions(
-        repo_root / "docs" / "decisions.md",
+        decisions_path,
         version,
         set(ticket.dec_ids),
         include_art_rules=bool(ticket.art_ids),
+        pivot_section_title=pivot_label,
     )
     overview_blocks = _select_overview_sections(sections, ticket.overview_anchors, ticket.scope_text)
     art_blocks = _select_art_sections(sections, ticket.art_ids)
@@ -655,9 +787,14 @@ def build_ticket_brief_markdown(
     prod_slice = slice_product_spec(product_spec_path, set(ticket.art_ids) | set(ticket.acs))
     downstream = [t.ticket_id for t in tickets if ticket.ticket_id in t.depends_on]
 
-    prod_rel = f", `{product_spec_path.relative_to(repo_root).as_posix()}`" if product_spec_path and product_spec_path.is_file() else ""
+    tech_rel = tech_spec_path.relative_to(repo_root).as_posix() if tech_spec_path.is_relative_to(repo_root) else tech_spec_path.as_posix()
+    prod_rel = (
+        f", `{product_spec_path.relative_to(repo_root).as_posix()}`"
+        if product_spec_path and product_spec_path.is_file() and product_spec_path.is_relative_to(repo_root)
+        else (f", `{product_spec_path.as_posix()}`" if product_spec_path and product_spec_path.is_file() else "")
+    )
     sources_note = (
-        f"Canonical sources: `{tech_spec_path.relative_to(repo_root).as_posix()}`, "
+        f"Canonical sources: `{tech_rel}`, "
         f"`docs/decisions.md`, `project-profile.json`{prod_rel}. "
         "Consult full source docs only on demand for cross-section checks."
     )
@@ -693,6 +830,7 @@ def build_review_brief_markdown(
     owns: Sequence[str] = (),
     extra_instructions: str = "",
     caused_by: str = "",
+    parsed_spec: ParsedTechSpec | None = None,
 ) -> str:
     """Compile a focused lossless context packet for code-review, visual-review, cold art-review, or remediation."""
     if mode in ("remediation", "qg-fix"):
@@ -705,12 +843,22 @@ def build_review_brief_markdown(
             caused_by=caused_by,
             product_spec_path=product_spec_path,
             version_label=version_label,
+            parsed_spec=parsed_spec,
         )
     version = detect_version_label(tech_spec_path, version_label)
-    tech_text = tech_spec_path.read_text(encoding="utf-8", errors="replace")
-    preamble, sections = parse_markdown_sections(tech_text)
-    cited_decs = set(DEC_ID_RE.findall(preamble)) | {"DEC-093", "DEC-094", "DEC-095"}
-    decisions_slice = slice_decisions(repo_root / "docs" / "decisions.md", version, cited_decs)
+    if parsed_spec is not None:
+        preamble, sections = parsed_spec.preamble, parsed_spec.sections
+    else:
+        tech_text = tech_spec_path.read_text(encoding="utf-8", errors="replace")
+        preamble, sections = parse_markdown_sections(tech_text)
+    decisions_path, default_review_decs, pivot_label = _profile_decision_config(repo_root)
+    cited_decs = set(DEC_ID_RE.findall(preamble)) | default_review_decs
+    decisions_slice = slice_decisions(
+        decisions_path,
+        version,
+        cited_decs,
+        pivot_section_title=pivot_label,
+    )
 
     parts = [
         f"# Compiled Review Context Packet — {mode} ({version})",
@@ -737,7 +885,9 @@ def build_review_brief_markdown(
     else:
         pt_secs = [s.body for s in sections if "automated playtests" in s.title.lower()]
         if product_spec_path and product_spec_path.is_file():
-            parts.extend(["", "## Product Spec", product_spec_path.read_text(encoding="utf-8", errors="replace").strip()])
+            sliced_prod = _slice_product_spec_for_review(product_spec_path, repo_root)
+            if sliced_prod:
+                parts.extend(["", "## Product Spec", sliced_prod])
         if art_secs:
             parts.extend(["", "## Art Delivery Contracts", *art_secs])
         if test_prose:
@@ -757,11 +907,15 @@ def build_remediation_brief_markdown(
     caused_by: str = "",
     product_spec_path: Path | None = None,
     version_label: str | None = None,
+    parsed_spec: ParsedTechSpec | None = None,
 ) -> str:
     """Compile a tightly scoped context packet for REM*/QG-FIX remediation tickets instead of dumping a full review blob."""
     version = detect_version_label(tech_spec_path, version_label)
-    tech_text = tech_spec_path.read_text(encoding="utf-8", errors="replace")
-    preamble, sections = parse_markdown_sections(tech_text)
+    if parsed_spec is not None:
+        preamble, sections = parsed_spec.preamble, parsed_spec.sections
+    else:
+        tech_text = tech_spec_path.read_text(encoding="utf-8", errors="replace")
+        preamble, sections = parse_markdown_sections(tech_text)
     scope_blob = " ".join([ticket_id, caused_by, *owns, extra_instructions])
 
     cited_arts = sorted(set(expand_prefixed_ids(scope_blob, {"ART"})))
@@ -769,17 +923,20 @@ def build_remediation_brief_markdown(
     cited_acs = sorted(set(expand_prefixed_ids(scope_blob, {"F", "CE", "EC", "AC"})))
     cited_decs = set(DEC_ID_RE.findall(preamble)) | set(DEC_ID_RE.findall(scope_blob))
 
+    decisions_path, _, pivot_label = _profile_decision_config(repo_root)
     decisions_slice = slice_decisions(
-        repo_root / "docs" / "decisions.md",
+        decisions_path,
         version,
         cited_decs,
         include_art_rules=bool(cited_arts),
+        pivot_section_title=pivot_label,
     )
+    tech_rel = tech_spec_path.relative_to(repo_root).as_posix() if tech_spec_path.is_relative_to(repo_root) else tech_spec_path.as_posix()
     parts = [
         f"# Compiled Remediation Context Packet — {ticket_id} ({version})",
         "",
         f"> Scoped verbatim packet generated by `orchestrator/build_ticket_brief.py` (mode=`remediation`).",
-        f"> Consult `{tech_spec_path.relative_to(repo_root).as_posix()}` or `docs/decisions.md` on demand only if a cross-section check is needed.",
+        f"> Consult `{tech_rel}` or `docs/decisions.md` on demand only if a cross-section check is needed.",
         "",
         "## Remediation Scope",
         f"- **Ticket ID:** `{ticket_id}`",

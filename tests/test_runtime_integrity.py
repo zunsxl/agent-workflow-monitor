@@ -82,7 +82,7 @@ class RuntimeIntegrity(unittest.TestCase):
                 self.assertEqual("RESUME ATTEMPT" in prompt, requested > 1)
                 self.assertTrue(ctx.brief_path.is_absolute())
                 self.assertEqual(prompt.count(str(ctx.brief_path)), 2)
-                self.assertEqual((self.worker / ctx.brief_path).read_text(), text)
+                self.assertEqual((self.worker / ctx.brief_path).read_text(encoding="utf-8"), text)
                 sha = hashlib.sha256(text.encode()).hexdigest()
                 self.assertIn(sha, prompt)
                 meta = json.loads((self.runtime / "active/REM0-TA.json").read_text())

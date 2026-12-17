@@ -27,14 +27,17 @@ from build_ticket_brief import parse_technical_spec_tickets  # noqa: E402
 from common import (  # noqa: E402
     FORBIDDEN_COMMIT_PREFIXES,
     OUTPUT_TRUNCATED_RE,
+    ROLE_ROUTES,
     WIP_COMMIT_RE,
     expand_boundary_patterns,
+    file_lock,
     find_repo_root,
     matches_boundary,
     normalize_role_key,
     orchestrator_runtime_dir,
     resolve_gitdir,
     run_git,
+    valid_git_ref,
 )
 
 REPORT_MARKERS_RE = re.compile(
@@ -43,7 +46,20 @@ REPORT_MARKERS_RE = re.compile(
     re.I,
 )
 PREMATURE_IDLE_RE = re.compile(r"root agent idle;\s*waiting for", re.I)
-CODE_REVIEW_APPROVED_RE = re.compile(r"\bAPPROVED\b")
+CODE_REVIEW_APPROVED_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?"
+    r"(?:"
+    r"[*`]{0,2}(?:overall\s+)?(?:verdict|decision)[*`]{0,2}\s*:\s*[*`]{0,2}\s*[*`]{0,2}APPROVED\b[*`]{0,2}(?!\s*[|/])"
+    r"|[*`]{0,2}APPROVED\b[*`]{0,2}(?=\s*(?:$|[—–\-.:;!(]))"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+CODE_REVIEW_NOT_APPROVED_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?"
+    r"(?:[*`]{0,2}(?:overall\s+)?(?:verdict|decision)[*`]{0,2}\s*:\s*[*`]{0,2}\s*)?"
+    r"[*`]{0,2}NOT\s+APPROVED\b[*`]{0,2}",
+    re.IGNORECASE | re.MULTILINE,
+)
 ALERT_SEVERITY_TOKENS: tuple[str, ...] = (
     "STALL_",
     "LIVELOCK_",
@@ -83,6 +99,11 @@ class AuditResult:
     failures: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     checks: dict[str, Any] = field(default_factory=dict)
+
+
+def _is_readonly_role(role_key: str) -> bool:
+    route = ROLE_ROUTES.get(role_key)
+    return bool(route and route.read_only)
 
 
 def _load_exit_marker(repo_root: Path, ticket_id: str) -> dict[str, Any] | None:
@@ -126,7 +147,9 @@ def _check_transcript(cfg: AuditConfig, exit_marker: dict[str, Any] | None) -> t
 
     has_report = bool(REPORT_MARKERS_RE.search(text))
     info["report_present"] = has_report
-    info["approved_clean"] = bool(CODE_REVIEW_APPROVED_RE.search(text))
+    info["approved_clean"] = bool(CODE_REVIEW_APPROVED_RE.search(text)) and not bool(
+        CODE_REVIEW_NOT_APPROVED_RE.search(text)
+    )
 
     if rc is not None and rc != 0 and not (rc == 1 and output_truncated):
         failures.append(f"Non-zero child exit code: {rc}")
@@ -145,11 +168,17 @@ def _check_transcript(cfg: AuditConfig, exit_marker: dict[str, Any] | None) -> t
 
 def _check_git_hygiene(cfg: AuditConfig, approved_clean: bool) -> tuple[str, list[str], list[str]]:
     failures: list[str] = []
-    head_res = run_git(cfg.worktree, ["rev-parse", "HEAD"])
+    if not valid_git_ref(cfg.base_sha):
+        return "", [], [f"Invalid base_sha git ref: {cfg.base_sha!r}"]
+    head_res = run_git(cfg.worktree, ["log", "-1", "--format=%H%x00%s", "HEAD"])
     if head_res.returncode != 0:
         return "", [], [f"Cannot resolve worktree HEAD: {head_res.stderr.strip()}"]
-    head_sha = head_res.stdout.strip()
-    head_subj = run_git(cfg.worktree, ["log", "-1", "--format=%s", "HEAD"]).stdout.strip()
+    head_raw = head_res.stdout.rstrip("\r\n")
+    head_sha, _, head_subj = head_raw.partition("\x00")
+    head_sha = head_sha.strip()
+    head_subj = head_subj.strip()
+    if not head_sha:
+        return "", [], ["Cannot resolve worktree HEAD: empty git log output"]
 
     status_res = run_git(cfg.worktree, ["status", "--porcelain"])
     if status_res.stdout.strip():
@@ -162,13 +191,13 @@ def _check_git_hygiene(cfg: AuditConfig, approved_clean: bool) -> tuple[str, lis
         if locks:
             failures.append(f"Stale git lock file(s) present: {', '.join(locks)}")
 
-    diff_res = run_git(cfg.worktree, ["diff", "--name-only", f"{cfg.base_sha}..HEAD"])
+    diff_res = run_git(cfg.worktree, ["diff", "--name-only", f"{cfg.base_sha}..HEAD", "--"])
     if diff_res.returncode != 0:
         failures.append(f"git diff failed for {cfg.base_sha}..HEAD: {diff_res.stderr.strip()}")
         return head_sha, [], failures
     changed = [line.strip() for line in diff_res.stdout.splitlines() if line.strip()]
 
-    is_readonly = cfg.role_key == "art-reviewer"
+    is_readonly = _is_readonly_role(cfg.role_key)
     if is_readonly and (head_sha != cfg.base_sha or changed):
         failures.append(f"Read-only role {cfg.role_key} modified repository state ({len(changed)} files).")
     elif not is_readonly and head_sha == cfg.base_sha:
@@ -184,6 +213,7 @@ def _check_git_hygiene(cfg: AuditConfig, approved_clean: bool) -> tuple[str, lis
 def _check_file_boundaries(cfg: AuditConfig, changed_files: Sequence[str]) -> list[str]:
     failures: list[str] = []
     allowed = expand_boundary_patterns(list(cfg.owns) + list(cfg.shared_edits))
+    is_readonly = _is_readonly_role(cfg.role_key)
     for rel in changed_files:
         norm = rel.replace("\\", "/")
         if any(norm == pref.rstrip("/") or norm.startswith(pref) for pref in FORBIDDEN_COMMIT_PREFIXES):
@@ -192,8 +222,8 @@ def _check_file_boundaries(cfg: AuditConfig, changed_files: Sequence[str]) -> li
         if norm.startswith("tests/playtest/baselines/") and not cfg.allow_baselines:
             failures.append(f"Unauthorized baseline modification without --allow-baselines: {norm}")
             continue
-        if cfg.role_key == "art-reviewer":
-            failures.append(f"Read-only art-reviewer changed file: {norm}")
+        if is_readonly:
+            failures.append(f"Read-only {cfg.role_key} changed file: {norm}")
         elif not allowed:
             failures.append(f"No Owns/Shared edits declared, but file changed: {norm}")
         elif not matches_boundary(norm, allowed):
@@ -206,9 +236,9 @@ def _check_watchdog_alerts(repo_root: Path, ticket_id: str) -> list[str]:
     if not alerts_log.is_file():
         return []
     hits: list[str] = []
-    token = f"ticket={ticket_id}"
+    ticket_re = re.compile(rf"\bticket={re.escape(ticket_id)}(?:\s|$)")
     for line in alerts_log.read_text(encoding="utf-8", errors="replace").splitlines():
-        if token in line and any(sev in line for sev in ALERT_SEVERITY_TOKENS):
+        if ticket_re.search(line) and any(sev in line for sev in ALERT_SEVERITY_TOKENS):
             hits.append(line.strip())
     return hits
 
@@ -272,7 +302,7 @@ def run_ticket_audit(cfg: AuditConfig) -> AuditResult:
     # Review-only roles and incomplete/uncommitted/WIP/dirty truncated runs MUST still fail.
     rc = tr_info.get("exit_code")
     is_truncated_exit_1 = bool(rc == 1 and tr_info.get("output_truncated"))
-    is_review_role = cfg.role_key in ("art-reviewer", "code-reviewer")
+    is_review_role = _is_readonly_role(cfg.role_key) or cfg.role_key == "code-reviewer"
     if is_truncated_exit_1:
         if (
             not is_review_role
@@ -358,59 +388,68 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 def cmd_merge(args: argparse.Namespace) -> int:
     repo_root = find_repo_root(args.repo_root)
-    status_res = run_git(repo_root, ["status", "--porcelain"])
-    if status_res.stdout.strip():
-        print("ERROR: Integration repository working tree is not clean. Refusing to merge.", file=sys.stderr)
-        return 1
+    if not valid_git_ref(args.integration_branch):
+        print(f"ERROR: Invalid integration branch ref: {args.integration_branch!r}", file=sys.stderr)
+        return 2
+    if not valid_git_ref(args.ticket_branch):
+        print(f"ERROR: Invalid ticket branch ref: {args.ticket_branch!r}", file=sys.stderr)
+        return 2
 
-    co = run_git(repo_root, ["checkout", args.integration_branch])
-    if co.returncode != 0:
-        print(f"ERROR: Could not checkout {args.integration_branch}: {co.stderr.strip()}", file=sys.stderr)
-        return 1
+    lock_path = orchestrator_runtime_dir(repo_root) / "merge.lock"
+    with file_lock(lock_path):
+        status_res = run_git(repo_root, ["status", "--porcelain"])
+        if status_res.stdout.strip():
+            print("ERROR: Integration repository working tree is not clean. Refusing to merge.", file=sys.stderr)
+            return 1
 
-    msg = args.message or f"Merge {args.ticket_branch} into {args.integration_branch}"
-    merge = run_git(repo_root, ["merge", "--no-ff", "-m", msg, args.ticket_branch], timeout=120)
-    if merge.returncode != 0:
-        run_git(repo_root, ["merge", "--abort"])
+        co = run_git(repo_root, ["checkout", args.integration_branch])
+        if co.returncode != 0:
+            print(f"ERROR: Could not checkout {args.integration_branch}: {co.stderr.strip()}", file=sys.stderr)
+            return 1
+
+        msg = args.message or f"Merge {args.ticket_branch} into {args.integration_branch}"
+        merge = run_git(repo_root, ["merge", "--no-ff", "-m", msg, args.ticket_branch], timeout=120)
+        if merge.returncode != 0:
+            run_git(repo_root, ["merge", "--abort"])
+            print(
+                json.dumps(
+                    {
+                        "merged": False,
+                        "aborted": True,
+                        "ticket_branch": args.ticket_branch,
+                        "error": merge.stderr.strip() or merge.stdout.strip(),
+                    },
+                    indent=2,
+                )
+            )
+            return 1
+
+        new_head = run_git(repo_root, ["rev-parse", "HEAD"]).stdout.strip()
+        pruned = False
+        if args.worktree and not args.no_prune:
+            wt_path = args.worktree.resolve()
+            if wt_path.exists():
+                rm = run_git(repo_root, ["worktree", "remove", "--", str(wt_path)], timeout=120)
+                if rm.returncode == 0:
+                    run_git(repo_root, ["worktree", "prune"])
+                    pruned = True
+        if args.ticket:
+            exit_marker = orchestrator_runtime_dir(repo_root) / "active" / f"{args.ticket}.exit.json"
+            exit_marker.unlink(missing_ok=True)
+
         print(
             json.dumps(
                 {
-                    "merged": False,
-                    "aborted": True,
+                    "merged": True,
+                    "integration_branch": args.integration_branch,
                     "ticket_branch": args.ticket_branch,
-                    "error": merge.stderr.strip() or merge.stdout.strip(),
+                    "new_head_sha": new_head,
+                    "worktree_pruned": pruned,
                 },
                 indent=2,
             )
         )
-        return 1
-
-    new_head = run_git(repo_root, ["rev-parse", "HEAD"]).stdout.strip()
-    pruned = False
-    if args.worktree and not args.no_prune:
-        wt_path = args.worktree.resolve()
-        if wt_path.exists():
-            rm = run_git(repo_root, ["worktree", "remove", str(wt_path)], timeout=120)
-            if rm.returncode == 0:
-                run_git(repo_root, ["worktree", "prune"])
-                pruned = True
-    if args.ticket:
-        exit_marker = orchestrator_runtime_dir(repo_root) / "active" / f"{args.ticket}.exit.json"
-        exit_marker.unlink(missing_ok=True)
-
-    print(
-        json.dumps(
-            {
-                "merged": True,
-                "integration_branch": args.integration_branch,
-                "ticket_branch": args.ticket_branch,
-                "new_head_sha": new_head,
-                "worktree_pruned": pruned,
-            },
-            indent=2,
-        )
-    )
-    return 0
+        return 0
 
 
 def build_parser() -> argparse.ArgumentParser:

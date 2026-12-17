@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import json
 import os
 import secrets
 import shutil
@@ -16,6 +15,7 @@ from typing import Any
 
 from server import state
 from server.services.files_service import extract_pm_message_media
+from server.services.github_service import invalidate_pr_cache_for_project
 from server.services.models_service import load_user_default_models
 from server.state import (
     APP_DIR,
@@ -23,19 +23,29 @@ from server.state import (
     PM_CHAT_SESSION_MAX_BYTES,
     PM_CHAT_SESSION_MAX_TURNS,
     PM_CHAT_TURN_TIMEOUT_SEC,
+    VALID_THINKING_LEVELS,
     _PM_CHAT_ACTIVE,
     _PM_CHAT_LOCK,
-    _PR_CACHE,
-    _PR_CACHE_LOCK,
     _clean_pi_child_env,
     _invalidate_project_cache,
-    _unique_tmp_path,
     agent_registry,
+    atomic_write_json,
+    get_striped_lock,
     pid_alive,
+    safe_getpgid,
     safe_read_json,
     safe_read_tail,
     srv_attr,
+    terminate_process_tree,
+    valid_cli_value,
 )
+
+_PM_HISTORY_LOCKS_META = threading.Lock()
+_PM_HISTORY_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _pm_history_lock(project_id: str) -> threading.Lock:
+    return get_striped_lock(_PM_HISTORY_LOCKS, _PM_HISTORY_LOCKS_META, project_id)
 
 
 def _pm_chat_dir(orch_dir: Path) -> Path:
@@ -103,9 +113,7 @@ def _write_pm_history(orch_dir: Path, data: dict[str, Any]) -> None:
     cdir = _pm_chat_dir(orch_dir)
     cdir.mkdir(parents=True, exist_ok=True)
     hist_p = cdir / "history.json"
-    tmp = _unique_tmp_path(hist_p)
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, hist_p)
+    atomic_write_json(hist_p, data, indent=2)
 
 
 def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path | None) -> dict[str, Any]:
@@ -164,66 +172,42 @@ def send_pm_chat_message(
     if not msg:
         return HTTPStatus.BAD_REQUEST, {"error": "Message is required."}
 
+    req_provider = str(provider or "").strip()
+    req_model = str(model or "").strip()
+    req_thinking = str(thinking or "").strip().lower()
+    if req_provider and not valid_cli_value(req_provider):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid provider '{req_provider}'."}
+    if req_model and not valid_cli_value(req_model):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid model '{req_model}'."}
+    if req_thinking and req_thinking not in VALID_THINKING_LEVELS:
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid thinking level '{req_thinking}'."}
+
     defaults = _pm_chat_defaults(project_dir)
+    cdir = _pm_chat_dir(orch_dir)
+    turn_log = cdir / "current-turn.log"
+    turn_token = secrets.token_hex(8)
+
     with _PM_CHAT_LOCK:
         cur = _PM_CHAT_ACTIVE.get(project_id)
         if cur and cur.get("busy"):
             return HTTPStatus.CONFLICT, {"error": "Product Manager is already responding to a message."}
         active_cfg = cur.get("model_cfg") if isinstance(cur, dict) and isinstance(cur.get("model_cfg"), dict) else None
 
-        eff_provider = provider.strip() or (str(active_cfg.get("provider") or "").strip() if active_cfg else "") or defaults["provider"]
-        eff_model = model.strip() or (str(active_cfg.get("model") or "").strip() if active_cfg else "") or defaults["model"]
-        eff_thinking = thinking.strip().lower() or (str(active_cfg.get("thinking") or "").strip().lower() if active_cfg else "") or defaults["thinking"]
+        eff_provider = req_provider or (str(active_cfg.get("provider") or "").strip() if active_cfg else "") or defaults["provider"]
+        eff_model = req_model or (str(active_cfg.get("model") or "").strip() if active_cfg else "") or defaults["model"]
+        eff_thinking = req_thinking or (str(active_cfg.get("thinking") or "").strip().lower() if active_cfg else "") or defaults["thinking"]
 
-        cdir = _pm_chat_dir(orch_dir)
-        cdir.mkdir(parents=True, exist_ok=True)
-        hist = _read_pm_history(orch_dir)
-        session_file_str = str(hist.get("session_file") or "").strip()
-        session_path = Path(session_file_str) if session_file_str else None
-        sess_turns = int(hist.get("session_turn_count") or 0)
-        needs_rotation = False
-        if session_path and session_path.is_file():
-            try:
-                sess_size = session_path.stat().st_size
-            except OSError:
-                sess_size = 0
-            if sess_size >= PM_CHAT_SESSION_MAX_BYTES or sess_turns >= srv_attr("PM_CHAT_SESSION_MAX_TURNS", PM_CHAT_SESSION_MAX_TURNS):
-                needs_rotation = True
-        is_first_turn = not session_path or not session_path.is_file() or needs_rotation
-        rotated_recap = ""
-        if is_first_turn:
-            ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
-            session_file = cdir / f"session-{ts_id}.jsonl"
-            if session_path and session_file == session_path:
-                session_file = cdir / f"session-{ts_id}-{secrets.token_hex(2)}.jsonl"
-            hist["session_file"] = str(session_file)
-            hist["session_turn_count"] = 0
-            if needs_rotation and hist.get("messages"):
-                recent_lines = []
-                for m in hist["messages"][-4:]:
-                    r = str(m.get("role") or "")
-                    t = str(m.get("text") or "").strip().replace("\n", " ")[:240]
-                    if t:
-                        recent_lines.append(f"- {r}: {t}")
-                if recent_lines:
-                    rotated_recap = "Prior conversation recap (session rotated for token efficiency):\n" + "\n".join(recent_lines) + "\n\nCurrent owner message:\n"
-        else:
-            session_file = session_path
-
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        hist["messages"].append({
-            "id": f"u-{int(time.time() * 1000)}",
-            "role": "user",
-            "text": msg,
-            "utc": now_utc,
-        })
-        _write_pm_history(orch_dir, hist)
-
-        turn_log = cdir / "current-turn.log"
-        turn_log.write_text("", encoding="utf-8")
+        if not valid_cli_value(eff_provider):
+            return HTTPStatus.BAD_REQUEST, {"error": f"Invalid provider '{eff_provider}'."}
+        if not valid_cli_value(eff_model):
+            return HTTPStatus.BAD_REQUEST, {"error": f"Invalid model '{eff_model}'."}
+        if eff_thinking not in VALID_THINKING_LEVELS:
+            return HTTPStatus.BAD_REQUEST, {"error": f"Invalid thinking level '{eff_thinking}'."}
 
         active_rec: dict[str, Any] = {
             "busy": True,
+            "cancel_requested": False,
+            "turn_token": turn_token,
             "pid": None,
             "pgid": None,
             "log_file": str(turn_log),
@@ -232,6 +216,59 @@ def send_pm_chat_message(
             "model_cfg": {"provider": eff_provider, "model": eff_model, "thinking": eff_thinking},
         }
         _PM_CHAT_ACTIVE[project_id] = active_rec
+
+    # Perform history read/rotation/write under per-project striped lock outside global _PM_CHAT_LOCK
+    rotated_recap = ""
+    try:
+        with _pm_history_lock(project_id):
+            cdir.mkdir(parents=True, exist_ok=True)
+            hist = _read_pm_history(orch_dir)
+            session_file_str = str(hist.get("session_file") or "").strip()
+            session_path = Path(session_file_str) if session_file_str else None
+            sess_turns = int(hist.get("session_turn_count") or 0)
+            needs_rotation = False
+            if session_path and session_path.is_file():
+                try:
+                    sess_size = session_path.stat().st_size
+                except OSError:
+                    sess_size = 0
+                if sess_size >= PM_CHAT_SESSION_MAX_BYTES or sess_turns >= srv_attr("PM_CHAT_SESSION_MAX_TURNS", PM_CHAT_SESSION_MAX_TURNS):
+                    needs_rotation = True
+            is_first_turn = not session_path or not session_path.is_file() or needs_rotation
+            if is_first_turn:
+                ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+                session_file = cdir / f"session-{ts_id}.jsonl"
+                if session_path and session_file == session_path:
+                    session_file = cdir / f"session-{ts_id}-{secrets.token_hex(2)}.jsonl"
+                hist["session_file"] = str(session_file)
+                hist["session_turn_count"] = 0
+                if needs_rotation and hist.get("messages"):
+                    recent_lines = []
+                    for m in hist["messages"][-4:]:
+                        r = str(m.get("role") or "")
+                        t = str(m.get("text") or "").strip().replace("\n", " ")[:240]
+                        if t:
+                            recent_lines.append(f"- {r}: {t}")
+                    if recent_lines:
+                        rotated_recap = "Prior conversation recap (session rotated for token efficiency):\n" + "\n".join(recent_lines) + "\n\nCurrent owner message:\n"
+            else:
+                session_file = session_path
+
+            now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            hist["messages"].append({
+                "id": f"u-{int(time.time() * 1000)}",
+                "role": "user",
+                "text": msg,
+                "utc": now_utc,
+            })
+            _write_pm_history(orch_dir, hist)
+            turn_log.write_text("", encoding="utf-8")
+    except Exception as exc:
+        with _PM_CHAT_LOCK:
+            if _PM_CHAT_ACTIVE.get(project_id) is active_rec:
+                active_rec["busy"] = False
+                active_rec["error"] = str(exc)
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to prepare PM chat turn: {exc}"}
 
     # Always pass identical --append-system-prompt + --no-skills across turns so Pi never mutates
     # sections.addendum or sections.skills (launch-XXXXXX paths) and breaks KV prefix caching.
@@ -301,6 +338,14 @@ def send_pm_chat_message(
         cmd.extend(["--append-system-prompt", append_sys_prompt])
     cmd.extend(["--", (rotated_recap + msg) if rotated_recap else msg])
 
+    def _is_turn_cancelled() -> bool:
+        cur_now = _PM_CHAT_ACTIVE.get(project_id)
+        return bool(
+            active_rec.get("cancel_requested")
+            or cur_now is not active_rec
+            or (cur_now and cur_now.get("turn_token") != turn_token)
+        )
+
     def _worker() -> None:
         env = _clean_pi_child_env()
         if eff_provider == "antigravity":
@@ -311,7 +356,15 @@ def send_pm_chat_message(
         rc = -1
         err_note = ""
         try:
+            with _PM_CHAT_LOCK:
+                if _is_turn_cancelled():
+                    active_rec["busy"] = False
+                    return
             with turn_log.open("w", encoding="utf-8", buffering=1) as fh:
+                with _PM_CHAT_LOCK:
+                    if _is_turn_cancelled():
+                        active_rec["busy"] = False
+                        return
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(project_dir),
@@ -321,18 +374,30 @@ def send_pm_chat_message(
                     env=env,
                     start_new_session=True,
                 )
+                pgid = safe_getpgid(proc.pid)
                 with _PM_CHAT_LOCK:
                     active_rec["pid"] = proc.pid
+                    active_rec["pgid"] = pgid
+                    cancelled_at_launch = _is_turn_cancelled()
+
+                if cancelled_at_launch:
+                    terminate_process_tree(proc.pid, pgid)
                     try:
-                        active_rec["pgid"] = os.getpgid(proc.pid)
-                    except OSError:
-                        active_rec["pgid"] = proc.pid
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    with _PM_CHAT_LOCK:
+                        active_rec["busy"] = False
+                        active_rec["pid"] = None
+                        active_rec["pgid"] = None
+                    return
+
                 try:
                     rc = proc.wait(timeout=PM_CHAT_TURN_TIMEOUT_SEC)
                 except TypeError:
                     rc = proc.wait()
                 except subprocess.TimeoutExpired:
-                    srv_attr("_terminate_pgid_or_pid")(active_rec.get("pgid"), proc.pid)
+                    terminate_process_tree(proc.pid, active_rec.get("pgid"))
                     try:
                         proc.wait(timeout=5)
                     except Exception:
@@ -341,6 +406,14 @@ def send_pm_chat_message(
                     err_note = f"Product Manager turn timed out after {int(PM_CHAT_TURN_TIMEOUT_SEC)}s."
         except Exception as exc:
             err_note = str(exc)
+
+        with _PM_CHAT_LOCK:
+            stale = _is_turn_cancelled()
+            if stale:
+                active_rec["busy"] = False
+                active_rec["pid"] = None
+                active_rec["pgid"] = None
+                return
 
         reply_text = ""
         if turn_log.is_file():
@@ -353,7 +426,15 @@ def send_pm_chat_message(
         turn_started_ts = float(active_rec.get("started_ts") or 0.0)
         media = extract_pm_message_media(project_dir, reply_text, turn_started_ts=turn_started_ts)
         done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with _PM_CHAT_LOCK:
+
+        # Write history outside global _PM_CHAT_LOCK under striped per-project lock
+        with _pm_history_lock(project_id):
+            with _PM_CHAT_LOCK:
+                if _is_turn_cancelled():
+                    active_rec["busy"] = False
+                    active_rec["pid"] = None
+                    active_rec["pgid"] = None
+                    return
             hist_now = _read_pm_history(orch_dir)
             hist_now["session_turn_count"] = int(hist_now.get("session_turn_count") or 0) + 1
             hist_now["messages"].append({
@@ -368,13 +449,14 @@ def send_pm_chat_message(
                 "pdf_versions": media["pdf_versions"],
             })
             _write_pm_history(orch_dir, hist_now)
+
+        with _PM_CHAT_LOCK:
             active_rec["busy"] = False
             active_rec["pid"] = None
             active_rec["pgid"] = None
             active_rec["error"] = err_note if rc != 0 else ""
 
-        with _PR_CACHE_LOCK:
-            srv_attr("_PR_CACHE", _PR_CACHE).clear()
+        invalidate_pr_cache_for_project(project_dir)
         _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
 
     threading.Thread(target=_worker, daemon=True).start()
@@ -382,43 +464,38 @@ def send_pm_chat_message(
 
 
 def stop_pm_chat_turn(project_id: str) -> tuple[int, dict[str, Any]]:
-    import signal as _sig
-
     with _PM_CHAT_LOCK:
         active = _PM_CHAT_ACTIVE.get(project_id)
         if not active or not active.get("busy"):
             return HTTPStatus.OK, {"stopped": False, "reason": "Not running"}
+        active["cancel_requested"] = True
+        active["busy"] = False
         pgid = active.get("pgid")
         pid = active.get("pid")
 
-    for sig in (_sig.SIGTERM, _sig.SIGKILL):
-        alive = False
-        if isinstance(pgid, int) and pgid > 0:
-            try:
-                os.killpg(pgid, sig)
-                alive = True
-            except (ProcessLookupError, PermissionError):
-                pass
-        elif isinstance(pid, int) and pid > 0 and srv_attr("pid_alive", pid_alive)(pid):
-            try:
-                os.kill(pid, sig)
-                alive = True
-            except (ProcessLookupError, PermissionError):
-                pass
-        if not alive or sig == _sig.SIGKILL:
-            break
-        time.sleep(0.6)
+    pid_alive_fn = srv_attr("pid_alive", pid_alive)
+    if isinstance(pid, int) and pid > 0 and pid_alive_fn(pid):
+        terminate_process_tree(pid, pgid if isinstance(pgid, int) else None)
+    elif isinstance(pgid, int) and pgid > 0 and os.name == "posix" and pid_alive_fn(pgid):
+        terminate_process_tree(pgid, pgid)
 
     with _PM_CHAT_LOCK:
-        if project_id in _PM_CHAT_ACTIVE:
-            _PM_CHAT_ACTIVE[project_id]["busy"] = False
+        cur = _PM_CHAT_ACTIVE.get(project_id)
+        if cur is active:
+            cur["busy"] = False
+            cur["pid"] = None
+            cur["pgid"] = None
     return HTTPStatus.OK, {"stopped": True}
 
 
 def reset_pm_chat(project_id: str, project_dir: Path, orch_dir: Path) -> tuple[int, dict[str, Any]]:
     stop_pm_chat_turn(project_id)
     with _PM_CHAT_LOCK:
-        _PM_CHAT_ACTIVE.pop(project_id, None)
+        prev = _PM_CHAT_ACTIVE.pop(project_id, None)
+        if prev is not None:
+            prev["cancel_requested"] = True
+            prev["busy"] = False
+    with _pm_history_lock(project_id):
         _write_pm_history(orch_dir, {"session_file": "", "messages": []})
     return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
 

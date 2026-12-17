@@ -6,7 +6,7 @@
       index: 1,
       name: "Orchestrator",
       short_name: "Orchestrator",
-      skill: "Auto-activates on [PERSISTENCE] PRs · Supervises Gates, Art, Code, Remediation & Release",
+      skill: "Auto-activates on [PERSISTENT] PRs · Supervises Gates, Art, Code, Remediation & Release",
       kind: "orchestrator",
       role_key: null,
     },
@@ -56,12 +56,17 @@
     data: null,
     loading: false,
     busy: false,
+    inFlight: false,
+    abortCtrl: null,
+    etag: "",
+    etagKey: "",
     fetchSeq: 0,
     selectedStageId: "orchestrator",
     selectedRemediationId: "",
     outputTab: "log", // "log" | "report" | "remediations" | "history"
     followActive: true,
     lastRenderedKey: "",
+    lastHistoryKey: "",
     feedback: "",
     feedbackKind: "",
     stageModelDrafts: {},
@@ -72,7 +77,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function fmtDuration(sec) {
@@ -302,11 +308,36 @@
     return "";
   }
 
-  async function fetchState({ background = false } = {}) {
+  function abortPendingFetch() {
+    if (state.abortCtrl) {
+      try {
+        state.abortCtrl.abort();
+      } catch {
+        // ignore abort errors
+      }
+      state.abortCtrl = null;
+    }
+  }
+
+  function clearStateEtag() {
+    state.etag = "";
+    state.etagKey = "";
+  }
+
+  async function fetchState({ background = false, force = false } = {}) {
     if (!state.active) return;
+    if (background && typeof document !== "undefined" && document.hidden) return;
+    if (background && state.inFlight) return;
+    if (!background) abortPendingFetch();
+
     const projectId = getProjectId();
     const seq = ++state.fetchSeq;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    state.abortCtrl = ctrl;
+    state.inFlight = true;
     if (!background) state.loading = true;
+
+    let shouldRender = true;
     try {
       const params = [];
       if (projectId) params.push(`project=${encodeURIComponent(projectId)}`);
@@ -314,15 +345,41 @@
       if (state.selectedStageId) params.push(`stage=${encodeURIComponent(state.selectedStageId)}`);
       if (state.selectedRemediationId) params.push(`remediation=${encodeURIComponent(state.selectedRemediationId)}`);
       const qs = `?${params.join("&")}`;
-      const res = await fetch(`/api/persistence/state${qs}`, { cache: "no-store" });
-      if (seq !== state.fetchSeq) return;
+      const etagKey = `${projectId}|${state.selectedStageId}|${state.selectedRemediationId}`;
+      const fetchOpts = { cache: "no-store" };
+      if (ctrl) fetchOpts.signal = ctrl.signal;
+      if (background && !force && state.etag && state.etagKey === etagKey && state.data) {
+        fetchOpts.headers = { "If-None-Match": state.etag };
+      }
+
+      const res = await fetch(`/api/persistence/state${qs}`, fetchOpts);
+      if (seq !== state.fetchSeq) {
+        shouldRender = false;
+        return;
+      }
+      if (res.status === 304) {
+        shouldRender = false;
+        return;
+      }
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         if (!background) setFeedback(errData.error || `Failed to load Persistence state (HTTP ${res.status})`, "err");
         return;
       }
+      if (res.headers && typeof res.headers.get === "function") {
+        const nextEtag = res.headers.get("etag") || res.headers.get("ETag") || "";
+        if (nextEtag) {
+          state.etag = nextEtag;
+          state.etagKey = etagKey;
+        } else if (state.etagKey !== etagKey) {
+          clearStateEtag();
+        }
+      }
       const data = await res.json();
-      if (seq !== state.fetchSeq) return;
+      if (seq !== state.fetchSeq) {
+        shouldRender = false;
+        return;
+      }
       state.data = data;
       if (data && data.project && data.project.id) {
         state.project = data.project;
@@ -333,25 +390,40 @@
         const activeSid = detectActiveRunningStageId(data);
         if (activeSid && activeSid !== state.selectedStageId) {
           state.selectedStageId = activeSid;
-          // Re-fetch once so the newly followed stage's logs are hydrated immediately
-          if (background) {
-            fetchState({ background: false });
+          const followedRec = (data.stages && data.stages[activeSid]) || null;
+          const needsHydration = Boolean(
+            followedRec &&
+              ((followedRec.has_log && !followedRec.raw_log_tail) ||
+                (followedRec.has_report && !followedRec.last_message))
+          );
+          // Only re-fetch when the newly followed stage needs lazy log/report hydration
+          if (background && needsHydration) {
+            shouldRender = false;
+            state.inFlight = false;
+            state.abortCtrl = null;
+            fetchState({ background: false, force: true });
             return;
           }
         }
       }
     } catch (err) {
-      if (seq !== state.fetchSeq) return;
+      if (seq !== state.fetchSeq || (err && err.name === "AbortError")) {
+        shouldRender = false;
+        return;
+      }
       if (!background) setFeedback(`Connection error: ${err.message}`, "err");
     } finally {
       if (seq === state.fetchSeq) {
+        if (state.abortCtrl === ctrl) state.abortCtrl = null;
+        state.inFlight = false;
         state.loading = false;
-        updateView({ preserveForm: background });
+        if (shouldRender) updateView({ preserveForm: background });
       }
     }
   }
 
   async function postAction(endpoint, body) {
+    clearStateEtag();
     const csrf = (state.host && state.host.csrfToken) || "";
     const res = await fetch(endpoint, {
       method: "POST",
@@ -369,7 +441,7 @@
     if (state.busy) return;
     const projectId = getProjectId();
     state.busy = true;
-    setFeedback("Checking open pull requests for [PERSISTENCE]…", "info");
+    setFeedback("Checking open pull requests for [PERSISTENT]…", "info");
     updateView({ preserveForm: true });
     try {
       const { ok, status, data } = await postAction("/api/persistence/pr-watch/poll", {
@@ -390,8 +462,8 @@
           const count = Array.isArray(poll.open_matching_prs) ? poll.open_matching_prs.length : 0;
           setFeedback(
             count
-              ? `Found ${count} open [PERSISTENCE] PR${count === 1 ? "" : "s"} (already active, draft, or processed).`
-              : "No open pull requests matching [PERSISTENCE] found.",
+              ? `Found ${count} open [PERSISTENT] PR${count === 1 ? "" : "s"} (already active, draft, or processed).`
+              : "No open pull requests matching [PERSISTENT] found.",
             "ok"
           );
         }
@@ -660,7 +732,7 @@
   function renderPrWatchStripHtml(localCloned, anyRunning) {
     const prWatch = (state.data && state.data.pr_watch) || {};
     const activePr = (state.data && state.data.active_pr) || null;
-    const marker = prWatch.title_marker || "[PERSISTENCE]";
+    const marker = prWatch.title_marker || "[PERSISTENT]";
     const pollSec = prWatch.poll_interval_seconds || 30;
     const openPrs = Array.isArray(prWatch.open_matching_prs) ? prWatch.open_matching_prs : [];
     const lastChecked = prWatch.last_checked_utc ? `Last checked ${prWatch.last_checked_utc}` : "Auto-polling active";
@@ -722,6 +794,16 @@
     `;
   }
 
+  function computeHistoryKey(allRuns) {
+    if (!Array.isArray(allRuns) || !allRuns.length) return "0";
+    return (
+      `${allRuns.length}|` +
+      allRuns
+        .map((r) => `${r.stage_id || ""}:${r.status || ""}:${r.verdict || ""}:${r.started_utc || ""}:${r.elapsed_seconds ?? ""}:${r.pr_url || ""}:${(r.prompt || "").length}`)
+        .join("|")
+    );
+  }
+
   function renderTelemetryHtml(stageId, rec, cfg) {
     const meta = statusBadgeMeta(rec.status, rec.verdict);
     const isRunning = rec.status === "running" || rec.status === "post_processing";
@@ -741,27 +823,27 @@
       const remSummary = `Gates ${byStage["quality-gates"] || 0}/${remLimits["quality-gates"] ?? 2} · Art ${byStage["art-reviewer"] || 0}/${remLimits["art-reviewer"] ?? 2} · Code ${byStage["code-review"] || 0}/${remLimits["code-review"] ?? 2}`;
       const prLabel = activePr && activePr.number
         ? `#${activePr.number} (${activePr.head_branch || "branch"})`
-        : "Waiting for [PERSISTENCE] PR";
+        : "Waiting for [PERSISTENT] PR";
       metaCardsHtml = `
         <div class="pers-meta-card">
           <div class="pers-meta-label">Status</div>
-          <div class="pers-meta-val"><span class="pers-status-pill ${meta.cls}">${esc(meta.label)}</span></div>
+          <div class="pers-meta-val"><span class="pers-status-pill ${meta.cls}" data-pers-meta="status">${esc(meta.label)}</span></div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Active PR</div>
-          <div class="pers-meta-val pers-mono" title="${esc(activePr ? activePr.title || "" : "")}">${esc(prLabel)}</div>
+          <div class="pers-meta-val pers-mono" data-pers-meta="active-pr" title="${esc(activePr ? activePr.title || "" : "")}">${esc(prLabel)}</div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Current Step</div>
-          <div class="pers-meta-val">${esc(rec.current_step || "--")}</div>
+          <div class="pers-meta-val" data-pers-meta="current-step">${esc(rec.current_step || "--")}</div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Elapsed / Verdict</div>
-          <div class="pers-meta-val">${esc(rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--")} · ${esc(rec.verdict || "--")}</div>
+          <div class="pers-meta-val" data-pers-meta="elapsed-verdict">${esc(rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--")} · ${esc(rec.verdict || "--")}</div>
         </div>
         <div class="pers-meta-card pers-meta-wide">
           <div class="pers-meta-label">Stage Remediations</div>
-          <div class="pers-meta-val" title="${esc(remSummary)}">${esc(remSummary)}</div>
+          <div class="pers-meta-val" data-pers-meta="stage-rems" title="${esc(remSummary)}">${esc(remSummary)}</div>
         </div>
       `;
     } else if (stageId === "release") {
@@ -775,19 +857,19 @@
       metaCardsHtml = `
         <div class="pers-meta-card">
           <div class="pers-meta-label">Status</div>
-          <div class="pers-meta-val"><span class="pers-status-pill ${meta.cls}">${esc(meta.label)}</span></div>
+          <div class="pers-meta-val"><span class="pers-status-pill ${meta.cls}" data-pers-meta="status">${esc(meta.label)}</span></div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">PR Merge</div>
-          <div class="pers-meta-val">${esc(prMergeLabel)}</div>
+          <div class="pers-meta-val" data-pers-meta="pr-merge">${esc(prMergeLabel)}</div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Release Tag</div>
-          <div class="pers-meta-val pers-mono">${esc(rec.release_tag ? `${rec.release_tag}${rec.tag_verified ? " ✓" : ""}` : "--")}</div>
+          <div class="pers-meta-val pers-mono" data-pers-meta="release-tag">${esc(rec.release_tag ? `${rec.release_tag}${rec.tag_verified ? " ✓" : ""}` : "--")}</div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Elapsed / Exit</div>
-          <div class="pers-meta-val">${esc(rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--")} · ${rec.exit_code != null ? esc(String(rec.exit_code)) : "--"}</div>
+          <div class="pers-meta-val" data-pers-meta="elapsed-exit">${esc(rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--")} · ${rec.exit_code != null ? esc(String(rec.exit_code)) : "--"}</div>
         </div>
         <div class="pers-meta-card pers-meta-wide">
           <div class="pers-meta-label">Active Model</div>
@@ -803,19 +885,19 @@
       metaCardsHtml = `
         <div class="pers-meta-card">
           <div class="pers-meta-label">Status</div>
-          <div class="pers-meta-val"><span class="pers-status-pill ${meta.cls}">${esc(meta.label)}</span></div>
+          <div class="pers-meta-val"><span class="pers-status-pill ${meta.cls}" data-pers-meta="status">${esc(meta.label)}</span></div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Verdict</div>
-          <div class="pers-meta-val">${esc(rec.verdict || "--")}</div>
+          <div class="pers-meta-val" data-pers-meta="verdict">${esc(rec.verdict || "--")}</div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Elapsed</div>
-          <div class="pers-meta-val">${esc(rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--")}</div>
+          <div class="pers-meta-val" data-pers-meta="elapsed">${esc(rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--")}</div>
         </div>
         <div class="pers-meta-card">
           <div class="pers-meta-label">Attempt / Exit</div>
-          <div class="pers-meta-val">${rec.attempt ? `#${esc(String(rec.attempt))}` : "--"} · ${rec.exit_code != null ? esc(String(rec.exit_code)) : "--"}</div>
+          <div class="pers-meta-val" data-pers-meta="attempt-exit">${rec.attempt ? `#${esc(String(rec.attempt))}` : "--"} · ${rec.exit_code != null ? esc(String(rec.exit_code)) : "--"}</div>
         </div>
         <div class="pers-meta-card pers-meta-wide">
           <div class="pers-meta-label">${stageId === "quality-gates" ? "Gate Command" : "Active Model"}</div>
@@ -897,6 +979,7 @@
     } else if (effectiveTab === "remediations") {
       tabBodyHtml = renderRemediationsTabHtml(rems);
     } else if (effectiveTab === "history") {
+      state.lastHistoryKey = computeHistoryKey(allRuns);
       tabBodyHtml = historyHtml;
     } else {
       tabBodyHtml = `<pre class="pers-output-pre" id="pers-output-log">${logContent}</pre>`;
@@ -976,6 +1059,49 @@
     ].join("|");
   }
 
+  function patchMetaGridInPlace(root, stageId, rec) {
+    const grid = root.querySelector("#pers-meta-grid");
+    if (!grid) return;
+    const setText = (attr, text) => {
+      const el = grid.querySelector(`[data-pers-meta="${attr}"]`);
+      if (el && el.textContent !== text) el.textContent = text;
+    };
+    const meta = statusBadgeMeta(rec.status, rec.verdict);
+    const statusEl = grid.querySelector('[data-pers-meta="status"]');
+    if (statusEl) {
+      statusEl.className = `pers-status-pill ${meta.cls}`;
+      if (statusEl.textContent !== meta.label) statusEl.textContent = meta.label;
+    }
+    const elapsedText = rec.started_utc ? fmtDuration(rec.elapsed_seconds) : "--";
+    const activePr = (state.data && state.data.active_pr) || null;
+    if (stageId === "orchestrator") {
+      const settings = (state.data && state.data.settings) || {};
+      const remLimits = settings.stage_remediation_passes || { "quality-gates": 2, "art-reviewer": 2, "code-review": 2 };
+      const byStage = rec.remediation_passes_by_stage || {};
+      const remSummary = `Gates ${byStage["quality-gates"] || 0}/${remLimits["quality-gates"] ?? 2} · Art ${byStage["art-reviewer"] || 0}/${remLimits["art-reviewer"] ?? 2} · Code ${byStage["code-review"] || 0}/${remLimits["code-review"] ?? 2}`;
+      const prLabel = activePr && activePr.number
+        ? `#${activePr.number} (${activePr.head_branch || "branch"})`
+        : "Waiting for [PERSISTENT] PR";
+      setText("active-pr", prLabel);
+      setText("current-step", rec.current_step || "--");
+      setText("elapsed-verdict", `${elapsedText} · ${rec.verdict || "--"}`);
+      setText("stage-rems", remSummary);
+    } else if (stageId === "release") {
+      const prMergeLabel = rec.pr_merged
+        ? "Merged ✓"
+        : rec.pr_url || (activePr && activePr.url)
+          ? "Pending merge"
+          : "--";
+      setText("pr-merge", prMergeLabel);
+      setText("release-tag", rec.release_tag ? `${rec.release_tag}${rec.tag_verified ? " ✓" : ""}` : "--");
+      setText("elapsed-exit", `${elapsedText} · ${rec.exit_code != null ? String(rec.exit_code) : "--"}`);
+    } else {
+      setText("verdict", rec.verdict || "--");
+      setText("elapsed", elapsedText);
+      setText("attempt-exit", `${rec.attempt ? `#${String(rec.attempt)}` : "--"} · ${rec.exit_code != null ? String(rec.exit_code) : "--"}`);
+    }
+  }
+
   function updateView({ preserveForm = false } = {}) {
     const root = getRoot();
     if (!root) return;
@@ -1011,6 +1137,9 @@
         headBadge.className = `pers-status-pill ${hm.cls}`;
         headBadge.textContent = hm.label;
       }
+
+      // Keep live elapsed time, current step, and counters up to date in #pers-meta-grid
+      patchMetaGridInPlace(root, sid, rec);
 
       const isRunning = rec.status === "running" || rec.status === "post_processing";
       const effectiveTab = ["log", "report", "remediations", "history"].includes(state.outputTab)
@@ -1059,6 +1188,16 @@
             patchPreContentPreservingScroll(remPre, nextRemLog, { stickyBottom: focused.status === "running" });
             return;
           }
+        }
+      } else if (effectiveTab === "history") {
+        const allRuns = Array.isArray(state.data && state.data.runs)
+          ? state.data.runs
+          : Array.isArray(rec.runs)
+            ? rec.runs
+            : [];
+        const nextHistoryKey = computeHistoryKey(allRuns);
+        if (nextHistoryKey === state.lastHistoryKey) {
+          return;
         }
       }
 
@@ -1129,7 +1268,7 @@
         </div>
 
         <p class="pers-card-desc">
-          Deterministic supervision loop (no LLM model needed). Automatically polls pull requests and immediately grabs &amp; activates whenever an open PR title contains <code>[PERSISTENCE]</code>. Supervises <strong>Deterministic Quality Gates → Art Reviewer → Code Review</strong> (spawning <strong>Remediation</strong> on any issue), then automatically runs <strong>Release</strong> (PR merge, build &amp; GitHub Release) once everything checks out.
+          Deterministic supervision loop (no LLM model needed). Automatically polls pull requests and immediately grabs &amp; activates whenever an open PR title contains <code>[PERSISTENT]</code>. Supervises <strong>Deterministic Quality Gates → Art Reviewer → Code Review</strong> (spawning <strong>Remediation</strong> on any issue), then automatically runs <strong>Release</strong> (PR merge, build &amp; GitHub Release) once everything checks out.
         </p>
 
         ${feedbackHtml}
@@ -1346,7 +1485,7 @@
           ${projPath ? `<span class="v2-project-path">${esc(projPath)}</span>` : ""}
         </div>
         <div class="v2-toolbar-right">
-          <button type="button" class="btn-secondary" id="btn-pers-check-prs" ${state.busy || !localCloned ? "disabled" : ""} title="Check GitHub pull requests for [PERSISTENCE] right now">
+          <button type="button" class="btn-secondary" id="btn-pers-check-prs" ${state.busy || !localCloned ? "disabled" : ""} title="Check GitHub pull requests for [PERSISTENT] right now">
             <svg class="ui-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="4.5" cy="3.8" r="1.5" stroke="currentColor" stroke-width="1.4"/><circle cx="4.5" cy="12.2" r="1.5" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="12.2" r="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 5.3v5.4M11.5 10.7V6.3A2.3 2.3 0 0 0 9.2 4H7.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             <span>Check PRs Now</span>
           </button>
@@ -1505,6 +1644,9 @@
     deactivate() {
       state.active = false;
       ++state.fetchSeq;
+      abortPendingFetch();
+      state.inFlight = false;
+      clearStateEtag();
     },
     onProjectChange(project) {
       const prevId = state.project && state.project.id;
@@ -1512,11 +1654,14 @@
       state.project = project || null;
       if (prevId !== nextId) {
         state.data = null;
+        state.lastRenderedKey = "";
+        state.lastHistoryKey = "";
+        clearStateEtag();
         setFeedback("", "");
       }
       if (state.active) {
         render();
-        fetchState({ background: false });
+        fetchState({ background: false, force: true });
       }
     },
     onModelCatalogUpdate(catalog) {
@@ -1524,10 +1669,14 @@
       if (state.active) updateView({ preserveForm: true });
     },
     onRefresh() {
-      if (state.active) fetchState({ background: false });
+      if (state.active) {
+        clearStateEtag();
+        fetchState({ background: false, force: true });
+      }
     },
     poll() {
-      if (state.active && !state.busy) fetchState({ background: true });
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (state.active && !state.busy && !state.inFlight) fetchState({ background: true });
     },
     isActive() {
       return state.active;

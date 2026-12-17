@@ -20,7 +20,10 @@ from server.state import VERSION_DIR_RE, srv_attr
 def handle_get(handler: Any, path: str, qs: dict[str, list[str]], project_id: str | None) -> bool:
     if path != "/api/overseer":
         return False
-    proj, _ = handler.config.resolve_project(project_id)
+    proj, _, err_status, err_msg = handler._resolve_strict_project(project_id)
+    if proj is None:
+        handler.send_json({"error": err_msg}, status=err_status)
+        return True
     version = qs.get("version", [""])[0] or ""
     p_dir = Path(proj["path"]) if proj.get("path") else None
     o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
@@ -42,14 +45,10 @@ def handle_post(
     action = str(body.get("action") or "").strip().lower()
     branch = str(body.get("branch") or "").strip()
     reason = str(body.get("reason") or "").strip()
-    pr_num = body.get("pr_number")
-    pr_int: int | None = None
-    if pr_num not in (None, ""):
-        try:
-            pr_int = int(pr_num)
-        except (TypeError, ValueError):
-            handler.send_json({"error": f"Invalid pr_number: {pr_num}"}, status=HTTPStatus.BAD_REQUEST)
-            return True
+    pr_int, pr_err = handler.parse_optional_int(body.get("pr_number"), "pr_number")
+    if pr_err:
+        handler.send_json({"error": pr_err}, status=HTTPStatus.BAD_REQUEST)
+        return True
     if not version or not VERSION_DIR_RE.match(version):
         handler.send_json({"error": f"Invalid version: {version}"}, status=HTTPStatus.BAD_REQUEST)
         return True

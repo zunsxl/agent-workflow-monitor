@@ -89,7 +89,7 @@ class TestCodexWorker(unittest.TestCase):
         return rec
 
     def test_missing_or_inconsistent_metadata_never_commits(self) -> None:
-        for metadata, rc in (
+        all_cases = (
             ("", 0),
             ("", 1),
             ("", 124),
@@ -107,8 +107,68 @@ class TestCodexWorker(unittest.TestCase):
             ("STATUS=timeout\nEXIT_CODE=0", 0),
             ("STATUS=error\nEXIT_CODE=0", 0),
             ("--- LAST MESSAGE ---\nSTATUS=ok\nEXIT_CODE=0", 0),
+        )
+        # 1. Verify all 17 malformed/inconsistent metadata cases directly in-process
+        #    through parse_kv_output + _invoke_codex + _execute_remediation_sync.
+        self.runner.write_bytes(WRAPPER.encode("utf-8"))
+
+        class _NoopJob:
+            handle = None
+
+            def __init__(self, _proc) -> None:
+                pass
+
+            def terminate(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                pass
+
+        for idx, (metadata, rc) in enumerate(all_cases, start=1):
+            with self.subTest(in_process=True, metadata=metadata, rc=rc):
+                self.publish.reset_mock()
+
+                class _FakePopen:
+                    pid = os.getpid()
+
+                    def __init__(self, _cmd, *, stdout=None, stderr=None, **_kw) -> None:
+                        if stdout is not None:
+                            stdout.write((metadata + "\n").encode("utf-8"))
+                            stdout.flush()
+
+                    def wait(self, timeout=None) -> int:
+                        return rc
+
+                    def poll(self) -> int:
+                        return rc
+
+                with (
+                    patch.object(pipeline.subprocess, "Popen", _FakePopen),
+                    patch.object(pipeline, "_WindowsJob", _NoopJob),
+                    patch.object(pipeline.codex_guard, "workspace_root", return_value=self.orch.parent),
+                ):
+                    ok, rec = pipeline._execute_remediation_sync(
+                        self.project["id"],
+                        self.orch.parent,
+                        self.orch,
+                        source_stage=pipeline.QUALITY_GATES_STAGE_ID,
+                        findings_text="Fix café ☕",
+                        pass_number=idx,
+                        active_ctx={},
+                    )
+                self.assertFalse(ok)
+                self.publish.assert_not_called()
+                self.assertEqual(rec["status"], "failed")
+                self.assertTrue(rec["error"])
+
+        # 2. Execute 3 representative end-to-end Bash wrapper cases through the real
+        #    worker thread + codex_guard.py.
+        for label, metadata, rc in (
+            ("missing_status", "EXIT_CODE=0", 0),
+            ("status_ok_rc_1", "STATUS=ok\nEXIT_CODE=0", 1),
+            ("early_sigkill_137", "", 137),
         ):
-            with self.subTest(metadata=metadata, rc=rc):
+            with self.subTest(e2e_bash=label, metadata=metadata, rc=rc):
                 self.publish.reset_mock()
                 rec = self._run_remediation(f"printf '%s\\n' '{metadata}'\nexit {rc}")
                 self.publish.assert_not_called()
@@ -278,7 +338,7 @@ fi
                 self.assertEqual(
                     pipeline.activate_pr(
                         project,
-                        {"number": 7, "title": "[PERSISTENCE] Dup", "head_branch": "feat/x", "base_branch": "main"},
+                        {"number": 7, "title": "[PERSISTENT] Dup", "head_branch": "feat/x", "base_branch": "main"},
                     )[0],
                     409,
                 )

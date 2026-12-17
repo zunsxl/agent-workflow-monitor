@@ -11,11 +11,13 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
 from server import state
+from server.services.github_service import invalidate_pr_cache_for_project
 from server.services.models_service import load_user_default_models
 from server.state import (
     FALLBACK_ROLE_DEFAULTS,
@@ -25,17 +27,55 @@ from server.state import (
     VERSION_DIR_RE,
     _PLAN_UPLOAD_ACTIVE,
     _PLAN_UPLOAD_LOCK,
-    _PR_CACHE,
-    _PR_CACHE_LOCK,
     _clean_pi_child_env,
     _invalidate_project_cache,
-    _unique_tmp_path,
     agent_registry,
+    atomic_write_json,
+    get_striped_lock,
     pid_alive,
     run_cmd,
+    safe_getpgid,
     safe_read_json,
+    safe_read_tail,
     srv_attr,
+    terminate_process_tree,
+    valid_cli_value,
+    valid_git_ref,
 )
+
+_PLAN_DISK_LOCKS_META = threading.Lock()
+_PLAN_DISK_LOCKS: dict[str, threading.Lock] = {}
+
+_PLAN_VERSION_CACHE_LOCK = threading.Lock()
+_PLAN_VERSION_CACHE: OrderedDict[str, tuple[float, tuple[int, int, int], frozenset[tuple[int, int, int]]]] = OrderedDict()
+_PLAN_VERSION_CACHE_TTL_SEC = 30.0
+_PLAN_VERSION_CACHE_MAX = 64
+
+
+def _plan_disk_lock(project_id: str) -> threading.Lock:
+    return get_striped_lock(_PLAN_DISK_LOCKS, _PLAN_DISK_LOCKS_META, project_id)
+
+
+def _plan_ver_cache_key(project_dir: Path) -> str:
+    try:
+        return os.path.normcase(str(project_dir.resolve()))
+    except OSError:
+        return os.path.normcase(str(project_dir))
+
+
+def _stat_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _invalidate_plan_version_cache(project_dir: Path | None = None) -> None:
+    with _PLAN_VERSION_CACHE_LOCK:
+        if project_dir is None:
+            _PLAN_VERSION_CACHE.clear()
+        else:
+            _PLAN_VERSION_CACHE.pop(_plan_ver_cache_key(project_dir), None)
 
 
 def _plan_upload_dir(orch_dir: Path) -> Path:
@@ -57,9 +97,7 @@ def _write_plan_status_disk(orch_dir: Path, payload: dict[str, Any]) -> None:
     pdir = _plan_upload_dir(orch_dir)
     pdir.mkdir(parents=True, exist_ok=True)
     sp = _plan_status_path(orch_dir)
-    tmp = _unique_tmp_path(sp)
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, sp)
+    atomic_write_json(sp, payload, indent=2)
 
 
 def _find_architect_profile_json(project_dir: Path | None) -> Path | None:
@@ -115,49 +153,107 @@ def _load_architect_profile_instructions(project_dir: Path) -> str:
 
 
 def _resolve_default_base_branch(project_dir: Path) -> str:
-    sym = srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], timeout=5.0).strip()
-    if sym.startswith("origin/"):
-        cand = sym[len("origin/"):].strip()
-        if cand:
+    run_cmd_fn = srv_attr("run_cmd", run_cmd)
+    refs_raw = run_cmd_fn(
+        [
+            "git",
+            "-C",
+            str(project_dir),
+            "for-each-ref",
+            "--format=%(refname)\t%(symref)",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+            "refs/heads/main",
+            "refs/heads/master",
+        ],
+        timeout=5.0,
+    )
+    present_refs: set[str] = set()
+    origin_head_sym = ""
+    for line in refs_raw.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 1)
+        refname = parts[0].strip()
+        symref = parts[1].strip() if len(parts) > 1 else ""
+        if refname:
+            present_refs.add(refname)
+        if refname == "refs/remotes/origin/HEAD" and symref:
+            origin_head_sym = symref
+
+    if origin_head_sym.startswith("refs/remotes/origin/"):
+        cand = origin_head_sym[len("refs/remotes/origin/"):].strip()
+        if cand and valid_git_ref(cand):
             return cand
     for cand in ("main", "master"):
-        if srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "rev-parse", "--verify", f"origin/{cand}"], timeout=5.0).strip():
+        if f"refs/remotes/origin/{cand}" in present_refs or f"refs/heads/{cand}" in present_refs:
             return cand
-        if srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "rev-parse", "--verify", cand], timeout=5.0).strip():
-            return cand
-    cur = srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], timeout=5.0).strip()
-    return cur if cur and cur != "HEAD" else "main"
+    cur = run_cmd_fn(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], timeout=5.0).strip()
+    return cur if cur and cur != "HEAD" and valid_git_ref(cur) else "main"
 
 
 _SEMVER_CORE_RE = re.compile(r"\bv(\d+)\.(\d+)\.(\d+)\b")
 
 
-def _infer_next_plan_version(project_dir: Path | None, plan_content: str = "") -> str:
-    """Infer target vX.Y.Z from plan header (if unused) or increment highest existing semver."""
+def _collect_existing_plan_versions(project_dir: Path) -> frozenset[tuple[int, int, int]]:
+    """Collect existing semver tuples from tags, branches, and docs/specs with a 30s mtime-checked cache."""
+    ckey = _plan_ver_cache_key(project_dir)
+    mtime_sig = (
+        _stat_mtime_ns(project_dir / "docs" / "specs"),
+        _stat_mtime_ns(project_dir / ".git" / "refs" / "tags"),
+        _stat_mtime_ns(project_dir / ".git" / "packed-refs"),
+    )
+    now_mono = time.monotonic()
+    with _PLAN_VERSION_CACHE_LOCK:
+        cached = _PLAN_VERSION_CACHE.get(ckey)
+        if cached is not None and (now_mono - cached[0]) < _PLAN_VERSION_CACHE_TTL_SEC and cached[1] == mtime_sig:
+            _PLAN_VERSION_CACHE.move_to_end(ckey)
+            return cached[2]
+
     existing: set[tuple[int, int, int]] = set()
-    if project_dir and project_dir.is_dir():
-        tags_raw = srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "tag", "-l"], timeout=5.0)
-        for line in tags_raw.splitlines():
-            m = _SEMVER_CORE_RE.search(line.strip())
+    run_cmd_fn = srv_attr("run_cmd", run_cmd)
+    tags_raw = run_cmd_fn(["git", "-C", str(project_dir), "tag", "-l"], timeout=5.0)
+    for line in tags_raw.splitlines():
+        m = _SEMVER_CORE_RE.search(line.strip())
+        if m:
+            existing.add((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    branches_raw = run_cmd_fn(["git", "-C", str(project_dir), "branch", "-a"], timeout=5.0)
+    for line in branches_raw.splitlines():
+        ref = line.strip().lstrip("* ").strip()
+        if "->" in ref:
+            continue
+        ref_tail = ref.rsplit("/", 1)[-1]
+        if ref_tail.endswith(("-spec", "-impl")):
+            m = _SEMVER_CORE_RE.search(ref_tail)
             if m:
                 existing.add((int(m.group(1)), int(m.group(2)), int(m.group(3))))
-        branches_raw = srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "branch", "-a"], timeout=5.0)
-        for line in branches_raw.splitlines():
-            ref = line.strip().lstrip("* ").strip()
-            if "->" in ref:
-                continue
-            ref_tail = ref.rsplit("/", 1)[-1]
-            if ref_tail.endswith(("-spec", "-impl")):
-                m = _SEMVER_CORE_RE.search(ref_tail)
-                if m:
-                    existing.add((int(m.group(1)), int(m.group(2)), int(m.group(3))))
-        specs_dir = project_dir / "docs" / "specs"
-        if specs_dir.is_dir():
-            for f in specs_dir.iterdir():
-                if f.is_file() and f.suffix == ".md":
-                    m = _SEMVER_CORE_RE.search(f.name)
-                    if m:
-                        existing.add((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    specs_dir = project_dir / "docs" / "specs"
+    if specs_dir.is_dir():
+        try:
+            with os.scandir(specs_dir) as it:
+                for entry in it:
+                    if entry.name.endswith(".md") and entry.is_file():
+                        m = _SEMVER_CORE_RE.search(entry.name)
+                        if m:
+                            existing.add((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        except OSError:
+            pass
+
+    frozen = frozenset(existing)
+    with _PLAN_VERSION_CACHE_LOCK:
+        _PLAN_VERSION_CACHE[ckey] = (now_mono, mtime_sig, frozen)
+        _PLAN_VERSION_CACHE.move_to_end(ckey)
+        while len(_PLAN_VERSION_CACHE) > _PLAN_VERSION_CACHE_MAX:
+            _PLAN_VERSION_CACHE.popitem(last=False)
+    return frozen
+
+
+def _infer_next_plan_version(project_dir: Path | None, plan_content: str = "") -> str:
+    """Infer target vX.Y.Z from plan header (if unused) or increment highest existing semver."""
+    existing: frozenset[tuple[int, int, int]] = (
+        _collect_existing_plan_versions(project_dir) if (project_dir and project_dir.is_dir()) else frozenset()
+    )
 
     if plan_content:
         head_text = "\n".join(plan_content.splitlines()[:40])
@@ -447,13 +543,10 @@ def _read_plan_log_tail(log_file: str, max_chars: int = 8000) -> str:
     p = Path(log_file)
     if not p.is_file():
         return ""
-    try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    if len(text) > max_chars:
-        return text[-max_chars:]
-    return text
+    tail = safe_read_tail(p, max_lines=250, max_bytes=max(max_chars * 2, 16384))
+    if len(tail) > max_chars:
+        return tail[-max_chars:]
+    return tail
 
 
 def get_plan_upload_status(
@@ -462,21 +555,22 @@ def get_plan_upload_status(
     orch_dir: Path | None,
 ) -> dict[str, Any]:
     defaults = _architect_plan_defaults(project_dir)
-    suggested_version = _infer_next_plan_version(project_dir) if (project_dir and project_dir.is_dir()) else "v0.1.0"
     available = bool(project_dir and project_dir.is_dir() and (shutil.which("pi-profile") or shutil.which("pi")))
 
     with _PLAN_UPLOAD_LOCK:
         active = dict(_PLAN_UPLOAD_ACTIVE.get(project_id) or {})
 
     if active:
-        pid = active.get("pid")
-        if active.get("busy") and isinstance(pid, int) and pid > 0 and not srv_attr("pid_alive", pid_alive)(pid):
-            # Keep active record until worker thread finalizes; only report non-busy if thread already cleared it
-            pass
+        is_busy = bool(active.get("busy"))
+        # Skip git subprocesses for version inference while a run is actively executing
+        if is_busy:
+            suggested_version = str(active.get("version") or "v0.1.0")
+        else:
+            suggested_version = _infer_next_plan_version(project_dir) if (project_dir and project_dir.is_dir()) else "v0.1.0"
         run_view = {
             k: v
             for k, v in active.items()
-            if k not in ("worktree", "pgid")
+            if k not in ("worktree", "pgid", "cancel_requested")
         }
         run_view["log_tail"] = _read_plan_log_tail(str(active.get("log_file") or ""))
         return {
@@ -484,7 +578,7 @@ def get_plan_upload_status(
             "available": available,
             "suggested_version": suggested_version,
             "defaults": defaults,
-            "busy": bool(active.get("busy")),
+            "busy": is_busy,
             "run": run_view,
         }
 
@@ -495,16 +589,22 @@ def get_plan_upload_status(
             rpid = run_view.get("pid")
             if not (isinstance(rpid, int) and rpid > 0 and srv_attr("pid_alive", pid_alive)(rpid)):
                 run_view["status"] = "stopped"
+        is_busy = run_view.get("status") == "running"
+        if is_busy:
+            suggested_version = str(run_view.get("version") or "v0.1.0")
+        else:
+            suggested_version = _infer_next_plan_version(project_dir) if (project_dir and project_dir.is_dir()) else "v0.1.0"
         run_view["log_tail"] = _read_plan_log_tail(str(run_view.get("log_file") or ""))
         return {
             "project": project_id,
             "available": available,
             "suggested_version": suggested_version,
             "defaults": defaults,
-            "busy": run_view.get("status") == "running",
+            "busy": is_busy,
             "run": run_view,
         }
 
+    suggested_version = _infer_next_plan_version(project_dir) if (project_dir and project_dir.is_dir()) else "v0.1.0"
     return {
         "project": project_id,
         "available": available,
@@ -516,7 +616,7 @@ def get_plan_upload_status(
 
 
 def start_plan_to_tech_spec(
-    config: MonitorConfig | None,
+    config: Any,
     project_id: str,
     project_dir: Path,
     orch_dir: Path,
@@ -547,11 +647,17 @@ def start_plan_to_tech_spec(
 
     branch = f"{target_version}-spec"
     base_branch = _resolve_default_base_branch(project_dir)
+    if not valid_git_ref(branch) or not valid_git_ref(base_branch):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid git branch reference ({branch} / {base_branch})."}
 
     defaults = _architect_plan_defaults(project_dir)
     eff_provider = str(provider or "").strip() or defaults["provider"]
     eff_model = str(model or "").strip() or defaults["model"]
     eff_thinking = str(thinking or "").strip().lower() or defaults["thinking"]
+    if not valid_cli_value(eff_provider):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid provider '{eff_provider}'."}
+    if not valid_cli_value(eff_model):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid model '{eff_model}'."}
     if eff_thinking not in VALID_THINKING_LEVELS:
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid thinking level '{eff_thinking}'."}
 
@@ -561,6 +667,13 @@ def start_plan_to_tech_spec(
     if not use_pi_profile and not pi_bin:
         return HTTPStatus.BAD_REQUEST, {"error": "Neither `pi-profile` nor `pi` CLI was found in PATH."}
 
+    pdir = _plan_upload_dir(orch_dir)
+    ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_id = f"plan-{target_version}-{ts_id}-{secrets.token_hex(2)}"
+    plan_path = pdir / f"{run_id}-{safe_name}"
+    log_path = pdir / f"{run_id}.log"
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     with _PLAN_UPLOAD_LOCK:
         cur = _PLAN_UPLOAD_ACTIVE.get(project_id)
         if cur and cur.get("busy"):
@@ -568,18 +681,10 @@ def start_plan_to_tech_spec(
                 "error": f"A plan-to-spec run for {cur.get('version') or 'this project'} is already in progress."
             }
 
-        pdir = _plan_upload_dir(orch_dir)
-        pdir.mkdir(parents=True, exist_ok=True)
-        ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
-        run_id = f"plan-{target_version}-{ts_id}-{secrets.token_hex(2)}"
-        plan_path = pdir / f"{run_id}-{safe_name}"
-        plan_path.write_text(raw_content, encoding="utf-8")
-        log_path = pdir / f"{run_id}.log"
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
         active_rec: dict[str, Any] = {
             "id": run_id,
             "busy": True,
+            "cancel_requested": False,
             "status": "running",
             "filename": safe_name,
             "plan_path": str(plan_path),
@@ -600,10 +705,21 @@ def start_plan_to_tech_spec(
             "log_file": str(log_path),
         }
         _PLAN_UPLOAD_ACTIVE[project_id] = active_rec
-        _write_plan_status_disk(
-            orch_dir,
-            {k: v for k, v in active_rec.items() if k not in ("busy", "worktree", "pgid")},
-        )
+        initial_disk = {k: v for k, v in active_rec.items() if k not in ("busy", "worktree", "pgid", "cancel_requested")}
+
+    # Perform disk writes outside global _PLAN_UPLOAD_LOCK under striped per-project lock
+    try:
+        with _plan_disk_lock(project_id):
+            pdir.mkdir(parents=True, exist_ok=True)
+            plan_path.write_text(raw_content, encoding="utf-8")
+            _write_plan_status_disk(orch_dir, initial_disk)
+    except OSError as exc:
+        with _PLAN_UPLOAD_LOCK:
+            if _PLAN_UPLOAD_ACTIVE.get(project_id) is active_rec:
+                active_rec["busy"] = False
+                active_rec["status"] = "failed"
+                active_rec["error"] = str(exc)
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to write plan file: {exc}"}
 
     rendered_dir = orch_dir / "rendered-agents"
     rendered_doc = agent_registry.write_rendered_role_profile(
@@ -691,11 +807,23 @@ def start_plan_to_tech_spec(
                     f"UTC:      {now_utc}\n"
                     f"===============================================\n"
                 )
+                with _PLAN_UPLOAD_LOCK:
+                    if active_rec.get("cancel_requested") or active_rec.get("status") == "stopped":
+                        final_status = "stopped"
+                        return
+
                 wt_path = _prepare_plan_spec_worktree(project_dir, target_version, branch, base_branch)
                 with _PLAN_UPLOAD_LOCK:
                     active_rec["worktree"] = str(wt_path)
+                    if active_rec.get("cancel_requested") or active_rec.get("status") == "stopped":
+                        final_status = "stopped"
+                        return
                 lf.write(f"Worktree: {wt_path}\n\n")
 
+                with _PLAN_UPLOAD_LOCK:
+                    if active_rec.get("cancel_requested") or active_rec.get("status") == "stopped":
+                        final_status = "stopped"
+                        return
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(wt_path),
@@ -705,17 +833,25 @@ def start_plan_to_tech_spec(
                     env=env,
                     start_new_session=True,
                 )
+                pgid = safe_getpgid(proc.pid)
                 with _PLAN_UPLOAD_LOCK:
                     active_rec["pid"] = proc.pid
+                    active_rec["pgid"] = pgid
+                    cancelled_at_launch = bool(active_rec.get("cancel_requested") or active_rec.get("status") == "stopped")
+
+                if cancelled_at_launch:
+                    terminate_process_tree(proc.pid, pgid)
                     try:
-                        active_rec["pgid"] = os.getpgid(proc.pid)
-                    except OSError:
-                        active_rec["pgid"] = proc.pid
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    final_status = "stopped"
+                    return
 
                 try:
                     rc = proc.wait(timeout=PLAN_UPLOAD_TIMEOUT_SEC)
                 except subprocess.TimeoutExpired:
-                    srv_attr("_terminate_pgid_or_pid")(active_rec.get("pgid"), proc.pid)
+                    terminate_process_tree(proc.pid, active_rec.get("pgid"))
                     try:
                         proc.wait(timeout=5)
                     except Exception:
@@ -728,7 +864,7 @@ def start_plan_to_tech_spec(
                 )
 
                 with _PLAN_UPLOAD_LOCK:
-                    was_stopped = active_rec.get("status") == "stopped"
+                    was_stopped = bool(active_rec.get("cancel_requested") or active_rec.get("status") == "stopped")
 
                 if was_stopped:
                     final_status = "stopped"
@@ -766,7 +902,7 @@ def start_plan_to_tech_spec(
             _cleanup_plan_spec_worktree(project_dir, wt_path)
             done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             with _PLAN_UPLOAD_LOCK:
-                if active_rec.get("status") == "stopped":
+                if active_rec.get("cancel_requested") or active_rec.get("status") == "stopped":
                     final_status = "stopped"
                 active_rec["busy"] = False
                 active_rec["status"] = final_status
@@ -777,12 +913,13 @@ def start_plan_to_tech_spec(
                 active_rec["pid"] = None
                 active_rec["pgid"] = None
                 active_rec["worktree"] = ""
-                snapshot_disk = {k: v for k, v in active_rec.items() if k not in ("busy", "worktree", "pgid")}
-            _write_plan_status_disk(orch_dir, snapshot_disk)
+                snapshot_disk = {k: v for k, v in active_rec.items() if k not in ("busy", "worktree", "pgid", "cancel_requested")}
+            with _plan_disk_lock(project_id):
+                _write_plan_status_disk(orch_dir, snapshot_disk)
+            _invalidate_plan_version_cache(project_dir)
             _invalidate_project_cache(project_id=project_id, project_dir=project_dir, orch_dir=orch_dir)
             if final_status == "completed":
-                with _PR_CACHE_LOCK:
-                    srv_attr("_PR_CACHE", _PR_CACHE).clear()
+                invalidate_pr_cache_for_project(project_dir)
                 try:
                     srv_attr("fetch_github_spec_prs")(project_dir, orch_dir, force_refresh=True)
                 except Exception:
@@ -802,14 +939,17 @@ def stop_plan_to_tech_spec(
     project_dir: Path | None,
     orch_dir: Path | None,
 ) -> tuple[int, dict[str, Any]]:
+    pid: Any = None
+    pgid: Any = None
     with _PLAN_UPLOAD_LOCK:
         cur = _PLAN_UPLOAD_ACTIVE.get(project_id)
-        if not cur or not cur.get("busy"):
-            return HTTPStatus.OK, get_plan_upload_status(project_id, project_dir, orch_dir)
-        cur["status"] = "stopped"
-        pid = cur.get("pid")
-        pgid = cur.get("pgid")
-    srv_attr("_terminate_pgid_or_pid")(pgid if isinstance(pgid, int) else None, pid if isinstance(pid, int) else None)
+        if cur and cur.get("busy"):
+            cur["cancel_requested"] = True
+            cur["status"] = "stopped"
+            pid = cur.get("pid")
+            pgid = cur.get("pgid")
+    if isinstance(pid, int) and pid > 0:
+        terminate_process_tree(pid, pgid if isinstance(pgid, int) else None)
     return HTTPStatus.OK, get_plan_upload_status(project_id, project_dir, orch_dir)
 
 

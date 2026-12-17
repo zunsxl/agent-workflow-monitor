@@ -98,6 +98,96 @@ def busy(root: Path, name: str = "codex") -> bool:
         return lock is None
 
 
+class _KillOnCloseJob:
+    """Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so killing the guard
+    atomically terminates the entire Codex child tree (matching POSIX lock lifetime)."""
+
+    def __init__(self) -> None:
+        self._kernel = None
+        self._handle = None
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        raw = k32.CreateJobObjectW(None, None)
+        if not raw:
+            return
+        handle = wintypes.HANDLE(raw)
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000), JobObjectExtendedLimitInformation (9)
+        info.BasicLimitInformation.LimitFlags = 0x00002000
+        if not k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(handle)
+            return
+        self._kernel = k32
+        self._handle = handle
+        self._wintypes = wintypes
+
+    def assign(self, child: subprocess.Popen[bytes]) -> bool:
+        if not self._handle or not self._kernel:
+            return False
+        proc_handle = getattr(child, "_handle", None)
+        if not proc_handle:
+            return False
+        if not self._kernel.AssignProcessToJobObject(self._handle, self._wintypes.HANDLE(int(proc_handle))):
+            # Restrictive non-nested host job; release handle cleanly without failing child.
+            self.close()
+            return False
+        return True
+
+    def close(self) -> None:
+        if self._handle and self._kernel:
+            try:
+                self._kernel.CloseHandle(self._handle)
+            except OSError:
+                pass
+            self._handle = None
+
+
 def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--extract-session":
         sid = extract_session_id(Path(sys.argv[2]))
@@ -128,10 +218,17 @@ def main() -> int:
                 if child_ref:
                     child_ref[0].terminate()
             signal.signal(signal.SIGTERM, _forward_term)
-        with subprocess.Popen([bash, "-c", "exec " + shlex.join(cmd)],
-                              stdout=sys.stderr, **inherit) as child:
-            child_ref.append(child)
-            rc = child.wait()
+        win_job = _KillOnCloseJob() if os.name == "nt" else None
+        try:
+            with subprocess.Popen([bash, "-c", "exec " + shlex.join(cmd)],
+                                  stdout=sys.stderr, **inherit) as child:
+                child_ref.append(child)
+                if win_job is not None:
+                    win_job.assign(child)
+                rc = child.wait()
+        finally:
+            if win_job is not None:
+                win_job.close()
         code = rc if rc >= 0 else 128 - rc
         sys.stdout.buffer.write(f"{code}\n".encode("ascii"))
         sys.stdout.buffer.flush()

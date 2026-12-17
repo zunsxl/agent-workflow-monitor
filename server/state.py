@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -22,6 +23,24 @@ if str(BUNDLED_ORCHESTRATOR_DIR) not in sys.path:
 
 import agent_registry  # noqa: E402
 import persistence_pipeline  # noqa: E402
+from platform_proc import (  # noqa: E402
+    EPHEMERAL_PI_ENV_KEYS,
+    OUTPUT_TRUNCATED_RE as _PLATFORM_OUTPUT_TRUNCATED_RE,
+    VALID_THINKING_LEVELS as _PLATFORM_VALID_THINKING_LEVELS,
+    atomic_write_json,
+    atomic_write_text,
+    clean_pi_child_env,
+    file_lock,
+    is_path_within,
+    pid_alive,
+    pid_matches_identity,
+    proc_start_ticks,
+    safe_getpgid,
+    terminate_process_tree,
+    valid_cli_value,
+    valid_git_ref,
+    valid_github_slug,
+)
 
 _ACTIVE_AGENTS_DIR: Path | None = None
 _ACTIVE_SCAN_ROOTS: list[Path] = []
@@ -112,8 +131,22 @@ def _load_or_create_csrf_token() -> str:
     token = secrets.token_hex(24)
     try:
         tok_path.parent.mkdir(parents=True, exist_ok=True)
-        tok_path.write_text(token + "\n", encoding="utf-8")
-        os.chmod(tok_path, 0o600)
+        if os.name == "posix":
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(str(tok_path), flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, (token + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+        else:
+            tok_path.write_text(token + "\n", encoding="utf-8")
+            try:
+                os.chmod(tok_path, 0o600)
+            except OSError:
+                pass
     except OSError:
         pass
     return token
@@ -121,13 +154,140 @@ def _load_or_create_csrf_token() -> str:
 
 CSRF_TOKEN = _load_or_create_csrf_token()
 
+
+class PathLRUCache:
+    """Thread-safe bounded LRU cache keyed by resolved path (+ optional extra key).
+
+    Stores ``(mtime_ns, size, value)`` in place per key so active files consume a
+    single slot and evict only the single oldest entry instead of cliff-clearing.
+    """
+
+    def __init__(self, maxsize: int = 256) -> None:
+        self._maxsize = max(1, int(maxsize))
+        self._lock = threading.Lock()
+        self._store: OrderedDict[Any, tuple[int, int, Any]] = OrderedDict()
+
+    @staticmethod
+    def _make_key(path: Path | str, extra_key: Any = None) -> Any:
+        try:
+            p_str = str(Path(path).resolve()) if isinstance(path, Path) else str(path)
+        except OSError:
+            p_str = str(path)
+        return p_str if extra_key is None else (p_str, extra_key)
+
+    def get(
+        self,
+        path: Path | str,
+        mtime_ns: int,
+        size: int,
+        extra_key: Any = None,
+    ) -> tuple[bool, Any]:
+        """Return ``(True, value)`` on exact ``(mtime_ns, size)`` match, else ``(False, None)``."""
+        key = self._make_key(path, extra_key)
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is not None and entry[0] == mtime_ns and entry[1] == size:
+                self._store.move_to_end(key)
+                return True, entry[2]
+        return False, None
+
+    def set(
+        self,
+        path: Path | str,
+        mtime_ns: int,
+        size: int,
+        value: Any,
+        extra_key: Any = None,
+    ) -> None:
+        """Store ``(mtime_ns, size, value)`` in place, evicting only the single oldest entry if full."""
+        key = self._make_key(path, extra_key)
+        with self._lock:
+            self._store[key] = (mtime_ns, size, value)
+            self._store.move_to_end(key)
+            while len(self._store) > self._maxsize:
+                self._store.popitem(last=False)
+
+    def get_or_load(
+        self,
+        path: Path | str,
+        loader: Callable[[], Any],
+        *,
+        mtime_ns: int | None = None,
+        size: int | None = None,
+        extra_key: Any = None,
+    ) -> Any:
+        """Return cached value if ``(mtime_ns, size)`` matches; otherwise call ``loader()`` outside the lock."""
+        if mtime_ns is None or size is None:
+            st = os.stat(path)
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+        hit, val = self.get(path, mtime_ns, size, extra_key=extra_key)
+        if hit:
+            return val
+        val = loader()
+        self.set(path, mtime_ns, size, val, extra_key=extra_key)
+        return val
+
+    def invalidate(self, path: Path | str, extra_key: Any = None) -> None:
+        key = self._make_key(path, extra_key)
+        with self._lock:
+            self._store.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._store)
+
+
+def get_striped_lock(
+    table: dict[Any, Any],
+    meta_lock: Any,
+    key: Any,
+    *,
+    reentrant: bool = False,
+) -> Any:
+    """Return a per-key lock from ``table``, creating it under ``meta_lock`` if absent."""
+    with meta_lock:
+        lock = table.get(key)
+        if lock is None:
+            lock = threading.RLock() if reentrant else threading.Lock()
+            table[key] = lock
+        return lock
+
+
+_IMMUTABLE_GIT_LOCK = threading.Lock()
+_IMMUTABLE_GIT_CACHE: OrderedDict[Any, Any] = OrderedDict()
+_IMMUTABLE_GIT_CACHE_MAX = 1024
+
+
+def immutable_git_cache_get(key: Any) -> tuple[bool, Any]:
+    with _IMMUTABLE_GIT_LOCK:
+        if key in _IMMUTABLE_GIT_CACHE:
+            _IMMUTABLE_GIT_CACHE.move_to_end(key)
+            return True, _IMMUTABLE_GIT_CACHE[key]
+    return False, None
+
+
+def immutable_git_cache_set(key: Any, value: Any) -> None:
+    with _IMMUTABLE_GIT_LOCK:
+        _IMMUTABLE_GIT_CACHE[key] = value
+        _IMMUTABLE_GIT_CACHE.move_to_end(key)
+        while len(_IMMUTABLE_GIT_CACHE) > _IMMUTABLE_GIT_CACHE_MAX:
+            _IMMUTABLE_GIT_CACHE.popitem(last=False)
+
+
+_STATIC_FILE_CACHE = PathLRUCache(maxsize=64)
+
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[tuple[Any, ...], tuple[float | None, Future]] = {}
 CACHE_TTL_SEC = 4.0
 PROJECTS_CACHE_TTL_SEC = 15.0
 AUDIT_STATE_CACHE_TTL_SEC = 30.0
-_STATUS_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="git-status")
-_STATUS_SLOTS = threading.BoundedSemaphore(12)
+_STATUS_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="git-status")
+_STATUS_SLOTS = threading.BoundedSemaphore(16)
 STATUS_TTL_SEC = 5.0
 STATUS_WAIT_SEC = 0.15  # Shared by all worktrees in one dashboard snapshot.
 
@@ -437,10 +597,7 @@ def _save_persisted_auto_start_stages(
         "reset_suppressed": sup_payload,
     }
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _unique_tmp_path(path)
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_write_json(path, payload, indent=2)
     except OSError:
         pass
 
@@ -530,7 +687,10 @@ MODEL_OVERRIDE_HEADING_RE = re.compile(
     r"^#{2,3}\s+(?:Workflow\s+Model\s+Overrides|Agent\s+Model\s+Overrides|Model\s+Overrides|Model\s+Routing)\b",
     re.IGNORECASE,
 )
-VALID_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+_THINKING_LEVEL_ORDER: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+VALID_THINKING_LEVELS: tuple[str, ...] = tuple(
+    lvl for lvl in _THINKING_LEVEL_ORDER if lvl in _PLATFORM_VALID_THINKING_LEVELS
+)
 PIPELINE_ROLE_ALIASES: dict[str, str] = {
     "product manager": "product-manager",
     "product-manager": "product-manager",
@@ -611,7 +771,8 @@ EXIT_FOOTER_RE = re.compile(
     re.M,
 )
 OUTPUT_TRUNCATED_RE = re.compile(
-    r"Response was truncated:.*output token limit|reached its output token limit"
+    f"(?:{_PLATFORM_OUTPUT_TRUNCATED_RE.pattern})"
+    r"|Response was truncated:.*output token limit|reached its output token limit"
     r"|(?:stopReason|finish_reason|finishReason)\s*[=:\s\"']+(?:length|MAX_TOKENS|max_output_tokens)\b"
     r"|truncated\s+(?:due\s+to|at|by)\s+(?:MAX_TOKENS|max_output_tokens)\b",
     re.I,
@@ -634,33 +795,9 @@ TICK_LOG_RE = re.compile(
 TICKET_ID_RE = re.compile(r"^[A-Z]{2,10}-\d+[A-Z0-9-]*$")
 VERSION_DIR_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
 
-EPHEMERAL_PI_ENV_KEYS = (
-    "PI_SESSION_FILE",
-    "PI_SESSION_ID",
-    "PI_PROVIDER",
-    "PI_MODEL",
-    "PI_REASONING_LEVEL",
-    "PI_CODING_AGENT",
-    "AI_AGENT",
-)
-
-
 def _clean_pi_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Strip ephemeral pi-profile launch state so dispatched workers resolve the real ~/.pi/agent dir."""
-    env = dict(os.environ if base_env is None else base_env)
-    agent_dir = env.get("PI_CODING_AGENT_DIR", "")
-    if ".pi-profile-switch/instances/" in agent_dir.replace("\\", "/"):
-        env.pop("PI_CODING_AGENT_DIR", None)
-    for key in EPHEMERAL_PI_ENV_KEYS:
-        env.pop(key, None)
-    path_val = env.get("PATH")
-    if path_val and ".pi-profile-switch/instances/" in path_val.replace("\\", "/"):
-        cleaned_parts = [
-            part for part in path_val.split(os.pathsep)
-            if ".pi-profile-switch/instances/" not in part.replace("\\", "/")
-        ]
-        env["PATH"] = os.pathsep.join(cleaned_parts)
-    return env
+    return clean_pi_child_env(base_env, strip_all_agent_dir=False)
 
 
 def _command_output(cmd: list[str], timeout: float = 4.0, *, env: dict[str, str] | None = None) -> str | None:
@@ -733,29 +870,6 @@ def parse_iso_utc(ts: str | None) -> float | None:
         return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
     except Exception:
         return None
-
-
-def pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    if os.name == "posix":
-        stat_p = Path(f"/proc/{pid}/stat")
-        try:
-            raw = stat_p.read_text(encoding="utf-8", errors="replace")
-            state = raw.rsplit(") ", 1)[1].split()[0]
-            if state in ("Z", "X"):
-                return False
-        except (OSError, IndexError):
-            pass
-    return True
 
 
 def win_to_posix_path(raw: str) -> Path | None:

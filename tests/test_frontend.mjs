@@ -22,6 +22,8 @@ const APP_JS = fs.readFileSync(path.join(ROOT, "app.js"), "utf8");
 const PERSISTENCE_JS = fs.readFileSync(path.join(ROOT, "persistence-pipeline.js"), "utf8");
 const OFFICE3D_JS = fs.readFileSync(path.join(ROOT, "office3d.js"), "utf8");
 const STYLES_CSS = fs.readFileSync(path.join(ROOT, "styles.css"), "utf8");
+const APP_SCRIPT = new vm.Script(APP_JS, { filename: "app.js" });
+const PERSISTENCE_SCRIPT = new vm.Script(PERSISTENCE_JS, { filename: "persistence-pipeline.js" });
 
 // ---------- Lightweight HTML-parsing DOM harness for real app.js execution ----------
 
@@ -861,7 +863,7 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, r
             id: "persistence",
             name: "Persistence",
             stages: [
-              { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", kind: "orchestrator", status: "idle", verdict: "" },
+              { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENT] PRs", kind: "orchestrator", status: "idle", verdict: "" },
               { id: "quality-gates", index: 2, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates", status: "idle", verdict: "" },
               { id: "art-reviewer", index: 3, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "idle", verdict: "" },
               { id: "code-review", index: 4, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: "idle", verdict: "" },
@@ -881,14 +883,14 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, r
             min_threads: 1,
             max_threads: 16,
             model: "gpt-6.3-astra",
-            pr_title_marker: "[PERSISTENCE]",
+            pr_title_marker: "[PERSISTENT]",
             pr_poll_interval_seconds: 30,
             skill_available: true,
           },
           active_pr: null,
           pr_watch: {
             enabled: true,
-            title_marker: "[PERSISTENCE]",
+            title_marker: "[PERSISTENT]",
             poll_interval_seconds: 30,
             last_checked_utc: "",
             last_error: "",
@@ -979,6 +981,7 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, r
   };
 
   const timers = [];
+  const intervals = [];
   const sandbox = {
     window: windowObj,
     document: doc,
@@ -996,7 +999,10 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, r
       return timers.length;
     },
     clearTimeout() {},
-    setInterval: () => 1,
+    setInterval: (fn, ms) => {
+      intervals.push({ fn, ms });
+      return intervals.length;
+    },
     clearInterval() {},
     requestAnimationFrame: (fn) => fn(),
     encodeURIComponent,
@@ -1016,14 +1022,14 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null, r
   sandbox.globalThis = sandbox;
 
   vm.createContext(sandbox);
-  vm.runInContext(PERSISTENCE_JS, sandbox, { filename: "persistence-pipeline.js" });
-  vm.runInContext(APP_JS, sandbox, { filename: "app.js" });
+  PERSISTENCE_SCRIPT.runInContext(sandbox);
+  APP_SCRIPT.runInContext(sandbox);
 
   async function flush() {
     for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
   }
 
-  return { doc, windowObj, apiCalls, office3dCalls, savedOverrides, storageStore, historyCalls, flush };
+  return { doc, windowObj, apiCalls, office3dCalls, savedOverrides, storageStore, historyCalls, intervals, flush };
 }
 
 // ---------- Component Tests ----------
@@ -3231,7 +3237,7 @@ test("Topbar pipeline switch flips cleanly between Standard and isolated Persist
   assert.equal(windowObj.PersistencePipeline.isActive(), false);
 });
 
-test("Persistence Auto PR Watch checks [PERSISTENCE] PRs, activates a matching PR, omits removed Stage 1 plan upload, and renders output tabs", async () => {
+test("Persistence Auto PR Watch checks [PERSISTENT] PRs, activates a matching PR, omits removed Stage 1 plan upload, and renders output tabs", async () => {
   const posted = [];
   let activePr = null;
   let orchState = {
@@ -3251,7 +3257,7 @@ test("Persistence Auto PR Watch checks [PERSISTENCE] PRs, activates a matching P
   let openMatching = [
     {
       number: 99,
-      title: "[PERSISTENCE] Add caching layer",
+      title: "[PERSISTENT] Add caching layer",
       head_branch: "feat/cache",
       base_branch: "main",
       head_sha: "abc1234",
@@ -3266,7 +3272,7 @@ test("Persistence Auto PR Watch checks [PERSISTENCE] PRs, activates a matching P
       id: "persistence",
       name: "Persistence",
       stages: [
-        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", kind: "orchestrator", status: orchState.status, verdict: orchState.verdict },
+        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENT] PRs", kind: "orchestrator", status: orchState.status, verdict: orchState.verdict },
         { id: "quality-gates", index: 2, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates", status: "idle", verdict: "" },
         { id: "art-reviewer", index: 3, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "idle", verdict: "" },
         { id: "code-review", index: 4, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: "idle", verdict: "" },
@@ -3286,7 +3292,7 @@ test("Persistence Auto PR Watch checks [PERSISTENCE] PRs, activates a matching P
       min_threads: 1,
       max_threads: 16,
       model: "gpt-6.3-astra",
-      pr_title_marker: "[PERSISTENCE]",
+      pr_title_marker: "[PERSISTENT]",
       pr_poll_interval_seconds: 30,
       skill_available: true,
     },
@@ -3294,7 +3300,7 @@ test("Persistence Auto PR Watch checks [PERSISTENCE] PRs, activates a matching P
     active_pr: activePr,
     pr_watch: {
       enabled: true,
-      title_marker: "[PERSISTENCE]",
+      title_marker: "[PERSISTENT]",
       poll_interval_seconds: 30,
       last_checked_utc: "2026-12-16T18:00:00Z",
       last_error: "",
@@ -3322,7 +3328,7 @@ test("Persistence Auto PR Watch checks [PERSISTENCE] PRs, activates a matching P
         posted.push({ url, body, csrf: opts.headers && opts.headers["X-CSRF-Token"] });
         activePr = {
           number: 99,
-          title: "[PERSISTENCE] Add caching layer",
+          title: "[PERSISTENT] Add caching layer",
           head_branch: "feat/cache",
           base_branch: "main",
           head_sha: "abc1234",
@@ -3363,7 +3369,7 @@ test("Persistence Auto PR Watch checks [PERSISTENCE] PRs, activates a matching P
   assert.equal(ws.querySelector('[data-stage-select="codex-persistent-exec"]'), null, "Removed Stage 1 node must not render");
   assert.ok(doc.getElementById("pers-pr-watch-bar"), "Auto PR Watch bar renders");
   assert.ok(doc.getElementById("btn-pers-check-prs"), "Check PRs Now button renders");
-  assert.match(ws.innerHTML, /\[PERSISTENCE\]/);
+  assert.match(ws.innerHTML, /\[PERSISTENT\]/);
   assert.match(ws.innerHTML, /#99/);
 
   // Click Check PRs Now -> posts to /api/persistence/pr-watch/poll with CSRF
@@ -3465,7 +3471,7 @@ test("Persistence pipeline loads cleanly when a repo has zero open PRs and never
             pipeline: {
               id: "persistence",
               name: "Persistence",
-              stages: [{ id: "orchestrator", index: 1, name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", status: "idle" }],
+              stages: [{ id: "orchestrator", index: 1, name: "Orchestrator", skill: "Auto-activates on [PERSISTENT] PRs", status: "idle" }],
             },
             project: {
               id: "no-pr-repo",
@@ -3477,12 +3483,12 @@ test("Persistence pipeline loads cleanly when a repo has zero open PRs and never
               thinking_levels: ["low", "medium", "high", "xhigh", "persistent"],
               default_thinking: "persistent",
               model: "gpt-6.3-astra",
-              pr_title_marker: "[PERSISTENCE]",
+              pr_title_marker: "[PERSISTENT]",
               pr_poll_interval_seconds: 30,
               skill_available: true,
             },
             active_pr: null,
-            pr_watch: { enabled: true, title_marker: "[PERSISTENCE]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
+            pr_watch: { enabled: true, title_marker: "[PERSISTENT]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
             stages: {
               orchestrator: { stage_id: "orchestrator", index: 1, name: "Orchestrator", status: "idle", verdict: "", raw_log_tail: "", last_message: "" },
             },
@@ -3513,7 +3519,7 @@ test("Persistence renders all 5 stages (Orchestrator, Quality Gates, Art Reviewe
       id: "persistence",
       name: "Persistence",
       stages: [
-        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", kind: "orchestrator", status: "idle", verdict: "" },
+        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENT] PRs", kind: "orchestrator", status: "idle", verdict: "" },
         { id: "quality-gates", index: 2, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "quality-gates/run_gates.py", kind: "gates", status: "completed", verdict: "PASS" },
         { id: "art-reviewer", index: 3, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "completed", verdict: "PASS" },
         { id: "code-review", index: 4, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: "failed", verdict: "FAIL" },
@@ -3532,8 +3538,8 @@ test("Persistence renders all 5 stages (Orchestrator, Quality Gates, Art Reviewe
       skill_available: true,
     },
     settings: { stage_remediation_passes: { "quality-gates": 2, "art-reviewer": 1, "code-review": 3 } },
-    active_pr: { number: 12, title: "[PERSISTENCE] Fix parser", head_branch: "fix/parser", base_branch: "main", url: "https://github.com/zunsxl/demo/pull/12" },
-    pr_watch: { enabled: true, title_marker: "[PERSISTENCE]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
+    active_pr: { number: 12, title: "[PERSISTENT] Fix parser", head_branch: "fix/parser", base_branch: "main", url: "https://github.com/zunsxl/demo/pull/12" },
+    pr_watch: { enabled: true, title_marker: "[PERSISTENT]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
     stages: {
       orchestrator: { stage_id: "orchestrator", index: 1, name: "Orchestrator", status: "idle", verdict: "", remediation_passes_used: 0 },
       "quality-gates": { stage_id: "quality-gates", index: 2, name: "Deterministic Quality Gates", status: "completed", verdict: "PASS", command_label: "quality-gates/run_gates.py" },
@@ -3795,7 +3801,7 @@ test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex 
       id: "persistence",
       name: "Persistence",
       stages: [
-        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENCE] PRs", kind: "orchestrator", status: runningStage === "orchestrator" ? "running" : "completed", verdict: runningStage === "orchestrator" ? "" : "PASS" },
+        { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENT] PRs", kind: "orchestrator", status: runningStage === "orchestrator" ? "running" : "completed", verdict: runningStage === "orchestrator" ? "" : "PASS" },
         { id: "quality-gates", index: 2, name: "Deterministic Quality Gates", short_name: "Quality Gates", skill: "run_gates.py", kind: "gates", status: "completed", verdict: "PASS" },
         { id: "art-reviewer", index: 3, name: "Art Reviewer", short_name: "Art Reviewer", skill: "pi-profile art-reviewer", kind: "review", status: "completed", verdict: "SKIP" },
         { id: "code-review", index: 4, name: "Code Review", short_name: "Code Review", skill: "pi-profile code-reviewer", kind: "review", status: runningStage === "code-review" ? "running" : "completed", verdict: runningStage === "code-review" ? "" : "PASS" },
@@ -3822,8 +3828,8 @@ test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex 
     stage_overrides: {
       "code-review": { provider: "openai-codex", model: "gpt-5.4", thinking: "medium" },
     },
-    active_pr: { number: 7, title: "[PERSISTENCE] Test", head_branch: "feat/test", base_branch: "main" },
-    pr_watch: { enabled: true, title_marker: "[PERSISTENCE]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
+    active_pr: { number: 7, title: "[PERSISTENT] Test", head_branch: "feat/test", base_branch: "main" },
+    pr_watch: { enabled: true, title_marker: "[PERSISTENT]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
     stages: {
       orchestrator: {
         stage_id: "orchestrator",
@@ -3923,6 +3929,195 @@ test("Persistence UI supports model Reset button, SKIP badge/prereqs, non-Codex 
   assert.equal(doc.getElementById("btn-pers-stage-start").disabled, false, "Art Reviewer SKIP satisfies Release prerequisites");
 });
 
+test("Milestone 3: index.html uses local vendored /vendor/three/ importmap (no CDN) and office3d.js defines pause/resume/dispose", () => {
+  const importMapMatch = INDEX_HTML.match(/<script\s+type="importmap">([\s\S]*?)<\/script>/i);
+  assert.ok(importMapMatch, "index.html must include an importmap script");
+  const importMap = JSON.parse(importMapMatch[1]);
+  assert.equal(importMap.imports.three, "/vendor/three/three.module.js");
+  assert.equal(importMap.imports["three/addons/controls/OrbitControls.js"], "/vendor/three/OrbitControls.js");
+  assert.doesNotMatch(INDEX_HTML, /cdn\.jsdelivr\.net/i, "index.html must not reference cdn.jsdelivr.net");
 
+  assert.match(OFFICE3D_JS, /\bpause\s*\(\s*\)\s*\{/, "office3d.js must define pause()");
+  assert.match(OFFICE3D_JS, /\bresume\s*\(\s*\)\s*\{/, "office3d.js must define resume()");
+  assert.match(OFFICE3D_JS, /\bdispose\s*\(\s*\)\s*\{/, "office3d.js must define dispose()");
+});
 
+test("Milestone 3: javascript: PR URLs in Standard PR launch bar and Plan drawer are neutralized", async () => {
+  const { doc, flush } = createMockRuntime({}, async ({ url }) => {
+    if (url.startsWith("/api/github/prs")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          repo: "zunsxl/the-winds-of-murim",
+          checked_utc: "2026-12-13T00:55:00Z",
+          prs: [
+            {
+              number: 19,
+              title: "v0.2.0: Malicious Link Test",
+              branch: "v0.2.0-spec",
+              version: "v0.2.0",
+              url: "javascript:alert(1)",
+              head_sha: "abc123",
+              pipeline_status: "idle",
+              spec_overrides: {},
+              has_product_spec: true,
+            },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith("/api/plan/status")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          project: "the-winds-of-murim",
+          available: true,
+          suggested_version: "v0.3.0",
+          defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+          busy: false,
+          run: {
+            id: "plan-run-1",
+            status: "completed",
+            version: "v0.3.0",
+            filename: "plan.md",
+            pr_number: 42,
+            pr_url: "javascript:alert(2)",
+            log_tail: "Completed plan run.",
+          },
+        }),
+      };
+    }
+    return undefined;
+  });
+  await flush();
 
+  const prBar = doc.getElementById("pr-launch-bar");
+  assert.match(prBar.textContent, /PR #19: v0\.2\.0: Malicious Link Test/);
+  assert.equal(prBar.querySelectorAll("a").length, 0, "javascript: PR URL must not render an anchor tag in PR launch bar");
+  assert.doesNotMatch(prBar.innerHTML, /href\s*=\s*["']\s*javascript:/i);
+
+  doc.getElementById("btn-upload-plan").click();
+  await flush();
+  const planStatus = doc.getElementById("plan-run-status");
+  assert.match(planStatus.textContent, /Completed plan run\./);
+  assert.equal(planStatus.querySelectorAll("a").length, 0, "javascript: PR URL must not render an anchor tag in Plan drawer");
+  assert.doesNotMatch(planStatus.innerHTML, /href\s*=\s*["']\s*javascript:/i);
+});
+
+test("Milestone 3: 304 Not Modified responses from /api/state and /api/persistence/state preserve rendered state cleanly", async () => {
+  // 1. Standard pipeline /api/state -> 200 with ETag on boot, then background poll -> 304 Not Modified
+  let stdExpect304 = false;
+  let std304Count = 0;
+  let stdIfNoneMatch = "";
+  const stdRuntime = createMockRuntime({}, async ({ url, opts, baseState }) => {
+    if (url.startsWith("/api/state")) {
+      if (!stdExpect304) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["etag", 'W/"std-etag-1"']]),
+          json: async () => baseState(),
+        };
+      }
+      std304Count++;
+      stdIfNoneMatch = (opts.headers && opts.headers["If-None-Match"]) || "";
+      return {
+        ok: false,
+        status: 304,
+        json: async () => {
+          throw new Error("304 response body must not be parsed");
+        },
+      };
+    }
+    return undefined;
+  });
+  await stdRuntime.flush();
+
+  const htmlBefore = stdRuntime.doc.getElementById("dag-columns").innerHTML;
+  const summaryBefore = stdRuntime.doc.getElementById("summary-pills").innerHTML;
+  assert.match(htmlBefore, /PRODUCT-MANAGER/);
+  assert.match(htmlBefore, /ARCH-001/);
+
+  stdExpect304 = true;
+  const poll3s = stdRuntime.intervals.find((i) => i.ms === 3000);
+  assert.ok(poll3s, "Standard pipeline registers a 3000ms background poll interval");
+  poll3s.fn();
+  await stdRuntime.flush();
+
+  assert.equal(std304Count, 1);
+  assert.equal(stdIfNoneMatch, 'W/"std-etag-1"');
+  assert.equal(stdRuntime.doc.getElementById("dag-columns").innerHTML, htmlBefore);
+  assert.equal(stdRuntime.doc.getElementById("summary-pills").innerHTML, summaryBefore);
+
+  // 2. Persistence pipeline /api/persistence/state -> 200 with ETag on boot, then poll -> 304 Not Modified
+  let persExpect304 = false;
+  let pers304Count = 0;
+  let persIfNoneMatch = "";
+  const persRuntime = createMockRuntime(
+    {},
+    async ({ url, opts }) => {
+      if (url.startsWith("/api/persistence/state")) {
+        if (!persExpect304) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map([["etag", 'W/"pers-etag-1"']]),
+            json: async () => ({
+              pipeline: {
+                id: "persistence",
+                name: "Persistence",
+                stages: [
+                  { id: "orchestrator", index: 1, name: "Orchestrator", short_name: "Orchestrator", skill: "Auto-activates on [PERSISTENT] PRs", kind: "orchestrator", status: "running", verdict: "" },
+                ],
+              },
+              project: { id: "the-winds-of-murim", name: "the-winds-of-murim", path: "/tmp/demo", local_cloned: true },
+              config: { thinking_levels: ["high", "persistent"], default_thinking: "persistent", skill_available: true },
+              active_pr: { number: 77, title: "[PERSISTENT] Keep State on 304", head_branch: "feat/304", base_branch: "main" },
+              pr_watch: { enabled: true, title_marker: "[PERSISTENT]", poll_interval_seconds: 30, open_matching_prs: [], processed_prs: {} },
+              stages: {
+                orchestrator: {
+                  stage_id: "orchestrator",
+                  index: 1,
+                  name: "Orchestrator",
+                  status: "running",
+                  verdict: "",
+                  raw_log_tail: "preserved log output",
+                },
+              },
+              remediations: [],
+              runs: [],
+            }),
+          };
+        }
+        pers304Count++;
+        persIfNoneMatch = (opts.headers && opts.headers["If-None-Match"]) || "";
+        return {
+          ok: false,
+          status: 304,
+          json: async () => {
+            throw new Error("304 response body must not be parsed");
+          },
+        };
+      }
+      return undefined;
+    },
+    { search: "?pipeline=persistence&project=the-winds-of-murim" }
+  );
+  await persRuntime.flush();
+
+  const logBefore = persRuntime.doc.getElementById("pers-output-log");
+  assert.ok(logBefore, "Persistence output log rendered before 304 poll");
+  assert.equal(logBefore.textContent, "preserved log output");
+
+  persExpect304 = true;
+  persRuntime.windowObj.PersistencePipeline.poll();
+  await persRuntime.flush();
+
+  assert.equal(pers304Count, 1);
+  assert.equal(persIfNoneMatch, 'W/"pers-etag-1"');
+  const logAfter = persRuntime.doc.getElementById("pers-output-log");
+  assert.strictEqual(logAfter, logBefore, "304 poll preserves #pers-output-log DOM node without re-render");
+  assert.equal(logAfter.textContent, "preserved log output");
+});

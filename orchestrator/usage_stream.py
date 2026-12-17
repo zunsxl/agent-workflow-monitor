@@ -12,11 +12,21 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from platform_proc import atomic_write_json as _atomic_write_json  # noqa: E402
+
+USAGE_FLUSH_DEBOUNCE_SEC = 2.5
 
 EXECUTOR_ERROR_RE = re.compile(
     r"agent executor error|Output retries exhausted|Antigravity ACP request aborted",
@@ -43,13 +53,6 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-
-
 def _extract_assistant_text(msg: dict[str, Any]) -> str:
     content = msg.get("content")
     if isinstance(content, str):
@@ -63,6 +66,44 @@ def _extract_assistant_text(msg: dict[str, Any]) -> str:
                     parts.append(txt)
         return "\n".join(parts)
     return ""
+
+
+def _resolve_windows_shebang_cmd(cmd: list[str], env: dict[str, str]) -> list[str]:
+    """On Windows, resolve PATH executables (including `#!` scripts and .cmd/.bat shims) using child env PATH."""
+    if os.name != "nt" or not cmd or not cmd[0]:
+        return cmd
+    prog = cmd[0]
+    path_env = env.get("PATH") or env.get("Path") or os.environ.get("PATH") or ""
+    if os.sep in prog or "/" in prog:
+        search_dirs: list[Path | None] = [None]
+    else:
+        search_dirs = [Path(d) for d in path_env.split(os.pathsep) if d]
+
+    for base in search_dirs:
+        cand = Path(prog) if base is None else (base / prog)
+        if cand.is_file():
+            suf = cand.suffix.lower()
+            if suf in (".exe", ".com"):
+                return [str(cand), *cmd[1:]]
+            if suf in (".cmd", ".bat"):
+                return ["cmd.exe", "/c", str(cand), *cmd[1:]]
+            try:
+                with cand.open("rb") as fh:
+                    first_line = fh.readline(512).decode("utf-8", errors="replace").strip()
+            except OSError:
+                first_line = ""
+            if first_line.startswith("#!"):
+                interp = first_line[2:].strip()
+                if interp and Path(interp).is_file():
+                    return [interp, str(cand), *cmd[1:]]
+        if base is not None and not Path(prog).suffix:
+            for ext in (".exe", ".com", ".cmd", ".bat"):
+                ext_cand = base / f"{prog}{ext}"
+                if ext_cand.is_file():
+                    if ext in (".cmd", ".bat"):
+                        return ["cmd.exe", "/c", str(ext_cand), *cmd[1:]]
+                    return [str(ext_cand), *cmd[1:]]
+    return cmd
 
 
 def _summarize_tool_args(tool_name: str, args: Any) -> str:
@@ -120,31 +161,40 @@ def run_streaming_agent(
 
     saw_json_events = False
     last_assistant_text = ""
-    raw_tail_chunks: list[str] = []
     detected_error_reason = ""
     detected_truncated = False
+    last_flush_mono = 0.0
 
-    def _flush_usage() -> None:
+    def _flush_usage(*, force: bool = False) -> None:
+        nonlocal last_flush_mono
         if usage_path is None:
+            return
+        now_mono = time.monotonic()
+        if not force and last_flush_mono > 0.0 and (now_mono - last_flush_mono) < USAGE_FLUSH_DEBOUNCE_SEC:
             return
         usage_rec["updated_utc"] = _utc_now()
         try:
             _atomic_write_json(usage_path, usage_rec)
+            last_flush_mono = now_mono
         except OSError:
             pass
 
     if usage_path is not None:
-        _flush_usage()
+        _flush_usage(force=True)
 
     use_pipe = popen_fn is _REAL_POPEN
+    child_env = dict(env)
+    child_env.setdefault("PYTHONUTF8", "1")
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    spawn_cmd = _resolve_windows_shebang_cmd(cmd, child_env) if use_pipe else cmd
     with log_path.open("a", encoding="utf-8", buffering=1) as log_fh:
         proc = popen_fn(
-            cmd,
+            spawn_cmd,
             cwd=str(cwd),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if use_pipe else log_fh,
             stderr=subprocess.STDOUT,
-            env=env,
+            env=child_env,
             start_new_session=True,
         )
         if on_spawn is not None:
@@ -171,9 +221,6 @@ def run_streaming_agent(
 
                     if parsed is None:
                         log_fh.write(line_str + "\n")
-                        raw_tail_chunks.append(line_str)
-                        if len(raw_tail_chunks) > 200:
-                            raw_tail_chunks = raw_tail_chunks[-120:]
                         if MEDIA_BUDGET_RE.search(line_str):
                             detected_error_reason = "media_budget_exceeded"
                         elif EXECUTOR_ERROR_RE.search(line_str) and not detected_error_reason:
@@ -187,13 +234,13 @@ def run_streaming_agent(
 
                     if ev_type == "turn_start":
                         usage_rec["turns"] += 1
-                        _flush_usage()
+                        _flush_usage(force=False)
                     elif ev_type == "tool_execution_start":
                         usage_rec["tool_calls"] += 1
                         tname = str(parsed.get("toolName") or "tool")
                         brief_arg = _summarize_tool_args(tname, parsed.get("args"))
                         log_fh.write(f"[turn {usage_rec['turns']}] tool={tname}" + (f" {brief_arg}" if brief_arg else "") + "\n")
-                        _flush_usage()
+                        _flush_usage(force=False)
                     elif ev_type == "message_end":
                         msg = parsed.get("message")
                         if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -246,7 +293,7 @@ def run_streaming_agent(
                                     detected_error_reason = "media_budget_exceeded"
                                 elif EXECUTOR_ERROR_RE.search(txt) and not detected_error_reason:
                                     detected_error_reason = "executor_error"
-                            _flush_usage()
+                            _flush_usage(force=True)
                     elif ev_type == "agent_settled" and parsed.get("aborted"):
                         if not detected_error_reason:
                             detected_error_reason = "aborted"
@@ -276,7 +323,7 @@ def run_streaming_agent(
     usage_rec["exit_reason"] = exit_reason
     usage_rec["wasted"] = bool(rc != 0 or exit_reason not in ("", "ok"))
     usage_rec["completed_utc"] = done
-    _flush_usage()
+    _flush_usage(force=True)
 
     return {
         "exit_code": rc,

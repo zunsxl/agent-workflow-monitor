@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,26 @@ BROWSER_CANDIDATES: tuple[Path, ...] = (
     Path("/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe"),
 )
 
+WIN_BROWSER_CANDIDATES: tuple[Path, ...] = (
+    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+    Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+)
+
 VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
+
+ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+MAX_IMAGE_BYTES: int = 25 * 1024 * 1024  # 25 MiB
+_IMAGE_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+_CACHED_DESKTOP_DIR: Path | None = None
 
 
 def _read_env_local_value(repo_root: Path, key: str) -> str:
@@ -55,6 +75,8 @@ def _read_env_local_value(repo_root: Path, key: str) -> str:
 
 def _win_path_to_posix(raw_path: str) -> Path:
     s = raw_path.strip().strip('"').strip("'")
+    if os.name == "nt":
+        return Path(s).expanduser()
     m = re.match(r"^([A-Za-z]):[/\\](.*)$", s)
     if m:
         drive = m.group(1).lower()
@@ -63,13 +85,31 @@ def _win_path_to_posix(raw_path: str) -> Path:
     return Path(s).expanduser()
 
 
-def resolve_desktop_dir(repo_root: Path | None = None) -> Path:
-    """Resolve the Windows Desktop directory dynamically without hardcoded user paths."""
-    env_val = os.environ.get("WIN_DESKTOP_DIR", "").strip()
-    if not env_val and repo_root is not None:
-        env_val = _read_env_local_value(repo_root, "WIN_DESKTOP_DIR")
-    if env_val:
-        return _win_path_to_posix(env_val)
+def _detect_system_desktop_dir() -> Path:
+    """Resolve the system/Windows Desktop directory using fast paths before PowerShell."""
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    if userprofile:
+        cand = _win_path_to_posix(userprofile) / "Desktop"
+        if cand.is_dir():
+            return cand
+
+    onedrive = os.environ.get("OneDrive", "").strip() or os.environ.get("OneDriveConsumer", "").strip()
+    if onedrive:
+        cand = _win_path_to_posix(onedrive) / "Desktop"
+        if cand.is_dir():
+            return cand
+
+    if os.name != "nt":
+        wsl_users_root = Path("/mnt/c/Users")
+        if wsl_users_root.is_dir():
+            user_name = (os.environ.get("LOGNAME") or os.environ.get("USER") or "").strip()
+            if user_name and "/" not in user_name and "\\" not in user_name and ".." not in user_name:
+                for cand in (
+                    wsl_users_root / user_name / "Desktop",
+                    wsl_users_root / user_name / "OneDrive" / "Desktop",
+                ):
+                    if cand.is_dir():
+                        return cand
 
     ps_exe = shutil.which("powershell.exe")
     if ps_exe:
@@ -93,24 +133,39 @@ def resolve_desktop_dir(repo_root: Path | None = None) -> Path:
             if proc.returncode == 0 and win_desktop:
                 raw_win = win_desktop[-1].strip()
                 if raw_win:
-                    wslpath = shutil.which("wslpath")
-                    if wslpath:
-                        wp = subprocess.run(
-                            [wslpath, "-u", raw_win],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                            text=True,
-                            timeout=5,
-                            check=False,
-                        )
-                        if wp.returncode == 0 and wp.stdout.strip():
-                            return Path(wp.stdout.strip())
+                    if os.name != "nt":
+                        wslpath = shutil.which("wslpath")
+                        if wslpath:
+                            wp = subprocess.run(
+                                [wslpath, "-u", raw_win],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,
+                                text=True,
+                                timeout=5,
+                                check=False,
+                            )
+                            if wp.returncode == 0 and wp.stdout.strip():
+                                return Path(wp.stdout.strip())
                     return _win_path_to_posix(raw_win)
         except Exception:
             pass
 
     return Path.home() / "Desktop"
+
+
+def resolve_desktop_dir(repo_root: Path | None = None) -> Path:
+    """Resolve the Windows Desktop directory dynamically, caching system detection once per process."""
+    global _CACHED_DESKTOP_DIR
+    env_val = os.environ.get("WIN_DESKTOP_DIR", "").strip()
+    if not env_val and repo_root is not None:
+        env_val = _read_env_local_value(repo_root, "WIN_DESKTOP_DIR")
+    if env_val:
+        return _win_path_to_posix(env_val)
+
+    if _CACHED_DESKTOP_DIR is None:
+        _CACHED_DESKTOP_DIR = _detect_system_desktop_dir()
+    return _CACHED_DESKTOP_DIR
 
 
 def find_headless_browser() -> Path | None:
@@ -120,7 +175,8 @@ def find_headless_browser() -> Path | None:
         p = _win_path_to_posix(override)
         if p.is_file():
             return p
-    for cand in BROWSER_CANDIDATES:
+    candidates = WIN_BROWSER_CANDIDATES if os.name == "nt" else BROWSER_CANDIDATES
+    for cand in candidates:
         if cand.is_file():
             return cand
     for name in ("msedge.exe", "chrome.exe", "chromium", "chromium-browser", "google-chrome"):
@@ -131,6 +187,8 @@ def find_headless_browser() -> Path | None:
 
 
 def _to_windows_path(path: Path) -> str:
+    if os.name == "nt":
+        return str(path.resolve())
     wslpath = shutil.which("wslpath")
     if wslpath:
         proc = subprocess.run(
@@ -147,25 +205,85 @@ def _to_windows_path(path: Path) -> str:
     return str(path)
 
 
-def _encode_image_data_uri(img_path: Path) -> str | None:
-    if not img_path.is_file():
+def _windows_path_to_file_uri(win_path: str) -> str:
+    """Convert a Windows path (drive or UNC) to a properly percent-encoded file:/// URI."""
+    norm = win_path.replace("\\", "/")
+    if norm.startswith("//"):
+        parts = [seg for seg in norm.lstrip("/").split("/") if seg]
+        encoded = "/".join(urllib.parse.quote(seg, safe="") for seg in parts)
+        return f"file://{encoded}"
+    m = re.match(r"^([A-Za-z]):/(.*)$", norm)
+    if m:
+        drive = m.group(1)
+        rest_parts = m.group(2).split("/")
+        encoded_rest = "/".join(urllib.parse.quote(seg, safe="") for seg in rest_parts)
+        return f"file:///{drive}:/{encoded_rest}"
+    parts = norm.lstrip("/").split("/")
+    encoded = "/".join(urllib.parse.quote(seg, safe="") for seg in parts)
+    return f"file:///{encoded}"
+
+
+def _encode_image_data_uri(img_path: Path, max_bytes: int = MAX_IMAGE_BYTES) -> str | None:
+    try:
+        if not img_path.is_file():
+            return None
+        ext = img_path.suffix.lower()
+        if ext not in ALLOWED_IMAGE_EXTENSIONS:
+            return None
+        st = img_path.stat()
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        with img_path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if not raw or len(raw) > max_bytes:
+            return None
+    except OSError:
         return None
-    mime, _ = mimetypes.guess_type(str(img_path))
-    mime = mime or "image/png"
-    raw = img_path.read_bytes()
+    mime = _IMAGE_MIME_TYPES.get(ext) or mimetypes.guess_type(str(img_path))[0] or "image/png"
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
 
 def _resolve_image(raw_path: str, base_dirs: list[Path]) -> Path | None:
-    if not raw_path:
+    if not raw_path or not isinstance(raw_path, str) or "\x00" in raw_path:
         return None
-    p = Path(raw_path)
-    if p.is_absolute() and p.is_file():
-        return p
+    norm_raw = raw_path.replace("\\", "/")
+    if ".." in Path(norm_raw).parts:
+        return None
+
+    resolved_bases: list[Path] = []
     for base in base_dirs:
-        cand = (base / raw_path).resolve()
-        if cand.is_file():
+        try:
+            resolved_bases.append(base.resolve())
+        except OSError:
+            continue
+    if not resolved_bases:
+        return None
+
+    p = Path(raw_path)
+    if p.is_absolute():
+        try:
+            cand = p.resolve()
+        except OSError:
+            return None
+        if (
+            any(cand.is_relative_to(base) for base in resolved_bases)
+            and cand.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS
+            and cand.is_file()
+        ):
+            return cand
+        return None
+
+    for base in resolved_bases:
+        try:
+            cand = (base / p).resolve()
+        except OSError:
+            continue
+        if (
+            cand.is_relative_to(base)
+            and cand.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS
+            and cand.is_file()
+        ):
             return cand
     return None
 
@@ -325,6 +443,7 @@ def render_look_lock_html(
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';" />
 <title>{esc(version)} Look-Lock Review</title>
 <style>
   @page {{
@@ -554,6 +673,25 @@ def render_look_lock_html(
 """
 
 
+def _needs_no_sandbox(is_windows_exe: bool) -> bool:
+    """Only pass --no-sandbox on Linux/WSL browsers when required; never on native Windows."""
+    if os.name == "nt" or is_windows_exe:
+        return False
+    if os.environ.get("LOOK_LOCK_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True
+    if Path("/.dockerenv").exists():
+        return True
+    try:
+        proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+        if "microsoft" in proc_ver or "wsl" in proc_ver:
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def convert_html_to_pdf(html_content: str, output_pdf: Path, browser_path: Path | None = None) -> Path:
     """Convert HTML string to PDF via headless Windows Edge/Chrome without third-party deps."""
     browser = browser_path or find_headless_browser()
@@ -568,18 +706,29 @@ def convert_html_to_pdf(html_content: str, output_pdf: Path, browser_path: Path 
 
     # Place temp HTML alongside output PDF so Windows Edge can read it without UNC/WSL path issues
     tmp_dir = output_pdf.parent if is_windows_exe else Path(tempfile.gettempdir())
-    tmp_html = tmp_dir / f".look-lock-{os.getpid()}.tmp.html"
+    tmp_html: Path | None = None
     try:
-        tmp_html.write_text(html_content, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=tmp_dir,
+            prefix=".look-lock-",
+            suffix=".html",
+            delete=False,
+        ) as fh:
+            fh.write(html_content)
+            tmp_html = Path(fh.name)
+
+        sandbox_flags = ["--no-sandbox"] if _needs_no_sandbox(is_windows_exe) else []
         if is_windows_exe:
             win_out = _to_windows_path(output_pdf)
             win_html = _to_windows_path(tmp_html)
-            html_uri = "file:///" + win_html.replace("\\", "/")
+            html_uri = _windows_path_to_file_uri(win_html)
             cmd = [
                 str(browser),
                 "--headless=new",
                 "--disable-gpu",
-                "--no-sandbox",
+                *sandbox_flags,
                 "--no-pdf-header-footer",
                 f"--print-to-pdf={win_out}",
                 html_uri,
@@ -589,7 +738,7 @@ def convert_html_to_pdf(html_content: str, output_pdf: Path, browser_path: Path 
                 str(browser),
                 "--headless",
                 "--disable-gpu",
-                "--no-sandbox",
+                *sandbox_flags,
                 "--no-pdf-header-footer",
                 f"--print-to-pdf={output_pdf}",
                 tmp_html.resolve().as_uri(),
@@ -611,7 +760,8 @@ def convert_html_to_pdf(html_content: str, output_pdf: Path, browser_path: Path 
             )
         return output_pdf
     finally:
-        tmp_html.unlink(missing_ok=True)
+        if tmp_html is not None:
+            tmp_html.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -631,7 +781,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = args.manifest.resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     version = args.version or str(manifest.get("version") or "").strip()
-    if not version or not VERSION_RE.match(version):
+    if not version or not VERSION_RE.match(version) or ".." in version or "/" in version or "\\" in version:
         raise SystemExit(f"Invalid or missing version label: '{version}' (expected vX.Y.Z)")
 
     repo_root = args.repo_root.resolve() if args.repo_root else Path.cwd().resolve()

@@ -10,8 +10,11 @@ from server.services.telemetry_service import collect_token_telemetry, collect_u
 
 def handle_get(handler: Any, path: str, qs: dict[str, list[str]], project_id: str | None) -> bool:
     if path == "/api/usage":
-        proj, _ = handler.config.resolve_project(project_id)
-        refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+        proj, _, err_status, err_msg = handler._resolve_strict_project(project_id)
+        if proj is None:
+            handler.send_json({"error": err_msg}, status=err_status)
+            return True
+        refresh = handler.parse_bool_qs(qs, "refresh", False)
         p_dir = Path(proj["path"]) if proj.get("path") else Path.home()
         handler.send_json(collect_usage_snapshot(p_dir, force_refresh=refresh))
         return True

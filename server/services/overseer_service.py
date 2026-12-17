@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -45,15 +46,139 @@ from server.state import (
     _OVERSEER_READY_SINCE,
     _clean_pi_child_env,
     _invalidate_project_cache,
-    _unique_tmp_path,
     agent_registry,
+    atomic_write_text,
+    file_lock,
+    get_striped_lock,
     parse_iso_utc,
     pid_alive,
+    proc_start_ticks,
     run_cmd,
+    safe_getpgid,
     safe_read_json,
     safe_read_tail,
     srv_attr,
+    terminate_process_tree,
+    valid_github_slug,
 )
+
+_OVERSEER_STRIPE_META_LOCK = threading.Lock()
+_OVERSEER_STRIPE_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+_OVERSEER_MAPS_LOCK = threading.Lock()
+_OVERSEER_GENERATIONS: dict[tuple[str, str], int] = {}
+_OVERSEER_HB_MEM: OrderedDict[tuple[str, str], str] = OrderedDict()
+_OVERSEER_ARCHIVED_SKIP: OrderedDict[tuple[str, str], tuple[int, int, int, int]] = OrderedDict()
+_OVERSEER_PR_MERGE_TTL_EFFECTIVE_SEC = max(45.0, float(OVERSEER_PR_MERGE_CACHE_TTL_SEC))
+_OVERSEER_MAP_MAX = 512
+
+
+def _overseer_key(orch_dir: Path, version: str) -> tuple[str, str]:
+    try:
+        o_key = str(orch_dir.resolve())
+    except OSError:
+        o_key = str(orch_dir)
+    return (o_key, str(version))
+
+
+def _overseer_version_lock(orch_dir: Path, version: str) -> threading.RLock:
+    """Return a striped reentrant lock scoped to ``(orch_dir_resolved, version)``."""
+    return get_striped_lock(_OVERSEER_STRIPE_LOCKS, _OVERSEER_STRIPE_META_LOCK, _overseer_key(orch_dir, version), reentrant=True)
+
+
+def _bump_overseer_gen(key: tuple[str, str]) -> int:
+    with _OVERSEER_MAPS_LOCK:
+        gen = _OVERSEER_GENERATIONS.get(key, 0) + 1
+        _OVERSEER_GENERATIONS[key] = gen
+        if len(_OVERSEER_GENERATIONS) > _OVERSEER_MAP_MAX:
+            _OVERSEER_GENERATIONS.pop(next(iter(_OVERSEER_GENERATIONS)), None)
+        return gen
+
+
+def _get_overseer_gen(key: tuple[str, str]) -> int:
+    with _OVERSEER_MAPS_LOCK:
+        return _OVERSEER_GENERATIONS.get(key, 0)
+
+
+def _prune_bounded_map(mapping: dict[Any, Any], max_size: int = _OVERSEER_MAP_MAX) -> None:
+    """Evict oldest entries from ``mapping`` while preserving insertion/timestamp order."""
+    while len(mapping) > max_size:
+        oldest_key = next(iter(mapping))
+        mapping.pop(oldest_key, None)
+
+
+def _stat_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _terminate_overseer_proc(pgid: Any, pid: Any) -> bool:
+    """Cross-platform Overseer termination honoring server._terminate_pgid_or_pid mocks in tests."""
+    fn = srv_attr("_terminate_pgid_or_pid")
+    if callable(fn):
+        return bool(fn(pgid, pid))
+    pid_i = pid if isinstance(pid, int) and pid > 0 else None
+    pgid_i = pgid if isinstance(pgid, int) and pgid > 0 else None
+    target_pid = pid_i if pid_i is not None else pgid_i
+    return terminate_process_tree(target_pid, pgid_i)
+
+
+def _overseer_popen_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags} if flags else {}
+    return {"start_new_session": True}
+
+
+class _OverseerLogLease:
+    """Cross-platform writable turn-log proxy pairing a log file handle with a platform_proc file_lock."""
+
+    def __init__(self, fh: Any, lock_cm: Any) -> None:
+        self._fh = fh
+        self._lock_cm = lock_cm
+        self._closed = False
+
+    def fileno(self) -> int:
+        return self._fh.fileno()
+
+    def write(self, s: str) -> int:
+        n = self._fh.write(s)
+        self._fh.flush()
+        return n
+
+    def flush(self) -> None:
+        self._fh.flush()
+
+    def truncate(self, size: int | None = None) -> int:
+        if size is None:
+            return self._fh.truncate()
+        return self._fh.truncate(size)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._fh.flush()
+        except OSError:
+            pass
+        try:
+            self._fh.close()
+        except OSError:
+            pass
+        if self._lock_cm is not None:
+            try:
+                self._lock_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    def __enter__(self) -> _OverseerLogLease:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
 
 def _overseer_dir(orch_dir: Path, version: str) -> Path:
@@ -117,11 +242,15 @@ def _resolve_overseer_models(
     project_dir: Path | None,
     orch_dir: Path | None,
     version: str,
+    role_defaults: dict[str, dict[str, str]] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Resolve effective (overseer_cfg, remediator_cfg) honoring run overrides > user defaults > fallback."""
-    defaults = get_role_defaults(project_dir) if (project_dir and project_dir.is_dir()) else {
-        k: dict(v) for k, v in FALLBACK_ROLE_DEFAULTS.items()
-    }
+    if isinstance(role_defaults, dict):
+        defaults = role_defaults
+    elif project_dir and project_dir.is_dir():
+        defaults = get_role_defaults(project_dir)
+    else:
+        defaults = {k: dict(v) for k, v in FALLBACK_ROLE_DEFAULTS.items()}
     ov_cfg = dict(defaults.get("overseer") or FALLBACK_ROLE_DEFAULTS["overseer"])
     rem_cfg = dict(defaults.get("overseer-remediator") or FALLBACK_ROLE_DEFAULTS["overseer-remediator"])
 
@@ -200,9 +329,7 @@ def _write_overseer_state(orch_dir: Path, version: str, st: dict[str, Any]) -> N
     odir = _overseer_dir(orch_dir, version)
     odir.mkdir(parents=True, exist_ok=True)
     path = odir / "state.json"
-    tmp = _unique_tmp_path(path)
-    tmp.write_text(json.dumps(st, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_text(path, json.dumps(st, indent=2, ensure_ascii=False) + "\n")
 
 
 def _append_overseer_journal(orch_dir: Path, version: str, entry: dict[str, Any]) -> None:
@@ -226,20 +353,22 @@ def _read_overseer_journal(orch_dir: Path, version: str, limit: int = 30) -> lis
     jpath = _overseer_dir(orch_dir, version) / "journal.jsonl"
     if not jpath.is_file():
         return []
-    entries: list[dict[str, Any]] = []
-    try:
-        for line in jpath.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s)
-                if isinstance(obj, dict):
-                    entries.append(obj)
-            except json.JSONDecodeError:
-                continue
-    except OSError:
+    tail_lines = max(limit * 2, 60)
+    max_bytes = max(limit * 8192, 262144)
+    raw_tail = safe_read_tail(jpath, max_lines=tail_lines, max_bytes=max_bytes)
+    if not raw_tail:
         return []
+    entries: list[dict[str, Any]] = []
+    for line in raw_tail.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                entries.append(obj)
+        except json.JSONDecodeError:
+            continue
     return entries[-limit:][::-1]
 
 
@@ -270,13 +399,13 @@ def _check_pr_merged_status(
     github_slug: str | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Query GitHub CLI (`gh`) to verify whether the milestone PR has been merged."""
+    """Query GitHub CLI (`gh`) via a single `--state all` call (45s TTL) to verify whether the milestone PR merged."""
     slug = (github_slug or "").strip() or (srv_attr("_parse_github_slug")(project_dir) or "")
     cache_key = (slug or str(project_dir.resolve()), f"{version}:{pr_number or ''}")
     now = time.monotonic()
-    with _OVERSEER_LOCK:
+    with _OVERSEER_MAPS_LOCK:
         cached = _OVERSEER_PR_MERGE_CACHE.get(cache_key)
-        if cached and not force_refresh and (now - cached[0]) < OVERSEER_PR_MERGE_CACHE_TTL_SEC:
+        if cached and not force_refresh and (now - cached[0]) < _OVERSEER_PR_MERGE_TTL_EFFECTIVE_SEC:
             return dict(cached[1])
 
     result: dict[str, Any] = {
@@ -287,10 +416,11 @@ def _check_pr_merged_status(
         "pr_number": pr_number,
         "error": "",
     }
-    if not slug or not shutil.which("gh"):
+    if not slug or not valid_github_slug(slug) or not shutil.which("gh"):
         result["error"] = "GitHub repository or `gh` CLI unavailable."
-        with _OVERSEER_LOCK:
+        with _OVERSEER_MAPS_LOCK:
             _OVERSEER_PR_MERGE_CACHE[cache_key] = (now, dict(result))
+            _prune_bounded_map(_OVERSEER_PR_MERGE_CACHE, max_size=256)
         return result
 
     def _has_open_impl_pr() -> bool:
@@ -317,68 +447,82 @@ def _check_pr_merged_status(
             return False
 
     try:
-        if pr_number:
-            cmd = [
-                "gh", "pr", "view", str(pr_number),
+        out_all = srv_attr("run_cmd", run_cmd)(
+            [
+                "gh", "pr", "list",
                 "--repo", slug,
-                "--json", "state,mergedAt,number,headRefName,url",
-            ]
-            out = srv_attr("run_cmd", run_cmd)(cmd, timeout=10.0)
-            if out:
-                pdata = json.loads(out)
-                if isinstance(pdata, dict):
-                    state_s = str(pdata.get("state") or "").upper()
-                    merged_at = str(pdata.get("mergedAt") or "")
-                    head_ref = str(pdata.get("headRefName") or "")
-                    result["checked"] = True
-                    result["state"] = state_s or "UNKNOWN"
-                    result["merged_at"] = merged_at
-                    result["pr_number"] = pdata.get("number") or pr_number
-                    is_merged_pr = bool(state_s == "MERGED" or merged_at)
+                "--state", "all",
+                "--limit", "50",
+                "--json", "number,state,mergedAt,headRefName",
+            ],
+            timeout=10.0,
+        )
+        if out_all:
+            arr = json.loads(out_all)
+            if isinstance(arr, list):
+                result["checked"] = True
+                has_state_field = any(isinstance(x, dict) and "state" in x for x in arr)
+                impl_open = None
+                impl_merged = None
+                spec_merged = None
+                by_num = None
+                for item in arr:
+                    if not isinstance(item, dict):
+                        continue
+                    head = str(item.get("headRefName") or "")
+                    st_u = str(item.get("state") or "").upper()
+                    merged_at = str(item.get("mergedAt") or "")
+                    is_m = bool(st_u == "MERGED" or merged_at)
+                    is_o = bool(st_u == "OPEN" or (not st_u and not is_m))
+                    if pr_number and item.get("number") == pr_number and by_num is None:
+                        by_num = item
+                    if head == f"{version}-impl":
+                        if is_m and impl_merged is None:
+                            impl_merged = item
+                        elif is_o and impl_open is None:
+                            impl_open = item
+                    elif head == f"{version}-spec":
+                        if is_m and spec_merged is None:
+                            spec_merged = item
+
+                if impl_merged is not None:
+                    result["merged"] = True
+                    result["state"] = "MERGED"
+                    result["merged_at"] = str(impl_merged.get("mergedAt") or "")
+                    result["pr_number"] = impl_merged.get("number") or result["pr_number"]
+                elif impl_open is not None:
+                    result["merged"] = False
+                    result["state"] = "OPEN"
+                    result["pr_number"] = impl_open.get("number") or result["pr_number"]
+                elif spec_merged is not None:
                     # Do not sleep early if an earlier -spec PR merged while the -impl PR is still OPEN.
-                    if is_merged_pr and head_ref == f"{version}-spec" and _has_open_impl_pr():
+                    # Real `gh --state all` always includes `state` + open PRs in one call; legacy mocks
+                    # without `state` fall back to probing open -impl PRs.
+                    open_impl = False if has_state_field else _has_open_impl_pr()
+                    if open_impl:
                         result["merged"] = False
                         result["state"] = "OPEN"
                     else:
-                        result["merged"] = is_merged_pr
-        if not result["merged"]:
-            cmd_list = [
-                "gh", "pr", "list",
-                "--repo", slug,
-                "--state", "merged",
-                "--limit", "50",
-                "--json", "number,headRefName,mergedAt,url",
-            ]
-            out_list = srv_attr("run_cmd", run_cmd)(cmd_list, timeout=10.0)
-            if out_list:
-                arr = json.loads(out_list)
-                if isinstance(arr, list):
-                    result["checked"] = True
-                    impl_match = None
-                    spec_match = None
-                    for item in arr:
-                        if not isinstance(item, dict):
-                            continue
-                        head = str(item.get("headRefName") or "")
-                        if head == f"{version}-impl" and impl_match is None:
-                            impl_match = item
-                        elif head == f"{version}-spec" and spec_match is None:
-                            spec_match = item
-                    chosen = impl_match
-                    if chosen is None and spec_match is not None and not _has_open_impl_pr():
-                        chosen = spec_match
-                    if chosen is not None:
                         result["merged"] = True
                         result["state"] = "MERGED"
-                        result["merged_at"] = str(chosen.get("mergedAt") or "")
-                        result["pr_number"] = chosen.get("number") or result["pr_number"]
-                    if not result["merged"] and result["state"] == "UNKNOWN":
-                        result["state"] = "OPEN"
+                        result["merged_at"] = str(spec_merged.get("mergedAt") or "")
+                        result["pr_number"] = spec_merged.get("number") or result["pr_number"]
+                elif by_num is not None:
+                    st_u = str(by_num.get("state") or "").upper()
+                    merged_at = str(by_num.get("mergedAt") or "")
+                    is_m = bool(st_u == "MERGED" or merged_at)
+                    result["merged"] = is_m
+                    result["state"] = "MERGED" if is_m else (st_u or "OPEN")
+                    result["merged_at"] = merged_at
+                    result["pr_number"] = by_num.get("number") or result["pr_number"]
+                else:
+                    result["state"] = "OPEN"
     except Exception as exc:
         result["error"] = str(exc)
 
-    with _OVERSEER_LOCK:
+    with _OVERSEER_MAPS_LOCK:
         _OVERSEER_PR_MERGE_CACHE[cache_key] = (now, dict(result))
+        _prune_bounded_map(_OVERSEER_PR_MERGE_CACHE, max_size=256)
     return result
 
 
@@ -525,34 +669,54 @@ def _finish_overseer_turn(
 
 
 def _overseer_process_start(pid: int) -> str | None:
-    """Linux PID reuse guard; a zombie cannot be running a turn."""
-    try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
-        return "dead" if fields[0] in ("Z", "X") else fields[19]
-    except (OSError, IndexError, UnicodeError):
-        return None
+    """Cross-platform PID reuse guard; a Linux zombie cannot be running a turn."""
+    if os.name == "posix":
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            return "dead" if fields[0] in ("Z", "X") else fields[19]
+        except (OSError, IndexError, UnicodeError):
+            return None
+    ticks = proc_start_ticks(pid)
+    return str(ticks) if ticks is not None else None
 
 
 def _overseer_claim_log(path: Path) -> Any:
-    # The child inherits this lease on stdout, even if the monitor exits before publishing its PID.
-    fh = path.open("a", encoding="utf-8", buffering=1)
-    try:
-        if os.name == "posix":
+    """Claim exclusive turn-log lease across POSIX (child-inheritable flock) and Windows (platform_proc.file_lock)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        # The child inherits this lease on stdout, even if the monitor exits before publishing its PID.
+        fh = path.open("a", encoding="utf-8", buffering=1)
+        try:
             import fcntl
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fh
+            return fh
+        except BlockingIOError:
+            fh.close()
+            return None
+        except Exception:
+            fh.close()
+            raise
+    # On Windows, msvcrt byte-locks are mandatory and would block concurrent log tail readers on
+    # current-turn.log itself; lock a sibling `.lock` file via cross-platform `file_lock` instead.
+    lock_cm = file_lock(path.with_suffix(".lock"), blocking=False)
+    try:
+        lock_cm.__enter__()
     except BlockingIOError:
-        fh.close()
         return None
+    try:
+        fh = path.open("a", encoding="utf-8", buffering=1)
     except Exception:
-        fh.close()
+        lock_cm.__exit__(None, None, None)
         raise
+    return _OverseerLogLease(fh, lock_cm)
 
 
 def _overseer_busy(orch_dir: Path, version: str, st: dict[str, Any]) -> bool:
     """Shared locked check for heartbeat, manual triggers, cancellation and snapshots."""
-    key = (str(orch_dir.resolve()), version)
-    if (_OVERSEER_ACTIVE.get(key) or {}).get("busy"):
+    key = _overseer_key(orch_dir, version)
+    with _OVERSEER_MAPS_LOCK:
+        is_active = bool((_OVERSEER_ACTIVE.get(key) or {}).get("busy"))
+    if is_active:
         return True
     if not st.get("busy") and st.get("status") != "intervening":
         return False
@@ -577,30 +741,52 @@ def _overseer_busy(orch_dir: Path, version: str, st: dict[str, Any]) -> bool:
     return False
 
 
-def _cancel_overseer_turn(orch_dir: Path, version: str, st: dict[str, Any]) -> bool:
+def _prepare_cancel_overseer_turn(
+    orch_dir: Path,
+    version: str,
+    st: dict[str, Any],
+) -> tuple[bool, int | None, int | None, bool]:
+    """Validate and stage cancellation under the per-version lock without running termination I/O under lock.
+
+    Returns ``(can_cancel, kill_pgid, kill_pid, had_in_memory_rec)``.
+    """
     if not _overseer_busy(orch_dir, version, st):
-        return False
-    rec = _OVERSEER_ACTIVE.get((str(orch_dir.resolve()), version))
+        return False, None, None, False
+    key = _overseer_key(orch_dir, version)
+    with _OVERSEER_MAPS_LOCK:
+        rec = _OVERSEER_ACTIVE.get(key)
     pid = st.get("pid")
-    if rec:
+    pgid: int | None = pid if st.get("pgid") == pid else None
+    if rec is not None:
         rec["cancel_requested"] = True
         pid = rec.get("pid")
+        pgid = rec.get("pgid") if rec.get("pgid") else (pid if st.get("pgid") == pid else None)
+        return True, pgid, pid if isinstance(pid, int) and pid > 0 else None, True
+
+    # Only terminate a recovered session leader with a matching process identity.
+    if not isinstance(pid, int) or pid <= 0 or st.get("pgid") != pid:
+        return False, None, None, False
+    if st.get("proc_start_ticks"):
+        if srv_attr("_overseer_process_start", _overseer_process_start)(pid) != str(st["proc_start_ticks"]):
+            return False, None, None, False
     else:
-        # Only terminate a recovered session leader with a matching process identity.
-        if not pid or st.get("pgid") != pid:
-            return False
-        if st.get("proc_start_ticks"):
-            if srv_attr("_overseer_process_start", _overseer_process_start)(pid) != str(st["proc_start_ticks"]):
-                return False
-        else:
-            try:
-                argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-                session = st.get("session_file")
-                if not session or argv[argv.index(b"--session") + 1] != os.fsencode(session):
-                    return False
-            except (OSError, ValueError, IndexError):
-                return False
-    if pid and not srv_attr("_terminate_pgid_or_pid")(pid if st.get("pgid") == pid else None, pid):
+        if os.name != "posix":
+            return False, None, None, False
+        try:
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            session = st.get("session_file")
+            if not session or argv[argv.index(b"--session") + 1] != os.fsencode(session):
+                return False, None, None, False
+        except (OSError, ValueError, IndexError):
+            return False, None, None, False
+    return True, pid, pid, False
+
+
+def _cancel_overseer_turn(orch_dir: Path, version: str, st: dict[str, Any]) -> bool:
+    can_cancel, kill_pgid, kill_pid, _ = _prepare_cancel_overseer_turn(orch_dir, version, st)
+    if not can_cancel:
+        return False
+    if kill_pid and not _terminate_overseer_proc(kill_pgid, kill_pid):
         return False
     st["cancel_requested"] = True
     return True
@@ -619,7 +805,10 @@ def wake_overseer(
     if not version or not VERSION_DIR_RE.match(version):
         return _default_overseer_state(version=version, project_id=project_id)
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    with _OVERSEER_LOCK:
+    key = _overseer_key(orch_dir, version)
+    vlock = _overseer_version_lock(orch_dir, version)
+    journal_entry: dict[str, Any] | None = None
+    with vlock:
         st = _read_overseer_state(orch_dir, version, project_id=project_id)
         was_awake = st.get("status") in ("awake", "intervening")
         st["project_id"] = project_id or st.get("project_id") or project_dir.name
@@ -641,23 +830,27 @@ def wake_overseer(
             st["last_error"] = ""
             st["last_heartbeat_utc"] = now_utc
             _write_overseer_state(orch_dir, version, st)
-            _append_overseer_journal(
-                orch_dir,
-                version,
-                {
-                    "type": "wake",
-                    "utc": now_utc,
-                    "reason": reason,
-                    "pr_number": st.get("pr_number"),
-                    "branch": st.get("branch"),
-                    "summary": f"Overseer awoken ({reason}) for {version}"
-                    + (f" PR #{st['pr_number']}" if st.get("pr_number") else ""),
-                },
-            )
+            journal_entry = {
+                "type": "wake",
+                "utc": now_utc,
+                "reason": reason,
+                "pr_number": st.get("pr_number"),
+                "branch": st.get("branch"),
+                "summary": f"Overseer awoken ({reason}) for {version}"
+                + (f" PR #{st['pr_number']}" if st.get("pr_number") else ""),
+            }
         else:
             _write_overseer_state(orch_dir, version, st)
+        _bump_overseer_gen(key)
+        with _OVERSEER_MAPS_LOCK:
+            _OVERSEER_ARCHIVED_SKIP.pop(key, None)
+            _OVERSEER_HB_MEM[key] = now_utc
+            _prune_bounded_map(_OVERSEER_HB_MEM)
+        st_out = dict(st)
+    if journal_entry is not None:
+        _append_overseer_journal(orch_dir, version, journal_entry)
     _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
-    return st
+    return st_out
 
 
 def sleep_overseer(
@@ -671,9 +864,14 @@ def sleep_overseer(
     if not version or not VERSION_DIR_RE.match(version):
         return _default_overseer_state(version=version)
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    with _OVERSEER_LOCK:
+    key = _overseer_key(orch_dir, version)
+    vlock = _overseer_version_lock(orch_dir, version)
+    journal_entry: dict[str, Any] | None = None
+    with vlock:
         st = _read_overseer_state(orch_dir, version)
-        _cancel_overseer_turn(orch_dir, version, st)
+        can_cancel, kill_pgid, kill_pid, had_rec = _prepare_cancel_overseer_turn(orch_dir, version, st)
+        if can_cancel and had_rec and kill_pid is None:
+            st["cancel_requested"] = True
         was_sleeping = st.get("status") == "sleeping"
         st["status"] = "sleeping"
         st["slept_utc"] = now_utc
@@ -683,21 +881,33 @@ def sleep_overseer(
         if pr_merged_confirmed is not None:
             st["pr_merged_confirmed"] = bool(pr_merged_confirmed)
         _write_overseer_state(orch_dir, version, st)
+        _bump_overseer_gen(key)
+        with _OVERSEER_MAPS_LOCK:
+            _OVERSEER_HB_MEM.pop(key, None)
+            _OVERSEER_ARCHIVED_SKIP.pop(key, None)
         if not was_sleeping:
-            _append_overseer_journal(
-                orch_dir,
-                version,
-                {
-                    "type": "sleep",
-                    "utc": now_utc,
-                    "reason": reason,
-                    "release_lock_completed": st.get("release_lock_completed", False),
-                    "pr_merged_confirmed": st.get("pr_merged_confirmed", False),
-                    "summary": f"Overseer put to sleep ({reason}) for {version}.",
-                },
-            )
+            journal_entry = {
+                "type": "sleep",
+                "utc": now_utc,
+                "reason": reason,
+                "release_lock_completed": st.get("release_lock_completed", False),
+                "pr_merged_confirmed": st.get("pr_merged_confirmed", False),
+                "summary": f"Overseer put to sleep ({reason}) for {version}.",
+            }
+        st_out = dict(st)
+
+    # Terminate live turn process OUTSIDE per-version lock.
+    if can_cancel and kill_pid:
+        if _terminate_overseer_proc(kill_pgid, kill_pid):
+            with vlock:
+                st_now = _read_overseer_state(orch_dir, version)
+                st_now["cancel_requested"] = True
+                _write_overseer_state(orch_dir, version, st_now)
+                st_out = dict(st_now)
+    if journal_entry is not None:
+        _append_overseer_journal(orch_dir, version, journal_entry)
     _invalidate_project_cache(orch_dir=orch_dir)
-    return st
+    return st_out
 
 
 def _overseer_watchdog_incidents(
@@ -858,8 +1068,9 @@ def detect_overseer_anomalies(
             # When ORCHESTRATOR is actively supervising execution tickets, give it a brief
             # window to retry/split/supersede a failed ticket before waking Overseer.
             if orch_running and n.get("kind") == "ticket":
-                with _OVERSEER_LOCK:
+                with _OVERSEER_MAPS_LOCK:
                     fail_since = _OVERSEER_FAILED_SINCE.setdefault(fail_key, now)
+                    _prune_bounded_map(_OVERSEER_FAILED_SINCE)
                 if (now - fail_since) >= OVERSEER_ORCH_RETRY_GRACE_SEC:
                     anomalies.append({
                         "key": f"stage_failed:{nid}:{run_sig}",
@@ -877,7 +1088,7 @@ def detect_overseer_anomalies(
                     "summary": f"Stage {nid} failed (exit_reason={n.get('exit_reason') or last_run.get('exit_code') or 'error'}).",
                 })
         else:
-            with _OVERSEER_LOCK:
+            with _OVERSEER_MAPS_LOCK:
                 _OVERSEER_FAILED_SINCE.pop(fail_key, None)
 
         if n.get("output_truncated") and st not in ("completed", "merged"):
@@ -891,8 +1102,9 @@ def detect_overseer_anomalies(
 
         ready_key = (o_key, version, nid)
         if st == "ready" and not n.get("stopped_by_user") and nid in PRIMARY_AUTO_START_STAGES and bool(auto_stages.get(nid)):
-            with _OVERSEER_LOCK:
+            with _OVERSEER_MAPS_LOCK:
                 first_seen = _OVERSEER_READY_SINCE.setdefault(ready_key, now)
+                _prune_bounded_map(_OVERSEER_READY_SINCE)
             if (now - first_seen) >= OVERSEER_HANDOFF_GRACE_SEC:
                 anomalies.append({
                     "key": f"missed_handoff:{nid}",
@@ -902,7 +1114,7 @@ def detect_overseer_anomalies(
                     "summary": f"Auto-start stage {nid} has been ready for {int(now - first_seen)}s without launching.",
                 })
         else:
-            with _OVERSEER_LOCK:
+            with _OVERSEER_MAPS_LOCK:
                 _OVERSEER_READY_SINCE.pop(ready_key, None)
 
     wd_health = state_payload.get("watchdog_health") if isinstance(state_payload.get("watchdog_health"), dict) else {}
@@ -1062,11 +1274,13 @@ def trigger_overseer_turn(
     if not version or not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
 
-    key = (str(orch_dir.resolve()), version)
+    key = _overseer_key(orch_dir, version)
+    vlock = _overseer_version_lock(orch_dir, version)
     anomalies_list = list(anomalies or [])
     ov_cfg, rem_cfg = _resolve_overseer_models(project_dir, orch_dir, version)
 
-    with _OVERSEER_LOCK:
+    # Short state transition under per-version lock; journal reads, prompt/cmd building, and Popen happen outside lock.
+    with vlock:
         odir = _overseer_dir(orch_dir, version)
         odir.mkdir(parents=True, exist_ok=True)
         st = _read_overseer_state(orch_dir, version, project_id=project_id)
@@ -1098,7 +1312,6 @@ def trigger_overseer_turn(
             ):
                 needs_rotation = True
         is_first_turn = not session_path or not session_path.is_file() or needs_rotation
-        rotated_recap: list[dict[str, Any]] | None = None
         if is_first_turn:
             ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
             session_file = odir / f"session-{ts_id}.jsonl"
@@ -1106,24 +1319,9 @@ def trigger_overseer_turn(
                 session_file = odir / f"session-{ts_id}-{secrets.token_hex(2)}.jsonl"
             st["session_file"] = str(session_file)
             st["session_turn_count"] = 0
-            if needs_rotation:
-                prior_entries = _read_overseer_journal(orch_dir, version, limit=5)
-                rotated_recap = [
-                    {
-                        "utc": e.get("utc"),
-                        "trigger": e.get("trigger"),
-                        "verdict": e.get("verdict"),
-                        "summary": str(e.get("summary") or "")[:200],
-                    }
-                    for e in reversed(prior_entries)
-                    if e.get("type") == "turn"
-                ]
         else:
             session_file = session_path
 
-        cmd = _overseer_command(project_id, project_dir, orch_dir, version, trigger, anomalies_list,
-                                state_payload, pr_merge_info, st, ov_cfg, rem_cfg, session_file, is_first_turn,
-                                session_rotated_recap=rotated_recap)
         turn_log = odir / "current-turn.log"
         fh = _overseer_claim_log(turn_log)
         if fh is None:
@@ -1141,49 +1339,128 @@ def trigger_overseer_turn(
         except Exception:
             fh.close()
             raise
-        active_rec: dict[str, Any] = {"busy": True, "pid": None, "started_ts": started_ts}
-        _OVERSEER_ACTIVE[key] = active_rec
+        gen = _bump_overseer_gen(key)
+        active_rec: dict[str, Any] = {
+            "busy": True,
+            "pid": None,
+            "pgid": None,
+            "started_ts": started_ts,
+            "log_file": str(turn_log),
+            "gen": gen,
+        }
+        with _OVERSEER_MAPS_LOCK:
+            _OVERSEER_ACTIVE[key] = active_rec
+            _OVERSEER_ARCHIVED_SKIP.pop(key, None)
+        st_snapshot = dict(st)
 
     def _finish(rc: int | None, error: str = "") -> None:
-        with _OVERSEER_LOCK, fh:
-            if _OVERSEER_ACTIVE.get(key) is not active_rec:
-                return
-            _OVERSEER_ACTIVE.pop(key)
+        with vlock, fh:
+            with _OVERSEER_MAPS_LOCK:
+                if _OVERSEER_ACTIVE.get(key) is not active_rec:
+                    return
+                _OVERSEER_ACTIVE.pop(key, None)
             current = _read_overseer_state(orch_dir, version)
             if current.get("turn_started_ts") != started_ts:
                 return
             _finish_overseer_turn(orch_dir, version, current, rc, error)
+            _bump_overseer_gen(key)
         _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
 
     def _worker() -> None:
         rc = None
         error = ""
         try:
+            # Build env, journal recap, and command completely OUTSIDE lock acquisition.
             env = srv_attr("_overseer_child_env", _overseer_child_env)(ov_cfg, rem_cfg)
-            with _OVERSEER_LOCK:
-                if _OVERSEER_ACTIVE.get(key) is not active_rec or active_rec.get("cancel_requested"):
+            rotated_recap: list[dict[str, Any]] | None = None
+            if needs_rotation:
+                prior_entries = _read_overseer_journal(orch_dir, version, limit=5)
+                rotated_recap = [
+                    {
+                        "utc": e.get("utc"),
+                        "trigger": e.get("trigger"),
+                        "verdict": e.get("verdict"),
+                        "summary": str(e.get("summary") or "")[:200],
+                    }
+                    for e in reversed(prior_entries)
+                    if e.get("type") == "turn"
+                ]
+            cmd = _overseer_command(
+                project_id,
+                project_dir,
+                orch_dir,
+                version,
+                trigger,
+                anomalies_list,
+                state_payload,
+                pr_merge_info,
+                st_snapshot,
+                ov_cfg,
+                rem_cfg,
+                session_file,
+                is_first_turn,
+                session_rotated_recap=rotated_recap,
+            )
+
+            # Fast pre-spawn cancellation/generation check under short per-version lock.
+            with vlock:
+                with _OVERSEER_MAPS_LOCK:
+                    still_ours = _OVERSEER_ACTIVE.get(key) is active_rec
+                if not still_ours or _get_overseer_gen(key) != gen or active_rec.get("cancel_requested"):
                     return
                 current = _read_overseer_state(orch_dir, version)
                 if current.get("turn_started_ts") != started_ts or current.get("cancel_requested"):
                     return
-                proc = subprocess.Popen(
-                    cmd, cwd=str(project_dir), stdin=subprocess.DEVNULL, stdout=fh,
-                    stderr=subprocess.STDOUT, env=env, start_new_session=True,
-                )
-                active_rec["pid"] = proc.pid
-                current.update(pid=proc.pid, pgid=proc.pid, proc_start_ticks=srv_attr("_overseer_process_start", _overseer_process_start)(proc.pid))
+
+            # Spawn subprocess OUTSIDE lock so slow process launches never block snapshots or other versions.
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(project_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                env=env,
+                **_overseer_popen_kwargs(),
+            )
+            proc_pid = proc.pid
+            proc_pgid = safe_getpgid(proc_pid) or proc_pid
+            proc_start = srv_attr("_overseer_process_start", _overseer_process_start)(proc_pid)
+
+            cancelled_during_spawn = False
+            with vlock:
+                with _OVERSEER_MAPS_LOCK:
+                    still_ours = _OVERSEER_ACTIVE.get(key) is active_rec
+                if not still_ours or _get_overseer_gen(key) != gen or active_rec.get("cancel_requested"):
+                    cancelled_during_spawn = True
+                else:
+                    active_rec["pid"] = proc_pid
+                    active_rec["pgid"] = proc_pgid
+                    current = _read_overseer_state(orch_dir, version)
+                    if current.get("turn_started_ts") != started_ts or current.get("cancel_requested"):
+                        cancelled_during_spawn = True
+                    else:
+                        current.update(pid=proc_pid, pgid=proc_pgid, proc_start_ticks=proc_start)
+                        try:
+                            _write_overseer_state(orch_dir, version, current)
+                        except OSError as exc:
+                            # Still reap the child and retain the lease if PID publication fails.
+                            error = str(exc)
+
+            if cancelled_during_spawn:
+                _terminate_overseer_proc(proc_pgid, proc_pid)
                 try:
-                    _write_overseer_state(orch_dir, version, current)
-                except OSError as exc:
-                    # Still reap the child and retain the lease if PID publication fails.
-                    error = str(exc)
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                return
+
             turn_timeout = _overseer_turn_timeout_sec()
             try:
                 rc = proc.wait(timeout=turn_timeout)
             except TypeError:
                 rc = proc.wait()
             except subprocess.TimeoutExpired:
-                srv_attr("_terminate_pgid_or_pid")(proc.pid, proc.pid)
+                _terminate_overseer_proc(proc_pgid, proc_pid)
                 try:
                     proc.wait(timeout=5)
                 except Exception:
@@ -1306,10 +1583,25 @@ def _overseer_child_env(ov_cfg: dict[str, str], rem_cfg: dict[str, str]) -> dict
 def stop_overseer_turn(orch_dir: Path, version: str) -> tuple[int, dict[str, Any]]:
     if not version or not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
-    with _OVERSEER_LOCK:
+    vlock = _overseer_version_lock(orch_dir, version)
+    with vlock:
         st = _read_overseer_state(orch_dir, version)
-        stopped = _cancel_overseer_turn(orch_dir, version, st)
-        _write_overseer_state(orch_dir, version, st)
+        can_cancel, kill_pgid, kill_pid, had_rec = _prepare_cancel_overseer_turn(orch_dir, version, st)
+        if not can_cancel:
+            return HTTPStatus.OK, {"ok": True, "stopped": False, "version": version}
+        if had_rec and kill_pid is None:
+            st["cancel_requested"] = True
+            _write_overseer_state(orch_dir, version, st)
+            _invalidate_project_cache(orch_dir=orch_dir)
+            return HTTPStatus.OK, {"ok": True, "stopped": True, "version": version}
+
+    # Terminate live child process OUTSIDE lock.
+    stopped = bool(kill_pid and _terminate_overseer_proc(kill_pgid, kill_pid))
+    if stopped:
+        with vlock:
+            st_now = _read_overseer_state(orch_dir, version)
+            st_now["cancel_requested"] = True
+            _write_overseer_state(orch_dir, version, st_now)
     _invalidate_project_cache(orch_dir=orch_dir)
     return HTTPStatus.OK, {"ok": True, "stopped": stopped, "version": version}
 
@@ -1318,14 +1610,49 @@ def reset_overseer_state(orch_dir: Path, version: str) -> tuple[int, dict[str, A
     if not version or not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
     odir = _overseer_dir(orch_dir, version)
-    with _OVERSEER_LOCK:
+    key = _overseer_key(orch_dir, version)
+    vlock = _overseer_version_lock(orch_dir, version)
+    trash_dir: Path | None = None
+    direct_rmtree = False
+    busy = False
+    can_cancel = False
+    kill_pgid: int | None = None
+    kill_pid: int | None = None
+
+    with vlock:
         st = _read_overseer_state(orch_dir, version)
-        if _overseer_busy(orch_dir, version, st):
-            _cancel_overseer_turn(orch_dir, version, st)
-            _write_overseer_state(orch_dir, version, st)
-            return HTTPStatus.CONFLICT, {"error": "Overseer turn is still active. Retry reset after it exits."}
-        if odir.is_dir():
-            shutil.rmtree(odir)
+        busy = _overseer_busy(orch_dir, version, st)
+        if busy:
+            can_cancel, kill_pgid, kill_pid, had_rec = _prepare_cancel_overseer_turn(orch_dir, version, st)
+            if can_cancel and had_rec and kill_pid is None:
+                st["cancel_requested"] = True
+                _write_overseer_state(orch_dir, version, st)
+        else:
+            _bump_overseer_gen(key)
+            with _OVERSEER_MAPS_LOCK:
+                _OVERSEER_HB_MEM.pop(key, None)
+                _OVERSEER_ARCHIVED_SKIP.pop(key, None)
+            if odir.is_dir():
+                cand_trash = odir.parent / f".overseer-reset-{secrets.token_hex(4)}"
+                try:
+                    odir.rename(cand_trash)
+                    trash_dir = cand_trash
+                except OSError:
+                    direct_rmtree = True
+
+    if busy:
+        if can_cancel and kill_pid and _terminate_overseer_proc(kill_pgid, kill_pid):
+            with vlock:
+                st_now = _read_overseer_state(orch_dir, version)
+                st_now["cancel_requested"] = True
+                _write_overseer_state(orch_dir, version, st_now)
+        return HTTPStatus.CONFLICT, {"error": "Overseer turn is still active. Retry reset after it exits."}
+
+    # Recursive deletion happens OUTSIDE lock.
+    if trash_dir is not None:
+        shutil.rmtree(trash_dir, ignore_errors=True)
+    elif direct_rmtree and odir.is_dir():
+        shutil.rmtree(odir, ignore_errors=True)
     _invalidate_project_cache(orch_dir=orch_dir)
     return HTTPStatus.OK, {"ok": True, "reset": True, "version": version}
 
@@ -1335,8 +1662,10 @@ def get_overseer_snapshot(
     project_dir: Path | None,
     orch_dir: Path | None,
     version: str,
+    token_summary: dict[str, Any] | None = None,
+    role_defaults: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    ov_cfg, rem_cfg = _resolve_overseer_models(project_dir, orch_dir, version)
+    ov_cfg, rem_cfg = _resolve_overseer_models(project_dir, orch_dir, version, role_defaults=role_defaults)
     if not orch_dir or not version or not VERSION_DIR_RE.match(version):
         base = _default_overseer_state(version=version, project_id=project_id)
         base.update({
@@ -1350,13 +1679,21 @@ def get_overseer_snapshot(
         })
         return base
 
-    key = (str(orch_dir.resolve()), version)
-    with _OVERSEER_LOCK:
+    key = _overseer_key(orch_dir, version)
+    vlock = _overseer_version_lock(orch_dir, version)
+    with vlock:
         st = _read_overseer_state(orch_dir, version, project_id=project_id)
-        rec = _OVERSEER_ACTIVE.get(key)
+        with _OVERSEER_MAPS_LOCK:
+            rec = _OVERSEER_ACTIVE.get(key)
+            mem_hb = _OVERSEER_HB_MEM.get(key)
         busy = _overseer_busy(orch_dir, version, st)
         started_ts = float((rec or {}).get("started_ts") or st.get("turn_started_ts") or 0.0)
         log_path_str = str((rec or {}).get("log_file") or st.get("log_file") or "")
+
+    if mem_hb and st.get("status") in ("awake", "intervening"):
+        disk_hb = str(st.get("last_heartbeat_utc") or "")
+        if not disk_hb or mem_hb > disk_hb:
+            st["last_heartbeat_utc"] = mem_hb
 
     live_output = ""
     log_rel = ""
@@ -1366,7 +1703,7 @@ def get_overseer_snapshot(
             if busy:
                 live_output = safe_read_tail(lp, max_lines=80)
             try:
-                log_rel = str(lp.relative_to(orch_dir))
+                log_rel = lp.relative_to(orch_dir).as_posix()
             except ValueError:
                 log_rel = ""
 
@@ -1382,7 +1719,7 @@ def get_overseer_snapshot(
     st["profile_found"] = _find_overseer_profile_json(project_dir) is not None
     st["session_max_turns"] = OVERSEER_SESSION_MAX_TURNS
     st["session_max_bytes"] = OVERSEER_SESSION_MAX_BYTES
-    tok_data = collect_token_telemetry(orch_dir, version)
+    tok_data = token_summary if token_summary is not None else collect_token_telemetry(orch_dir, version)
     st["token_usage"] = (tok_data.get("by_source") or {}).get("overseer") or _empty_token_bucket()
     return st
 
@@ -1412,9 +1749,26 @@ def tick_overseer_watchers(
             if not ver_dir.is_dir() or ver_dir.name == "active" or not VERSION_DIR_RE.match(ver_dir.name):
                 continue
             version = ver_dir.name
-            pstate = safe_read_json(ver_dir / "pipeline-state.json")
+            key = _overseer_key(o_dir, version)
+            pstate_path = ver_dir / "pipeline-state.json"
+            ov_state_path = _overseer_dir(o_dir, version) / "state.json"
+            pstate_sig = _stat_sig(pstate_path)
+            ov_sig = _stat_sig(ov_state_path)
+            combined_sig = (pstate_sig[0], pstate_sig[1], ov_sig[0], ov_sig[1])
+
+            # Fast-path: skip archived sleeping versions whose pipeline-state.json and overseer state.json haven't changed.
+            with _OVERSEER_MAPS_LOCK:
+                if _OVERSEER_ARCHIVED_SKIP.get(key) == combined_sig:
+                    continue
+
+            pstate = safe_read_json(pstate_path)
             pstate_dict = pstate if isinstance(pstate, dict) else {}
-            ov_st = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
+            vlock = _overseer_version_lock(o_dir, version)
+
+            # Read overseer/state.json ONCE per tick.
+            with vlock:
+                ov_st = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
+                gen_at_read = _get_overseer_gen(key)
 
             # 1. Auto-wake if Product Manager grabbed/started a PR (or --skip-pm pipeline is active)
             # and Overseer hasn't woken yet; avoid waking archived historical milestones.
@@ -1452,9 +1806,15 @@ def tick_overseer_watchers(
                     branch=str(pstate_dict.get("branch") or f"{version}-spec"),
                     reason="product_manager_pr_grab" if pm_status != "skipped" else "pipeline_skip_pm_start",
                 )
+                gen_at_read = _get_overseer_gen(key)
                 events.append({"event": "wake", "project": proj["id"], "version": version, "pr_number": pr_int})
 
             if ov_st.get("status") not in ("awake", "intervening"):
+                if ov_st.get("status") == "sleeping" and ov_st.get("slept_reason"):
+                    with _OVERSEER_MAPS_LOCK:
+                        _OVERSEER_ARCHIVED_SKIP[key] = combined_sig
+                        _OVERSEER_ARCHIVED_SKIP.move_to_end(key)
+                        _prune_bounded_map(_OVERSEER_ARCHIVED_SKIP)
                 continue
 
             # 2. Evaluate pipeline state + sleep gate (RELEASE-LOCK completed AND GitHub PR merged)
@@ -1492,25 +1852,11 @@ def tick_overseer_watchers(
                     force_refresh=False,
                 )
 
-            with _OVERSEER_LOCK:
-                ov_now = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
-                if ov_now.get("status") == "sleeping":
-                    continue
-                hb_key = (str(o_dir.resolve()), version)
-                state_changed = (
-                    bool(ov_now.get("release_lock_completed")) != bool(release_done)
-                    or bool(ov_now.get("pr_merged_confirmed")) != bool(pr_merge_info.get("merged"))
-                    or (bool(pr_int_val) and not ov_now.get("pr_number"))
-                )
-                ov_now["last_heartbeat_utc"] = now_utc
-                ov_now["release_lock_completed"] = release_done
-                ov_now["pr_merged_confirmed"] = bool(pr_merge_info.get("merged"))
-                if pr_int_val and not ov_now.get("pr_number"):
-                    ov_now["pr_number"] = pr_int_val
-                last_flush = _OVERSEER_HB_FLUSH_TS.get(hb_key, 0.0)
-                if state_changed or (now - last_flush) >= OVERSEER_HB_DISK_FLUSH_SEC:
-                    _write_overseer_state(o_dir, version, ov_now)
-                    _OVERSEER_HB_FLUSH_TS[hb_key] = now
+            # Keep last_heartbeat_utc in memory; only write state.json when meaningful state changed.
+            with _OVERSEER_MAPS_LOCK:
+                _OVERSEER_HB_MEM[key] = now_utc
+                _OVERSEER_HB_MEM.move_to_end(key)
+                _prune_bounded_map(_OVERSEER_HB_MEM)
 
             # Strict sleep condition: ONLY when RELEASE-LOCK is finished AND PR is merged
             if release_done and pr_merge_info.get("merged"):
@@ -1529,20 +1875,47 @@ def tick_overseer_watchers(
                 })
                 continue
 
-            # 3. Keep acknowledgements while the incident remains in the window, plus warning cooldowns
-            # so oscillating transient warnings (e.g. fs_walk blips) do not re-trigger turns every few minutes.
-            with _OVERSEER_LOCK:
-                ov_now = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
-                if ov_now["status"] == "sleeping" or _overseer_busy(o_dir, version, ov_now):
+            # Persist meaningful release/PR field transitions (if any) and check busy/retry gate under short lock.
+            with vlock:
+                if _get_overseer_gen(key) != gen_at_read:
+                    ov_st = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
+                    gen_at_read = _get_overseer_gen(key)
+                if ov_st.get("status") == "sleeping":
                     continue
-                if now < ov_now["retry_after_ts"]:
-                    continue
-                anomalies = detect_overseer_anomalies(
-                    p_dir, o_dir, version, st_payload, ov_now, pr_merge_info, now,
+                state_changed = (
+                    bool(ov_st.get("release_lock_completed")) != bool(release_done)
+                    or bool(ov_st.get("pr_merged_confirmed")) != bool(pr_merge_info.get("merged"))
+                    or (bool(pr_int_val) and not ov_st.get("pr_number"))
                 )
-                seen = ov_now.get("seen_anomalies") or {}
-                retry = ov_now.get("anomaly_retry_ts") or {}
-                cooldowns = ov_now.get("anomaly_cooldown_ts") or {}
+                if state_changed:
+                    ov_st["last_heartbeat_utc"] = now_utc
+                    ov_st["release_lock_completed"] = release_done
+                    ov_st["pr_merged_confirmed"] = bool(pr_merge_info.get("merged"))
+                    if pr_int_val and not ov_st.get("pr_number"):
+                        ov_st["pr_number"] = pr_int_val
+                    _write_overseer_state(o_dir, version, ov_st)
+                if _overseer_busy(o_dir, version, ov_st):
+                    continue
+                if now < ov_st["retry_after_ts"]:
+                    continue
+                ov_snap = dict(ov_st)
+
+            # 3. Run anomaly detection (including active/*.exit.json disk scans) OUTSIDE lock.
+            anomalies = detect_overseer_anomalies(
+                p_dir, o_dir, version, st_payload, ov_snap, pr_merge_info, now,
+            )
+
+            # Reconcile acknowledgements & cooldowns under short per-version lock (reusing ov_st when unchanged).
+            with vlock:
+                if _get_overseer_gen(key) != gen_at_read:
+                    ov_st = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
+                if ov_st["status"] == "sleeping" or _overseer_busy(o_dir, version, ov_st):
+                    continue
+                if now < ov_st["retry_after_ts"]:
+                    continue
+                seen = ov_st.get("seen_anomalies") or {}
+                retry = ov_st.get("anomaly_retry_ts") or {}
+                cooldowns = ov_st.get("anomaly_cooldown_ts") or {}
                 active_cooldowns = {k: v for k, v in cooldowns.items() if isinstance(v, (int, float)) and v > now}
                 deferred = {a["key"]: retry[a["key"]] for a in anomalies if retry.get(a["key"], 0) > now}
                 fresh = [
@@ -1559,17 +1932,19 @@ def tick_overseer_watchers(
                             cd = OVERSEER_CRITICAL_COOLDOWN_SEC if a.get("severity") == "critical" else OVERSEER_WARNING_COOLDOWN_SEC
                             active_cooldowns[a["key"]] = now + cd
                 if retained != seen or retry != deferred or active_cooldowns != cooldowns:
-                    ov_now["anomaly_retry_ts"] = deferred
-                    ov_now["seen_anomalies"] = retained
-                    ov_now["anomaly_cooldown_ts"] = active_cooldowns
-                    _write_overseer_state(o_dir, version, ov_now)
+                    ov_st["anomaly_retry_ts"] = deferred
+                    ov_st["seen_anomalies"] = retained
+                    ov_st["anomaly_cooldown_ts"] = active_cooldowns
+                    _write_overseer_state(o_dir, version, ov_st)
+                last_turn_utc = ov_st.get("last_turn_utc")
+                woken_utc = ov_st.get("woken_utc")
 
             event = {"project": proj["id"], "version": version}
             if fresh:
                 event.update(event="anomaly_turn", trigger=f"anomaly:{fresh[0]['kind']}", anomalies=fresh)
             else:
                 interval = _overseer_check_interval_sec()
-                ref_ts = parse_iso_utc(ov_now.get("last_turn_utc")) or parse_iso_utc(ov_now.get("woken_utc"))
+                ref_ts = parse_iso_utc(last_turn_utc) or parse_iso_utc(woken_utc)
                 if interval <= 0 or not ref_ts or now - ref_ts < interval:
                     continue
                 event.update(event="periodic_turn", trigger="periodic_health_check")

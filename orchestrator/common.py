@@ -3,20 +3,39 @@
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import posixpath
 import re
 import subprocess
+import sys
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-import agent_registry
-
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import agent_registry  # noqa: E402
+import platform_proc  # noqa: E402
+from platform_proc import (  # noqa: E402
+    OUTPUT_TRUNCATED_RE as _PLATFORM_OUTPUT_TRUNCATED_RE,
+    VALID_THINKING_LEVELS,
+    atomic_write_json,
+    atomic_write_text,
+    file_lock,
+    pid_alive,
+    pid_matches_identity,
+    proc_start_ticks,
+    safe_getpgid,
+    safe_glob_match,
+    terminate_process_tree,
+    valid_cli_value,
+    valid_git_ref,
+)
 
 
 @dataclass(frozen=True)
@@ -185,7 +204,6 @@ MODEL_OVERRIDE_HEADING_RE = re.compile(
     r"^#{2,3}\s+(?:Workflow\s+Model\s+Overrides|Agent\s+Model\s+Overrides|Model\s+Overrides|Model\s+Routing)\b",
     re.IGNORECASE,
 )
-VALID_THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh"}
 
 
 def _clean_md_cell(cell: str) -> str:
@@ -351,43 +369,34 @@ def load_stage_auto_start() -> dict[str, bool]:
     return defaults
 
 
-EPHEMERAL_PI_ENV_KEYS: tuple[str, ...] = (
-    "PI_CODING_AGENT_DIR",
-    "PI_PROFILE",
-    "PI_PROFILE_NAME",
-    "PI_PROFILE_INSTANCE",
-    "PI_PROFILE_INSTANCE_DIR",
-    "PI_PROVIDER",
-    "PI_MODEL",
-    "PI_THINKING",
-    "PI_REASONING_LEVEL",
-    "ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS",
-    "ANTIGRAVITY_ACP_AUTO_APPROVE",
-    "ANTIGRAVITY_ACP_MODE",
+EPHEMERAL_PI_ENV_KEYS: tuple[str, ...] = tuple(
+    dict.fromkeys(("PI_CODING_AGENT_DIR", *platform_proc.EPHEMERAL_PI_ENV_KEYS))
 )
 
 
 def clean_pi_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Return a clean environment for child pi-profile runs without leaked ephemeral instance/ACP state."""
-    env = dict(os.environ if base_env is None else base_env)
-    for k in list(env.keys()):
-        if k in EPHEMERAL_PI_ENV_KEYS or k.startswith("PI_SESSION_"):
-            env.pop(k, None)
-    raw_path = env.get("PATH", "")
-    if raw_path:
-        parts = [
-            p for p in raw_path.split(os.pathsep)
-            if ".pi-profile-switch/instances/" not in p.replace("\\", "/")
-        ]
-        env["PATH"] = os.pathsep.join(parts)
-    return env
+    return platform_proc.clean_pi_child_env(base_env, strip_all_agent_dir=True)
+
+
+_USER_DEFAULT_MODELS_LOCK = threading.Lock()
+_USER_DEFAULT_MODELS_CACHE: tuple[tuple[str, int, int], dict[str, dict[str, str]]] | None = None
 
 
 def load_user_default_models() -> dict[str, dict[str, str]]:
     """Load persisted user default model selections (applied below run/spec overrides, above ROLE_ROUTES)."""
+    global _USER_DEFAULT_MODELS_CACHE
     path = default_models_config_path()
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
     if not path.is_file():
         return {}
+    sig = (str(path), st.st_mtime_ns, st.st_size)
+    with _USER_DEFAULT_MODELS_LOCK:
+        if _USER_DEFAULT_MODELS_CACHE is not None and _USER_DEFAULT_MODELS_CACHE[0] == sig:
+            return {k: dict(v) for k, v in _USER_DEFAULT_MODELS_CACHE[1].items()}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -411,6 +420,8 @@ def load_user_default_models() -> dict[str, dict[str, str]]:
             clean.pop("thinking", None)
         if clean:
             result[rk] = clean
+    with _USER_DEFAULT_MODELS_LOCK:
+        _USER_DEFAULT_MODELS_CACHE = (sig, {k: dict(v) for k, v in result.items()})
     return result
 
 
@@ -486,19 +497,40 @@ def find_repo_root(explicit: Path | None = None) -> Path:
 
 
 def resolve_primary_repo_root(repo_root: Path) -> Path:
-    """If `repo_root` is a linked git worktree, resolve the primary repository root."""
+    """If `repo_root` is a linked git worktree, resolve the primary repository root without spawning git."""
     resolved = repo_root.resolve()
     dot_git = resolved / ".git"
-    if dot_git.is_file():
-        res = run_git(resolved, ["rev-parse", "--git-common-dir"], timeout=10)
-        if res.returncode == 0 and res.stdout.strip():
-            common_dir = Path(res.stdout.strip())
-            if not common_dir.is_absolute():
-                common_dir = (resolved / common_dir).resolve()
-            else:
-                common_dir = common_dir.resolve()
-            if common_dir.name == ".git":
-                return common_dir.parent
+    if not dot_git.is_file():
+        return resolved
+
+    # Pure-Python fast path: parse `.git` (`gitdir: ...`) + `commondir`
+    try:
+        raw_git = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        if raw_git.startswith("gitdir:"):
+            gitdir_raw = raw_git.split(":", 1)[1].strip()
+            gitdir = Path(gitdir_raw)
+            gitdir = gitdir.resolve() if gitdir.is_absolute() else (resolved / gitdir).resolve()
+            commondir_file = gitdir / "commondir"
+            if commondir_file.is_file():
+                rel_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                if rel_common:
+                    cpath = Path(rel_common)
+                    common_dir = cpath.resolve() if cpath.is_absolute() else (gitdir / cpath).resolve()
+                    if common_dir.is_dir():
+                        return common_dir.parent if common_dir.name == ".git" else resolved
+    except OSError:
+        pass
+
+    # Fallback to git only if `.git` / `commondir` was unreadable
+    res = run_git(resolved, ["rev-parse", "--git-common-dir"], timeout=10)
+    if res.returncode == 0 and res.stdout.strip():
+        common_dir = Path(res.stdout.strip())
+        if not common_dir.is_absolute():
+            common_dir = (resolved / common_dir).resolve()
+        else:
+            common_dir = common_dir.resolve()
+        if common_dir.name == ".git":
+            return common_dir.parent
     return resolved
 
 
@@ -541,19 +573,6 @@ def orchestrator_runtime_dir(repo_root: Path) -> Path:
     return primary / Path(rel)
 
 
-def atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text via a sibling temp file and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    """Atomically serialize JSON with stable formatting via os.replace."""
-    atomic_write_text(path, json.dumps(data, indent=2, sort_keys=False) + "\n")
-
-
 _READONLY_GIT_SUBCOMMANDS = frozenset({
     "status",
     "diff",
@@ -589,7 +608,7 @@ def run_git(repo_dir: Path, args: Sequence[str], timeout: int = 30) -> subproces
         env["GIT_OPTIONAL_LOCKS"] = "0"
         if not has_flag:
             cmd.append("--no-optional-locks")
-    cmd.extend(["-C", str(repo_dir), *git_args])
+    cmd.extend(["-C", Path(repo_dir).as_posix(), *git_args])
     return subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -683,19 +702,6 @@ def proc_has_env_token(pid: int, token: str) -> bool:
     return token.encode("utf-8") in raw
 
 
-def pid_alive(pid: int) -> bool:
-    """Check whether a Linux PID exists without signalling it."""
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 def normalize_boundary_pattern(raw: str) -> str:
     """Normalize a repo-relative path or glob pattern for consistent comparison."""
     cleaned = raw.strip().strip("`'\"").replace("\\", "/")
@@ -741,14 +747,22 @@ def expand_boundary_patterns(patterns: Sequence[str]) -> list[str]:
 
 def matches_single_pattern(rel_path: str, pattern: str) -> bool:
     """Return True if repo-relative POSIX path matches a single normalized boundary pattern."""
-    path = normalize_boundary_pattern(rel_path).rstrip("/")
-    pat = normalize_boundary_pattern(pattern)
-    if not path or not pat:
+    raw_p = str(rel_path or "").strip().strip("`'\"").replace("\\", "/")
+    raw_pat = str(pattern or "").strip().strip("`'\"").replace("\\", "/")
+    if not raw_p or not raw_pat:
+        return False
+    if raw_p.startswith("/") or raw_pat.startswith("/"):
+        return False
+    if ".." in [seg for seg in raw_p.split("/") if seg] or ".." in [seg for seg in raw_pat.split("/") if seg]:
+        return False
+    path = normalize_boundary_pattern(raw_p).rstrip("/")
+    pat = normalize_boundary_pattern(raw_pat)
+    if not path or not pat or path.startswith(("/", "..")) or pat.startswith(("/", "..")):
         return False
     if pat.endswith("/"):
         return path == pat[:-1] or path.startswith(pat)
     if _pattern_has_glob(pat):
-        if fnmatch.fnmatch(path, pat):
+        if safe_glob_match(path, pat):
             return True
         if pat.endswith("/**") and (path == pat[:-3] or path.startswith(pat[:-2])):
             return True
@@ -827,7 +841,8 @@ def find_boundary_overlaps(
 
 
 OUTPUT_TRUNCATED_RE = re.compile(
-    r"Response was truncated:.*output token limit|reached its output token limit"
+    rf"(?:{_PLATFORM_OUTPUT_TRUNCATED_RE.pattern})"
+    r"|Response was truncated:.*output token limit|reached its output token limit"
     r"|stopReason[=:\s\"']+length\b|finish_reason[=:\s\"']+length\b"
     r"|\bMAX_TOKENS\b|\bmax_output_tokens\b",
     re.I,

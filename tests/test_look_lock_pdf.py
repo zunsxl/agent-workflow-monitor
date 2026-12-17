@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,39 @@ class TestLookLockTools(unittest.TestCase):
             self.assertIn("RECOMMENDED", html_out)
             self.assertIn("Courtyard Lantern", html_out)
             self.assertIn("Proposed Defaults", html_out)
+            self.assertIn(
+                '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\';" />',
+                html_out,
+            )
+
+    def test_resolve_image_blocks_traversal_and_non_image_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            outer = Path(td)
+            repo = outer / "repo"
+            ref_dir = repo / "docs" / "references" / "v0.3.0"
+            ref_dir.mkdir(parents=True)
+
+            valid_png = ref_dir / "valid.png"
+            valid_png.write_bytes(TINY_PNG)
+            outside_png = outer / "outside.png"
+            outside_png.write_bytes(TINY_PNG)
+            dot_env = repo / ".env"
+            dot_env.write_text("SECRET=1\n", encoding="utf-8")
+            fake_svg = ref_dir / "evil.svg"
+            fake_svg.write_text("<svg onload='alert(1)'/>", encoding="utf-8")
+            fake_txt = ref_dir / "notes.txt"
+            fake_txt.write_text("hello", encoding="utf-8")
+
+            self.assertEqual(
+                look_pdf._resolve_image("docs/references/v0.3.0/valid.png", [repo]),
+                valid_png.resolve(),
+            )
+            self.assertIsNone(look_pdf._resolve_image("../outside.png", [repo]))
+            self.assertIsNone(look_pdf._resolve_image("docs/references/../../../outside.png", [repo]))
+            self.assertIsNone(look_pdf._resolve_image(str(outside_png.resolve()), [repo]))
+            self.assertIsNone(look_pdf._resolve_image(".env", [repo]))
+            self.assertIsNone(look_pdf._resolve_image("docs/references/v0.3.0/evil.svg", [repo]))
+            self.assertIsNone(look_pdf._resolve_image("docs/references/v0.3.0/notes.txt", [repo]))
 
     def test_cli_html_only_and_real_pdf_if_browser_present(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -93,9 +127,12 @@ class TestLookLockTools(unittest.TestCase):
             rc = look_pdf.main(["--manifest", str(manifest_path), "--repo-root", str(root), "--html-only", str(html_path)])
             self.assertEqual(rc, 0)
             self.assertTrue(html_path.is_file())
-            self.assertIn("Bamboo Gate", html_path.read_text(encoding="utf-8"))
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("Bamboo Gate", html_text)
+            self.assertIn("Content-Security-Policy", html_text)
+            self.assertIn("default-src 'none'", html_text)
 
-            if look_pdf.find_headless_browser() is not None:
+            if os.environ.get("LOOK_LOCK_BROWSER_E2E", "1") == "1" and look_pdf.find_headless_browser() is not None:
                 pdf_path = root / "v0.3.0-look-lock.pdf"
                 rc2 = look_pdf.main(["--manifest", str(manifest_path), "--repo-root", str(root), "--output", str(pdf_path)])
                 self.assertEqual(rc2, 0)

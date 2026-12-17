@@ -213,13 +213,13 @@ html, body {
 }
 
 @keyframes pulse-green {
-  0%, 100% { box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.25); }
-  50% { box-shadow: 0 0 0 6px rgba(52, 211, 153, 0.04); }
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.62; transform: scale(1.18); }
 }
 
 @keyframes pulse-cyan {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.45); }
-  50% { box-shadow: 0 0 0 6px rgba(34, 211, 238, 0); }
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.52; transform: scale(1.22); }
 }
 
 .version-select {
@@ -2220,8 +2220,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: rgba(15, 23, 42, 0.86);
-  backdrop-filter: blur(6px);
+  background: rgba(15, 23, 42, 0.92);
   color: #e2e8f0;
   border: 1px solid rgba(148, 163, 184, 0.3);
   border-radius: 999px;
@@ -2231,6 +2230,8 @@ html, body {
   white-space: nowrap;
   cursor: pointer;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.42);
+  will-change: transform;
+  contain: layout style;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -2300,8 +2301,8 @@ html, body {
   width: min(820px, calc(100% - 28px));
   z-index: 12;
   background: rgba(12, 17, 27, 0.84);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  backdrop-filter: blur(10px) saturate(135%);
+  -webkit-backdrop-filter: blur(10px) saturate(135%);
   border: 1px solid rgba(148, 163, 184, 0.16);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-hud);
@@ -6222,5 +6223,28 @@ html, body {
     height: auto;
     padding: 8px 12px;
     flex-wrap: wrap;
+  }
+}
+
+/* Compositor & containment optimizations for off-screen/collapsed panels */
+.inspector.collapsed,
+.pm-chat-drawer.collapsed,
+.defaults-drawer.collapsed,
+.images-drawer.collapsed,
+.overseer-drawer.collapsed,
+.activity-drawer.collapsed,
+.tabs-body.collapsed {
+  contain: content;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-dot.alive,
+  .status-dot.running,
+  .substep-dot.running,
+  .office3d-bubble.status-working .o3d-dot,
+  .gh-status-dot.status-running,
+  .gh-prog-bar,
+  .dag-edge.active {
+    animation: none !important;
   }
 }

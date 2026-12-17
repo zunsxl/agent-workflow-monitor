@@ -16,7 +16,7 @@ def handle_get(handler: Any, path: str, qs: dict[str, list[str]], project_id: st
     if proj is None:
         handler.send_json({"error": err_msg}, status=err_status)
         return True
-    refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+    refresh = handler.parse_bool_qs(qs, "refresh", False)
     p_dir = Path(proj["path"]) if proj.get("path") else None
     o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
     fetch_fn = srv_attr("fetch_github_spec_prs", fetch_github_spec_prs)

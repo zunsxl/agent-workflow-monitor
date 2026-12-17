@@ -9,7 +9,7 @@ silent exits and ACP environmental blockers, and enforces clean scope-safe teard
 from __future__ import annotations
 
 import argparse
-import fcntl
+import contextlib
 import json
 import os
 import re
@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -32,21 +33,29 @@ from common import (  # noqa: E402
     atomic_write_json,
     atomic_write_text,
     detect_output_truncation,
+    file_lock,
     find_repo_root,
     orchestrator_runtime_dir,
     pid_alive,
+    pid_matches_identity,
     proc_has_env_token,
+    proc_start_ticks,
+    project_profile,
     read_proc_cmdline,
     read_proc_io_bytes,
     read_proc_stat,
     resolve_gitdir,
     run_git,
+    safe_getpgid,
+    terminate_process_tree,
     utc_now_iso,
 )
 
 VERSION = "5.1.0"
 DEFAULT_INTERVAL_SEC = 30
 HEALTH_LOG_MAX_BYTES = 10 * 1024 * 1024
+ALERTS_LOG_MAX_BYTES = 10 * 1024 * 1024
+IDLE_PS_PROBE_INTERVAL_SEC = 120.0
 MAX_LOG_BYTES_DEFAULT = 50 * 1024 * 1024
 NO_OUTPUT_CAP_SEC = 1200
 DEFAULT_HUNG_BRIDGE_SEC = 120
@@ -59,6 +68,7 @@ FS_WALK_MAX_ENTRIES = 12000
 TASKKILL_TIMEOUT_SEC = 30
 AGY_IO_DELTA_THRESHOLD = 64 * 1024
 WIN_CPU_DELTA_THRESHOLD = 0.5
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 HARNESS_COMM_NAMES = {"agy", "pi", "pi-profile"}
 HARNESS_NODE_CMD_RE = re.compile(r"(?:^|[\s/\\])(pi-profile|pi)(?:\.js|\.mjs|\.cjs)?(?:\s|$)")
@@ -189,11 +199,63 @@ def scan_all_procs() -> dict[int, dict[str, Any]]:
     return procs
 
 
+def _hydrate_worker_patterns(repo_root: Path) -> tuple[set[str], tuple[str, ...], set[str]]:
+    """Hydrate UE/DCC worker process names & prefixes from `project-profile.json` with safe defaults."""
+    ue_names = set(UE_WORKER_NAMES)
+    ue_prefixes = list(UE_WORKER_PREFIXES)
+    dcc_names = set(DCC_WORKER_NAMES)
+    try:
+        prof = project_profile(repo_root)
+    except Exception:
+        return ue_names, tuple(ue_prefixes), dcc_names
+
+    pp = prof.get("process_patterns") or {}
+    for raw in pp.get("engine_tools") or []:
+        tok = str(raw or "").strip().lower().removesuffix(".exe")
+        if not tok:
+            continue
+        if tok.endswith("*"):
+            pref = tok.rstrip("*")
+            if pref and pref not in ue_prefixes:
+                ue_prefixes.append(pref)
+        else:
+            ue_names.add(tok)
+    for raw in pp.get("art_tools") or []:
+        tok = str(raw or "").strip().lower().removesuffix(".exe")
+        if tok:
+            dcc_names.add(tok.rstrip("*"))
+    for raw in (pp.get("ue_prefixes") or pp.get("engine_prefixes") or []):
+        tok = str(raw or "").strip().lower().removesuffix(".exe").rstrip("*")
+        if tok and tok not in ue_prefixes:
+            ue_prefixes.append(tok)
+    if prof.get("_loaded"):
+        rel_pref = re.sub(r"[^a-z0-9_-]", "", str((prof.get("project") or {}).get("release_artifact_prefix") or "").lower())
+        if len(rel_pref) >= 3 and rel_pref not in ue_prefixes:
+            ue_prefixes.append(rel_pref)
+    return ue_names, tuple(ue_prefixes), dcc_names
+
+
+def _read_proc_run_id(pid: int) -> str:
+    """Extract WORKFLOW_WATCHDOG_RUN_ID / TWOM_WATCHDOG_RUN_ID from /proc/<pid>/environ once."""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return ""
+    for chunk in raw.split(b"\x00"):
+        if chunk.startswith(b"WORKFLOW_WATCHDOG_RUN_ID="):
+            return chunk[25:].decode("utf-8", errors="replace").strip()
+        if chunk.startswith(b"TWOM_WATCHDOG_RUN_ID="):
+            return chunk[21:].decode("utf-8", errors="replace").strip()
+    return ""
+
+
 def discover_ticket_tree(
     root_pid: int,
     pgid: int,
     run_id: str,
     all_procs: dict[int, dict[str, Any]],
+    *,
+    env_run_id_cache: dict[tuple[int, int], str] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Return the union of ppid descendants, PGID peers, and WORKFLOW_WATCHDOG_RUN_ID processes."""
     children_map: dict[int, list[int]] = {}
@@ -213,10 +275,22 @@ def discover_ticket_tree(
         matched.update(p for p, st in all_procs.items() if st["pgid"] == pgid)
 
     if run_id:
-        tokens = (f"WORKFLOW_WATCHDOG_RUN_ID={run_id}", f"TWOM_WATCHDOG_RUN_ID={run_id}")
-        for pid in all_procs:
-            if pid not in matched and any(proc_has_env_token(pid, tok) for tok in tokens):
-                matched.add(pid)
+        if env_run_id_cache is not None:
+            for pid, st in all_procs.items():
+                if pid in matched:
+                    continue
+                cache_key = (pid, int(st.get("starttime", 0)))
+                cached_rid = env_run_id_cache.get(cache_key)
+                if cached_rid is None:
+                    cached_rid = _read_proc_run_id(pid)
+                    env_run_id_cache[cache_key] = cached_rid
+                if cached_rid == run_id:
+                    matched.add(pid)
+        else:
+            tokens = (f"WORKFLOW_WATCHDOG_RUN_ID={run_id}", f"TWOM_WATCHDOG_RUN_ID={run_id}")
+            for pid in all_procs:
+                if pid not in matched and any(proc_has_env_token(pid, tok) for tok in tokens):
+                    matched.add(pid)
 
     return {p: all_procs[p] for p in matched if p in all_procs}
 
@@ -269,16 +343,21 @@ def _walk_bounded_dir(
                 for entry in entries:
                     if time.monotonic() >= deadline or next(remaining, None) is None:
                         return max_mtime, log_bytes, True
-                    if entry.name in FS_SKIP_DIRS or entry.is_symlink():
+                    if entry.is_symlink():
                         continue
                     if entry.is_dir(follow_symlinks=False):
+                        child = root / entry.name
+                        if skip_paths and child in skip_paths:
+                            continue
+                        explicitly_owned = bool(roots and any(p == child or p.is_relative_to(child) for p in roots))
+                        if entry.name in FS_SKIP_DIRS and not explicitly_owned:
+                            continue
                         if max_depth is None or depth < max_depth:
-                            child = root / entry.name
-                            if skip_paths and child in skip_paths:
-                                continue
-                            if not roots or any(child.is_relative_to(p) or p.is_relative_to(child) for p in roots):
+                            if not roots or explicitly_owned or any(child.is_relative_to(p) for p in roots):
                                 pending.append((child, depth + 1))
                     else:
+                        if entry.name in FS_SKIP_DIRS:
+                            continue
                         st = entry.stat(follow_symlinks=False)
                         max_mtime = max(max_mtime, st.st_mtime)
                         if entry.name.lower().endswith(".log"):
@@ -347,7 +426,16 @@ def _as_dict_list(val: Any) -> list[dict[str, Any]]:
     return [val] if isinstance(val, dict) else []
 
 
-def _classify_win_procs(parsed: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+def _classify_win_procs(
+    parsed: dict[str, Any],
+    *,
+    ue_names: set[str] | None = None,
+    ue_prefixes: tuple[str, ...] | None = None,
+    dcc_names: set[str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    eff_ue_names = ue_names if ue_names is not None else UE_WORKER_NAMES
+    eff_ue_prefixes = ue_prefixes if ue_prefixes is not None else UE_WORKER_PREFIXES
+    eff_dcc_names = dcc_names if dcc_names is not None else DCC_WORKER_NAMES
     grouped: dict[str, list[dict[str, Any]]] = {"ue": [], "dcc": [], "crash": []}
     dotnet_ue_ids = {int(x["Id"]) for x in _as_dict_list(parsed.get("dotnet_ue")) if "Id" in x}
     for proc in _as_dict_list(parsed.get("procs")):
@@ -362,19 +450,24 @@ def _classify_win_procs(parsed: dict[str, Any]) -> dict[str, list[dict[str, Any]
         }
         if lname in CRASH_DIALOG_NAMES:
             grouped["crash"].append(entry)
-        elif lname in DCC_WORKER_NAMES:
+        elif lname in eff_dcc_names:
             grouped["dcc"].append(entry)
         elif (
-            lname in UE_WORKER_NAMES
-            or any(lname.startswith(pref) for pref in UE_WORKER_PREFIXES)
+            lname in eff_ue_names
+            or any(lname.startswith(pref) for pref in eff_ue_prefixes)
             or (lname == "dotnet" and pid in dotnet_ue_ids)
         ):
             grouped["ue"].append(entry)
     return grouped
 
 
-def query_windows_workers() -> tuple[dict[str, list[dict[str, Any]]], bool, str]:
-    """Query Windows processes via powershell.exe under a hard 15s timeout."""
+def query_windows_workers(
+    *,
+    ue_names: set[str] | None = None,
+    ue_prefixes: tuple[str, ...] | None = None,
+    dcc_names: set[str] | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], bool, str]:
+    """Query Windows processes via powershell.exe under a hard 15s timeout (single filtered dotnet CIM query)."""
     empty: dict[str, list[dict[str, Any]]] = {"ue": [], "dcc": [], "crash": []}
     if not shutil.which("powershell.exe"):
         return empty, False, ""
@@ -383,10 +476,9 @@ def query_windows_workers() -> tuple[dict[str, list[dict[str, Any]]], bool, str]
         "$ErrorActionPreference='SilentlyContinue';"
         "$procs = Get-Process | Select-Object Id,ProcessName,"
         "@{N='CPU';E={if($null -ne $_.CPU){[math]::Round($_.CPU,1)}else{0.0}}},WorkingSet64;"
-        "$dn = @();"
-        "foreach($p in ($procs | Where-Object {$_.ProcessName -eq 'dotnet'})){"
-        "$cl=(Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.Id)\" | Select-Object -ExpandProperty CommandLine);"
-        "if($cl -match 'UnrealBuildTool|AutomationTool|UE_'){$dn += $p}};"
+        "$dn = @(Get-CimInstance Win32_Process -Filter \"Name='dotnet.exe'\" "
+        "| Where-Object { $_.CommandLine -match 'UnrealBuildTool|AutomationTool|UE_' } "
+        "| Select-Object @{N='Id';E={$_.ProcessId}});"
         "[PSCustomObject]@{procs=$procs; dotnet_ue=$dn} | ConvertTo-Json -Compress -Depth 3"
     )
     try:
@@ -408,12 +500,19 @@ def query_windows_workers() -> tuple[dict[str, list[dict[str, Any]]], bool, str]
     if not raw:
         return empty, False, ""
     try:
-        return _classify_win_procs(json.loads(raw)), False, ""
+        return _classify_win_procs(
+            json.loads(raw),
+            ue_names=ue_names,
+            ue_prefixes=ue_prefixes,
+            dcc_names=dcc_names,
+        ), False, ""
     except json.JSONDecodeError as exc:
         return empty, False, f"json parse error: {exc}"
 
 
 def _signal_pid_safe(pid: int, sig: int) -> None:
+    if pid <= 0:
+        return
     try:
         os.kill(pid, sig)
     except OSError:
@@ -421,10 +520,11 @@ def _signal_pid_safe(pid: int, sig: int) -> None:
 
 
 def _signal_pgid_safe(pgid: int, sig: int) -> None:
-    if pgid <= 0:
+    if pgid <= 0 or not hasattr(os, "killpg"):
         return
     try:
-        if pgid == os.getpgid(0):
+        my_pgid = safe_getpgid(os.getpid())
+        if my_pgid is not None and pgid == my_pgid:
             return
         os.killpg(pgid, sig)
     except OSError:
@@ -462,10 +562,15 @@ class WatchdogDaemon:
         self.hung_bridge_sec = max(30, hung_bridge_sec)
 
         self.running = True
-        self.lock_fd: int | None = None
+        self._stop_event = threading.Event()
+        self._lock_stack: contextlib.ExitStack | None = None
         self.my_pid = os.getpid()
-        my_stat = read_proc_stat(self.my_pid)
-        self.my_starttime = my_stat["starttime"] if my_stat else 0
+        self.my_starttime = proc_start_ticks(self.my_pid) or 0
+
+        self.ue_worker_names, self.ue_worker_prefixes, self.dcc_worker_names = _hydrate_worker_patterns(repo_root)
+        self._proc_run_id_cache: dict[tuple[int, int], str] = {}
+        self._last_ps_probe_epoch: float = 0.0
+        self._last_win_worker_count: int = 0
 
         self.heartbeat_seq = 0
         self.alerts_count = 0
@@ -488,6 +593,8 @@ class WatchdogDaemon:
     def log_alert(self, msg: str) -> None:
         self.alerts_count += 1
         try:
+            if self.alerts_log.exists() and self.alerts_log.stat().st_size > ALERTS_LOG_MAX_BYTES:
+                os.replace(self.alerts_log, self.wd_dir / "alerts.log.1")
             with self.alerts_log.open("a", encoding="utf-8") as fh:
                 fh.write(f"{utc_now_iso()} {msg}\n")
         except OSError:
@@ -507,39 +614,25 @@ class WatchdogDaemon:
 
     def _supersede_existing(self) -> None:
         old_pid, old_start = self._read_pid_file()
-        if not old_pid or old_pid == self.my_pid or not pid_alive(old_pid):
-            return
-        st = read_proc_stat(old_pid)
-        if not st or (old_start != 0 and st["starttime"] != old_start):
+        if not old_pid or old_pid == self.my_pid or not pid_matches_identity(old_pid, old_start or None):
             return
         self.log_alert(f"SUPERSEDING_OLD_WATCHDOG old_pid={old_pid}")
-        _signal_pid_safe(old_pid, signal.SIGTERM)
-        for _ in range(50):
-            if not pid_alive(old_pid):
-                return
-            time.sleep(0.1)
-        _signal_pid_safe(old_pid, signal.SIGKILL)
-        time.sleep(0.2)
+        terminate_process_tree(old_pid, grace_sec=5.0)
 
     def acquire_singleton(self) -> None:
         self.wd_dir.mkdir(parents=True, exist_ok=True)
         self.active_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        stack = contextlib.ExitStack()
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stack.enter_context(file_lock(self.lock_path, blocking=False))
         except BlockingIOError:
             self._supersede_existing()
-            deadline = time.monotonic() + 5.0
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() > deadline:
-                        os.close(fd)
-                        raise RuntimeError("Could not acquire watchdog.lock after superseding attempt") from None
-                    time.sleep(0.1)
-        self.lock_fd = fd
+            try:
+                stack.enter_context(file_lock(self.lock_path, blocking=True, timeout=5.0))
+            except BlockingIOError:
+                stack.close()
+                raise RuntimeError("Could not acquire watchdog.lock after superseding attempt") from None
+        self._lock_stack = stack
         atomic_write_text(self.pid_path, f"{self.my_pid} {self.my_starttime}\n")
 
     def _cleanup_pid_file_if_owned(self) -> None:
@@ -669,7 +762,7 @@ class WatchdogDaemon:
         if sibling_shares:
             self.log_alert(f"SKIP_GLOBAL_WIN_KILL_SHARED_SCOPE ticket={ticket_id} scope={win_scope}")
             return
-        names = UE_WORKER_NAMES if win_scope == "ue" else DCC_WORKER_NAMES if win_scope == "dcc" else set()
+        names = self.ue_worker_names if win_scope == "ue" else self.dcc_worker_names if win_scope == "dcc" else set()
         if not shutil.which("taskkill.exe"):
             return
         for img in names:
@@ -686,15 +779,36 @@ class WatchdogDaemon:
                 self.log_alert(f"WARN_PROBE_TIMEOUT taskkill_scope image={img}")
 
     def _targeted_win_kill(self, ticket_id: str, tokens: list[str]) -> bool:
-        if not tokens or not shutil.which("powershell.exe"):
+        clean_tokens = [str(t).strip() for t in tokens if str(t).strip()]
+        if not clean_tokens or not shutil.which("powershell.exe"):
             return False
-        pattern = "|".join(re.escape(t) for t in tokens).replace("'", "''")
+        allowed_exes = sorted(
+            {f"{n}.exe" if not n.endswith(".exe") else n for n in (self.ue_worker_names | self.dcc_worker_names | {"dotnet"})}
+        )
+        allowed_prefixes = sorted(self.ue_worker_prefixes)
+        # Never interpolate untrusted paths into -Command; pass tokens and allow-listed process names via env.
         ps_cmd = (
             "$ErrorActionPreference='SilentlyContinue';"
-            f"$hits = @(Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -match '{pattern}' }});"
+            "$rawTokens = $env:WORKFLOW_KILL_TOKENS;"
+            "if (-not $rawTokens) { Write-Output 0; exit 0 };"
+            "$toks = @($rawTokens -split \"`n\" | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) });"
+            "if ($toks.Count -eq 0) { Write-Output 0; exit 0 };"
+            "$pat = ($toks -join '|');"
+            "$allowed = @($env:WORKFLOW_KILL_NAMES -split \"`n\" | Where-Object { $_ });"
+            "$prefs = @($env:WORKFLOW_KILL_PREFIXES -split \"`n\" | Where-Object { $_ });"
+            "$hits = @(Get-CimInstance Win32_Process | Where-Object { "
+            "$_.ProcessId -ne $PID -and $_.CommandLine -and "
+            "($nl = ([string]$_.Name).ToLowerInvariant(); "
+            "$ok = ($allowed -contains $nl); "
+            "if (-not $ok) { foreach($pr in $prefs){ if($nl.StartsWith($pr)){ $ok = $true; break } } }; "
+            "$ok) -and ($_.CommandLine -match $pat) });"
             "foreach($h in $hits){ Stop-Process -Id $h.ProcessId -Force };"
             "Write-Output $hits.Count"
         )
+        env = os.environ.copy()
+        env["WORKFLOW_KILL_TOKENS"] = "\n".join(clean_tokens)
+        env["WORKFLOW_KILL_NAMES"] = "\n".join(allowed_exes)
+        env["WORKFLOW_KILL_PREFIXES"] = "\n".join(allowed_prefixes)
         try:
             res = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
@@ -702,6 +816,7 @@ class WatchdogDaemon:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
+                env=env,
                 timeout=PS_PROBE_TIMEOUT_SEC,
                 check=False,
             )
@@ -715,18 +830,23 @@ class WatchdogDaemon:
         run_id = str(req.meta.get("run_id") or ticket_id)
         self._dump_pre_kill_diagnostics(req)
         pgid = int(req.meta.get("pgid", 0))
+        root_pid = int(req.meta.get("pid", 0) or 0)
         pids_sorted = sorted(req.tree.keys(), reverse=True)
-        for pid in pids_sorted:
-            _signal_pid_safe(pid, signal.SIGTERM)
-        _signal_pgid_safe(pgid, signal.SIGTERM)
+        if os.name == "nt":
+            if root_pid > 0:
+                terminate_process_tree(root_pid, pgid, grace_sec=2.0)
+        else:
+            for pid in pids_sorted:
+                _signal_pid_safe(pid, signal.SIGTERM)
+            _signal_pgid_safe(pgid, signal.SIGTERM)
 
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and any(pid_alive(p) for p in pids_sorted):
-            time.sleep(0.2)
-        for pid in pids_sorted:
-            if pid_alive(pid):
-                _signal_pid_safe(pid, signal.SIGKILL)
-        _signal_pgid_safe(pgid, signal.SIGKILL)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and any(pid_alive(p) for p in pids_sorted):
+                time.sleep(0.2)
+            for pid in pids_sorted:
+                if pid_alive(pid):
+                    _signal_pid_safe(pid, _SIGKILL)
+            _signal_pgid_safe(pgid, _SIGKILL)
 
         win_scope = str(req.meta.get("win_worker_scope", "none"))
         if int(req.meta.get("kill_win_on_stall", 0)) == 1 and win_scope != "none":
@@ -754,7 +874,14 @@ class WatchdogDaemon:
         reason_norm = str(req.reason or "watchdog_terminated").strip().lower()
         exit_marker = self.active_dir / f"{ticket_id}.exit.json"
         existing_em = self._read_exit_marker(ticket_id)
-        if not (existing_em and existing_em.get("run_id") and existing_em.get("run_id") != run_id):
+        preserve_existing = bool(
+            existing_em
+            and (
+                (existing_em.get("run_id") and existing_em.get("run_id") != run_id)
+                or (existing_em.get("run_id") == run_id and existing_em.get("exit_code") == 0)
+            )
+        )
+        if not preserve_existing:
             atomic_write_json(
                 exit_marker,
                 {
@@ -893,6 +1020,17 @@ class WatchdogDaemon:
         context_flags: tuple[float, bool, bool, int, bool],
     ) -> bool:
         now, log_grew, fs_changed, scope_worker_count, win_probe_ok = context_flags
+        pending_kills: dict[tuple[int, int], float] = tstate.setdefault("bridge_pending_kills", {})
+        for bkey, kill_deadline in list(pending_kills.items()):
+            kpid, kstart = bkey
+            cur_st = worker_procs.get(kpid)
+            if cur_st is None or int(cur_st.get("starttime", 0)) != kstart or not pid_alive(kpid):
+                pending_kills.pop(bkey, None)
+                continue
+            if now >= kill_deadline:
+                _signal_pid_safe(kpid, _SIGKILL)
+                pending_kills.pop(bkey, None)
+
         if not win_probe_ok:
             return False
         bridge_track: dict[tuple[int, int], dict[str, Any]] = tstate["bridge_track"]
@@ -901,6 +1039,8 @@ class WatchdogDaemon:
             if st["comm"].lower() not in BRIDGE_NAMES:
                 continue
             bkey = (pid, int(st.get("starttime", 0)))
+            if bkey in pending_kills:
+                continue
             active_keys.add(bkey)
             cur_cpu = st["utime"] + st["stime"]
             binfo = bridge_track.setdefault(bkey, {"flat_since": now, "prev_cpu": cur_cpu, "flat_ticks": 0})
@@ -921,9 +1061,8 @@ class WatchdogDaemon:
                     f"comm={st['comm']} rescue={tstate['bridge_rescues']}/{MAX_BRIDGE_RESCUES}"
                 )
                 _signal_pid_safe(pid, signal.SIGTERM)
-                time.sleep(2.0)
-                if pid_alive(pid):
-                    _signal_pid_safe(pid, signal.SIGKILL)
+                # Non-blocking escalation: schedule SIGKILL across ticks without sleeping 2.0s in-tick.
+                pending_kills[bkey] = now + 2.0
                 bridge_track.pop(bkey, None)
         for stale in [bk for bk in bridge_track if bk not in active_keys]:
             bridge_track.pop(stale, None)
@@ -944,6 +1083,26 @@ class WatchdogDaemon:
         root_pid = int(ctx.meta["pid"])
         expected_start = int(ctx.meta.get("proc_start_ticks", 0))
         root_stat = ctx.all_procs.get(root_pid)
+        if root_stat is None and os.name == "nt" and not ctx.all_procs and root_pid > 0:
+            if pid_alive(root_pid):
+                actual_start = proc_start_ticks(root_pid) or 0
+                if expected_start > 0 and actual_start > 0 and actual_start != expected_start:
+                    self.log_alert(
+                        f"EXITED_PID_REUSED ticket={ticket_id} pid={root_pid} "
+                        f"expected_start={expected_start} actual_start={actual_start}"
+                    )
+                    self._unregister_ticket(ticket_id, ctx.meta_path)
+                    return None
+                return {
+                    "pid": root_pid,
+                    "comm": "",
+                    "state": "R",
+                    "ppid": 0,
+                    "pgid": root_pid,
+                    "utime": 0,
+                    "stime": 0,
+                    "starttime": actual_start,
+                }
         if root_stat is None:
             marker = self._read_exit_marker(ticket_id)
             rc = marker.get("exit_code") if marker else "unknown"
@@ -1116,7 +1275,13 @@ class WatchdogDaemon:
         pgid = int(ctx.meta.get("pgid", 0))
         run_id = str(ctx.meta.get("run_id", ""))
         tstate = self._init_ticket_state(ticket_id, ctx.now, run_id)
-        tree = discover_ticket_tree(root_pid, pgid, run_id, ctx.all_procs)
+        tree = discover_ticket_tree(
+            root_pid,
+            pgid,
+            run_id,
+            ctx.all_procs,
+            env_run_id_cache=self._proc_run_id_cache,
+        )
         harness_pids, worker_procs = self._split_harness_and_workers(root_pid, tree)
 
         stopped_pids = [p for p, st in tree.items() if st["state"] in ("T", "t")]
@@ -1213,7 +1378,28 @@ class WatchdogDaemon:
         self._check_disk_space(mirror_paths)
 
         all_procs = scan_all_procs()
-        win_grouped, win_timeout, win_err = query_windows_workers()
+        if (
+            not active_entries
+            and self._last_win_worker_count == 0
+            and self._last_ps_probe_epoch > 0.0
+            and (now - self._last_ps_probe_epoch) < IDLE_PS_PROBE_INTERVAL_SEC
+        ):
+            win_grouped, win_timeout, win_err = {"ue": [], "dcc": [], "crash": []}, False, ""
+        else:
+            custom_patterns = (
+                self.ue_worker_names != UE_WORKER_NAMES
+                or self.ue_worker_prefixes != UE_WORKER_PREFIXES
+                or self.dcc_worker_names != DCC_WORKER_NAMES
+            )
+            if custom_patterns:
+                win_grouped, win_timeout, win_err = query_windows_workers(
+                    ue_names=self.ue_worker_names,
+                    ue_prefixes=self.ue_worker_prefixes,
+                    dcc_names=self.dcc_worker_names,
+                )
+            else:
+                win_grouped, win_timeout, win_err = query_windows_workers()
+            self._last_ps_probe_epoch = now
         win_probe_ok = not win_timeout and not win_err
         if win_timeout:
             self.log_alert(f"WARN_PROBE_TIMEOUT probe=powershell_workers err={win_err}")
@@ -1232,7 +1418,17 @@ class WatchdogDaemon:
             if telemetry is not None:
                 tickets_telemetry[str(meta["ticket_id"])] = telemetry
 
+        # Prune per-ticket state for tickets that were removed externally and stale /proc environ cache entries.
+        live_ticket_ids = set(tickets_telemetry.keys())
+        for stale_tid in [tid for tid in self.ticket_state if tid not in live_ticket_ids]:
+            self.ticket_state.pop(stale_tid, None)
+        if self._proc_run_id_cache:
+            live_proc_keys = {(pid, int(st.get("starttime", 0))) for pid, st in all_procs.items()}
+            for stale_pk in [pk for pk in self._proc_run_id_cache if pk not in live_proc_keys]:
+                self._proc_run_id_cache.pop(stale_pk, None)
+
         all_headless_win = win_grouped["ue"] + win_grouped["dcc"]
+        self._last_win_worker_count = len(all_headless_win) + len(win_grouped["crash"])
         self._track_orphan_windows_workers(len(tickets_telemetry), all_headless_win)
 
         tick_ms = int((time.monotonic() - tick_start) * 1000)
@@ -1293,10 +1489,13 @@ class WatchdogDaemon:
         self.log_health(f"STOPPED pid={self.my_pid} seq={self.heartbeat_seq}")
 
     def run_forever(self) -> int:
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            signal.signal(sighup, signal.SIG_IGN)
 
         def _stop_handler(_signum: int, _frame: Any) -> None:
             self.running = False
+            self._stop_event.set()
 
         signal.signal(signal.SIGTERM, _stop_handler)
         signal.signal(signal.SIGINT, _stop_handler)
@@ -1304,24 +1503,24 @@ class WatchdogDaemon:
         self.acquire_singleton()
         self.log_health(f"STARTED version={VERSION} pid={self.my_pid} interval_sec={self.interval_sec}")
         try:
-            while self.running:
+            while self.running and not self._stop_event.is_set():
                 t0 = time.monotonic()
                 try:
                     self.run_tick()
                 except Exception as exc:
                     self.log_alert(f"WARN_TICK_EXCEPTION err={exc!r}")
-                sleep_until = t0 + self.interval_sec
-                while self.running and time.monotonic() < sleep_until:
-                    time.sleep(min(0.25, max(0.0, sleep_until - time.monotonic())))
+                wait_sec = max(0.0, (t0 + self.interval_sec) - time.monotonic())
+                if wait_sec > 0.0 and self.running:
+                    self._stop_event.wait(timeout=wait_sec)
         finally:
             self.write_stopped_status()
             self._cleanup_pid_file_if_owned()
-            if self.lock_fd is not None:
+            if self._lock_stack is not None:
                 try:
-                    fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
-                    os.close(self.lock_fd)
+                    self._lock_stack.close()
                 except OSError:
-                    self.lock_fd = None
+                    pass
+                self._lock_stack = None
         return 0
 
 
@@ -1344,8 +1543,7 @@ def check_watchdog_health(repo_root: Path, min_version: str = "5.1.0") -> tuple[
         return False, f"watchdog pid {pid} is not alive", status
     if len(parts) >= 2 and parts[1].isdigit():
         expected_start = int(parts[1])
-        st_now = read_proc_stat(pid)
-        if expected_start > 0 and st_now and int(st_now.get("starttime", 0)) != expected_start:
+        if expected_start > 0 and not pid_matches_identity(pid, expected_start):
             return False, f"watchdog pid {pid} was reused", status
     if status.get("state") != "RUNNING":
         return False, f"watchdog state is {status.get('state')}", status
@@ -1416,16 +1614,10 @@ def stop_watchdog(repo_root: Path) -> int:
         return 0
     if len(parts) >= 2 and parts[1].isdigit():
         expected_start = int(parts[1])
-        st_now = read_proc_stat(pid)
-        if expected_start > 0 and st_now and int(st_now.get("starttime", 0)) != expected_start:
+        if expected_start > 0 and not pid_matches_identity(pid, expected_start):
             print(f"WATCHDOG_STOPPED: pid {pid} reused by unrelated process")
             return 0
-    _signal_pid_safe(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and pid_alive(pid):
-        time.sleep(0.15)
-    if pid_alive(pid):
-        _signal_pid_safe(pid, signal.SIGKILL)
+    terminate_process_tree(pid, grace_sec=5.0)
     print(f"WATCHDOG_STOPPED: terminated pid {pid}")
     return 0
 

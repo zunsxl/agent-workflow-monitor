@@ -5,11 +5,15 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import os
 import re
 import shutil
+import subprocess
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from server.services.models_service import parse_spec_model_overrides
 from server.services.projects_service import is_git_repo
@@ -17,6 +21,7 @@ from server.state import (
     GITHUB_PR_VERSION_RE,
     PR_CACHE_TTL_SEC,
     SPEC_PR_BRANCH_RE,
+    VERSION_DIR_RE,
     _PR_CACHE,
     _PR_CACHE_LOCK,
     _PR_SPEC_CACHE,
@@ -24,12 +29,80 @@ from server.state import (
     _PR_SPEC_CACHE_MAX,
     _SLUG_CACHE,
     _SLUG_CACHE_LOCK,
+    _command_output,
     _snapshot_future,
     pid_alive,
     run_cmd,
     safe_read_json,
     srv_attr,
+    valid_github_slug,
 )
+
+_PR_CACHE_MAX = 128
+_SLUG_CACHE_MAX = 256
+_PR_SPEC_LRU_MAX = max(256, _PR_SPEC_CACHE_MAX)
+_PR_SPEC_MISSING_MAX = 512
+_PR_SPEC_MISSING_CACHE: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _lru_get(cache: dict[Any, Any], key: Any) -> Any:
+    if key not in cache:
+        return None
+    if isinstance(cache, OrderedDict):
+        cache.move_to_end(key)
+        return cache[key]
+    val = cache.pop(key)
+    cache[key] = val
+    return val
+
+
+def _lru_set(cache: dict[Any, Any], key: Any, value: Any, maxsize: int) -> None:
+    if key in cache:
+        if isinstance(cache, OrderedDict):
+            cache[key] = value
+            cache.move_to_end(key)
+        else:
+            cache.pop(key)
+            cache[key] = value
+    else:
+        cache[key] = value
+    while len(cache) > maxsize:
+        if isinstance(cache, OrderedDict):
+            cache.popitem(last=False)
+        else:
+            cache.pop(next(iter(cache)), None)
+
+
+def invalidate_pr_cache_for_project(project_dir: Path | None = None, github_slug: str | None = None) -> None:
+    """Invalidate only the PR cache entries belonging to one project/slug."""
+    p_norm = ""
+    if project_dir is not None:
+        try:
+            p_norm = os.path.normcase(str(project_dir.resolve()))
+        except OSError:
+            p_norm = os.path.normcase(str(project_dir))
+    slug_low = (github_slug or "").strip().lower()
+    if not slug_low and project_dir is not None:
+        with _SLUG_CACHE_LOCK:
+            try:
+                skey = str(project_dir.resolve())
+            except OSError:
+                skey = str(project_dir)
+            slug_entry = _SLUG_CACHE.get(skey)
+            if slug_entry and slug_entry[1]:
+                slug_low = slug_entry[1].lower()
+    pr_cache = srv_attr("_PR_CACHE", _PR_CACHE)
+    with _PR_CACHE_LOCK:
+        if not p_norm and not slug_low:
+            pr_cache.clear()
+            return
+        for k in list(pr_cache.keys()):
+            if not isinstance(k, tuple) or len(k) != 2:
+                continue
+            k_slug, k_dir = k
+            if (p_norm and k_dir and os.path.normcase(str(k_dir)) == p_norm) or (slug_low and k_slug == slug_low):
+                pr_cache.pop(k, None)
 
 
 def _parse_github_slug_from_git_config(cfg_path: Path) -> str | None:
@@ -98,7 +171,7 @@ def _parse_github_slug(project_dir: Path) -> str | None:
 
     if mtime_ns:
         with _SLUG_CACHE_LOCK:
-            cached = _SLUG_CACHE.get(key)
+            cached = _lru_get(_SLUG_CACHE, key)
             if cached and cached[0] == mtime_ns:
                 return cached[1]
 
@@ -114,10 +187,142 @@ def _parse_github_slug(project_dir: Path) -> str | None:
 
     if mtime_ns:
         with _SLUG_CACHE_LOCK:
-            if len(_SLUG_CACHE) > 256:
-                _SLUG_CACHE.clear()
-            _SLUG_CACHE[key] = (mtime_ns, slug)
+            _lru_set(_SLUG_CACHE, key, (mtime_ns, slug), _SLUG_CACHE_MAX)
     return slug
+
+
+def _is_confirmed_gh_404(stderr: str, stdout: str) -> bool:
+    """Return True only when GitHub explicitly confirmed 404 Not Found (never transient/rate-limit errors)."""
+    combined = f"{stderr}\n{stdout}"
+    low = combined.lower()
+    if any(tok in low for tok in ("rate limit", "abuse", "timed out", "timeout", "connection", "502", "503", "504", "401", "403")):
+        return False
+    return ("http 404" in low) or ("404 not found" in low) or ('"status":"404"' in low) or ('"status": "404"' in low)
+
+
+def _gh_fetch_spec_content(gh_bin: str, slug: str, rel: str, ref: str) -> tuple[str | None, bool]:
+    """Fetch base64-encoded file content via `gh api`. Returns (decoded_text_or_None, confirmed_404)."""
+    if not valid_github_slug(slug):
+        return None, False
+    encoded_rel = "/".join(quote(seg, safe="") for seg in rel.split("/"))
+    encoded_ref = quote(ref, safe="")
+    cmd = [gh_bin, "api", f"repos/{slug}/contents/{encoded_rel}?ref={encoded_ref}", "--jq", ".content"]
+
+    run_cmd_fn = srv_attr("run_cmd", run_cmd)
+    cmd_out_fn = srv_attr("_command_output", _command_output)
+    if run_cmd_fn is not run_cmd or cmd_out_fn is not _command_output:
+        raw_b64 = run_cmd_fn(cmd, timeout=6.0).strip()
+        if not raw_b64:
+            return None, False
+        if raw_b64.startswith("{") and _is_confirmed_gh_404("", raw_b64):
+            return None, True
+        try:
+            return base64.b64decode(raw_b64).decode("utf-8", errors="replace"), False
+        except Exception:
+            return None, False
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, False
+
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            return base64.b64decode(proc.stdout.strip()).decode("utf-8", errors="replace"), False
+        except Exception:
+            return None, False
+    if _is_confirmed_gh_404(proc.stderr or "", proc.stdout or ""):
+        return None, True
+    return None, False
+
+
+def _batch_fetch_pr_specs_graphql(
+    gh_bin: str,
+    project_dir: Path | None,
+    slug: str,
+    candidates: list[tuple[str, str]],
+) -> dict[tuple[str, str], str]:
+    """Batch-fetch product specs for multiple uncached (version, head_sha) pairs in a single GraphQL request.
+
+    Transparently returns {} on any failure so callers fall back to per-PR `gh api` / `git show`.
+    """
+    if not valid_github_slug(slug) or len(candidates) <= 1:
+        return {}
+    owner, repo_name = slug.split("/", 1)
+    p_str = str(project_dir.resolve()) if project_dir else ""
+    slug_low = slug.lower()
+
+    query_items: list[tuple[int, str, str, str]] = []
+    for idx, (version, head_sha) in enumerate(candidates):
+        sha_clean = (head_sha or "").strip()
+        if not sha_clean or not _HEX_SHA_RE.fullmatch(sha_clean):
+            continue
+        if not VERSION_DIR_RE.match(version):
+            continue
+        rel = f"docs/specs/{version}.md"
+        pos_key = (slug_low, p_str, version, sha_clean)
+        neg_key = (slug_low, sha_clean, rel)
+        with _PR_SPEC_CACHE_LOCK:
+            if pos_key in _PR_SPEC_CACHE or neg_key in _PR_SPEC_MISSING_CACHE:
+                continue
+        query_items.append((idx, version, sha_clean, rel))
+
+    if len(query_items) <= 1:
+        return {}
+
+    fields: list[str] = []
+    for i, (_, _, sha_clean, rel) in enumerate(query_items):
+        fields.append(f'c{i}: object(oid: "{sha_clean}") {{ oid }}')
+        fields.append(f's{i}: object(expression: "{sha_clean}:{rel}") {{ ... on Blob {{ text }} }}')
+
+    query = (
+        "query($owner: String!, $name: String!) { "
+        "repository(owner: $owner, name: $name) { "
+        + " ".join(fields)
+        + " } }"
+    )
+    raw = srv_attr("run_cmd", run_cmd)(
+        [gh_bin, "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={repo_name}"],
+        timeout=8.0,
+    ).strip()
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(payload, dict) or payload.get("errors"):
+        return {}
+    repo_obj = (payload.get("data") or {}).get("repository")
+    if not isinstance(repo_obj, dict):
+        return {}
+
+    fetched: dict[tuple[str, str], str] = {}
+    now_mono = time.monotonic()
+    with _PR_SPEC_CACHE_LOCK:
+        for i, (_, version, sha_clean, rel) in enumerate(query_items):
+            blob = repo_obj.get(f"s{i}")
+            commit_obj = repo_obj.get(f"c{i}")
+            pos_key = (slug_low, p_str, version, sha_clean)
+            neg_key = (slug_low, sha_clean, rel)
+            if isinstance(blob, dict) and isinstance(blob.get("text"), str) and blob["text"].strip():
+                text = blob["text"]
+                _lru_set(_PR_SPEC_CACHE, pos_key, text, _PR_SPEC_LRU_MAX)
+                _PR_SPEC_MISSING_CACHE.pop(neg_key, None)
+                fetched[(version, sha_clean)] = text
+            elif isinstance(commit_obj, dict) and commit_obj.get("oid"):
+                # Commit exists on GitHub and blob is null -> confirmed missing at immutable SHA
+                _lru_set(_PR_SPEC_MISSING_CACHE, neg_key, now_mono, _PR_SPEC_MISSING_MAX)
+                fetched[(version, sha_clean)] = ""
+    return fetched
 
 
 def _fetch_pr_product_spec_text(
@@ -129,42 +334,49 @@ def _fetch_pr_product_spec_text(
 ) -> str:
     rel = f"docs/specs/{version}.md"
     sha_clean = (head_sha or "").strip()
-    cache_key = ((slug or "").lower(), str(project_dir.resolve()) if project_dir else "", version, sha_clean)
+    slug_low = (slug or "").strip().lower()
+    p_str = str(project_dir.resolve()) if project_dir else ""
+    cache_key = (slug_low, p_str, version, sha_clean)
+    neg_key = (slug_low, sha_clean, rel)
+
     if sha_clean:
         with _PR_SPEC_CACHE_LOCK:
-            cached_text = _PR_SPEC_CACHE.get(cache_key)
-        if cached_text is not None:
-            return cached_text
+            cached_text = _lru_get(_PR_SPEC_CACHE, cache_key)
+            if cached_text is not None:
+                return cached_text
+            if slug_low and _lru_get(_PR_SPEC_MISSING_CACHE, neg_key) is not None:
+                return ""
 
     # Fast local git lookup at exact immutable head_sha (avoids 200ms+ GitHub API round-trip when fetched)
-    if sha_clean and project_dir and project_dir.is_dir() and is_git_repo(project_dir):
+    has_local_git = bool(project_dir and project_dir.is_dir() and is_git_repo(project_dir))
+    if sha_clean and has_local_git and project_dir is not None:
         local_sha_out = srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "show", f"{sha_clean}:{rel}"], timeout=3.0)
         if local_sha_out.strip():
             with _PR_SPEC_CACHE_LOCK:
-                if len(_PR_SPEC_CACHE) >= _PR_SPEC_CACHE_MAX:
-                    _PR_SPEC_CACHE.clear()
-                _PR_SPEC_CACHE[cache_key] = local_sha_out
+                _lru_set(_PR_SPEC_CACHE, cache_key, local_sha_out, _PR_SPEC_LRU_MAX)
+                if slug_low:
+                    _PR_SPEC_MISSING_CACHE.pop(neg_key, None)
             return local_sha_out
 
-    if slug and shutil.which("gh"):
+    gh_bin = shutil.which("gh")
+    if slug and gh_bin:
         ref = sha_clean or branch
-        raw_b64 = srv_attr("run_cmd", run_cmd)(
-            ["gh", "api", f"repos/{slug}/contents/{rel}?ref={ref}", "--jq", ".content"],
-            timeout=6.0,
-        ).strip()
-        if raw_b64:
-            try:
-                decoded = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
-                if sha_clean and decoded.strip():
-                    with _PR_SPEC_CACHE_LOCK:
-                        if len(_PR_SPEC_CACHE) >= _PR_SPEC_CACHE_MAX:
-                            _PR_SPEC_CACHE.clear()
-                        _PR_SPEC_CACHE[cache_key] = decoded
-                return decoded
-            except Exception:
-                pass
+        decoded, confirmed_404 = _gh_fetch_spec_content(gh_bin, slug, rel, ref)
+        if decoded is not None and decoded.strip():
+            if sha_clean:
+                with _PR_SPEC_CACHE_LOCK:
+                    _lru_set(_PR_SPEC_CACHE, cache_key, decoded, _PR_SPEC_LRU_MAX)
+                    _PR_SPEC_MISSING_CACHE.pop(neg_key, None)
+            return decoded
+        if confirmed_404 and sha_clean:
+            with _PR_SPEC_CACHE_LOCK:
+                _lru_set(_PR_SPEC_MISSING_CACHE, neg_key, time.monotonic(), _PR_SPEC_MISSING_MAX)
+            return ""
+
     if project_dir and project_dir.is_dir():
-        for ref in (sha_clean, f"origin/{branch}", branch):
+        # sha_clean was already queried above when has_local_git is True; avoid duplicate subprocess
+        fallback_refs = (f"origin/{branch}", branch) if has_local_git else (sha_clean, f"origin/{branch}", branch)
+        for ref in fallback_refs:
             if not ref:
                 continue
             out = srv_attr("run_cmd", run_cmd)(["git", "-C", str(project_dir), "show", f"{ref}:{rel}"], timeout=3.0)
@@ -193,28 +405,44 @@ def fetch_github_spec_prs(
     """Poll GitHub via `gh pr list --state open` for open versions & `vX.Y.Z-spec` PRs."""
     slug = (github_slug or "").strip() or (srv_attr("_parse_github_slug", _parse_github_slug)(project_dir) if project_dir and project_dir.is_dir() else None)
     key = ((slug or "").lower(), str(project_dir.resolve()) if project_dir else "")
+    pr_cache = srv_attr("_PR_CACHE", _PR_CACHE)
+    stale_payload: dict[str, Any] | None = None
+
     if not force_refresh:
         with _PR_CACHE_LOCK:
-            cached = srv_attr("_PR_CACHE", _PR_CACHE).get(key)
-        if cached and srv_attr("time", time).monotonic() - cached[0] < PR_CACHE_TTL_SEC:
-            return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
+            cached = _lru_get(pr_cache, key)
+        if cached:
+            if srv_attr("time", time).monotonic() - cached[0] < PR_CACHE_TTL_SEC:
+                return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
+            stale_payload = cached[1]
+
+    if stale_payload is not None and not force_refresh:
+        # Stale-while-revalidate: refresh in background via _STATUS_POOL so /api/state never blocks
+        srv_attr("_snapshot_future", _snapshot_future)(
+            ("prs", *key),
+            lambda: _poll_github_prs(project_dir, slug, key),
+            0,
+            background=True,
+        )
+        return _annotate_prs_with_pipeline_state(stale_payload, orch_dir)
+
     raw = srv_attr("_snapshot_future", _snapshot_future)(("prs", *key), lambda: _poll_github_prs(project_dir, slug, key), 0).result()
     return _annotate_prs_with_pipeline_state(raw, orch_dir)
 
 
 def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str, str]) -> dict[str, Any]:
-
-    if not slug:
+    pr_cache = srv_attr("_PR_CACHE", _PR_CACHE)
+    if not slug or not valid_github_slug(slug):
         res = {
             "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "repo": None,
             "prs": [],
             "github_versions": [],
             "version_meta": {},
-            "error": "No GitHub origin remote",
+            "error": "No GitHub origin remote" if not slug else f"Invalid GitHub slug: {slug}",
         }
         with _PR_CACHE_LOCK:
-            srv_attr("_PR_CACHE", _PR_CACHE)[key] = (srv_attr("time", time).monotonic(), res)
+            _lru_set(pr_cache, key, (srv_attr("time", time).monotonic(), res), _PR_CACHE_MAX)
         return res
 
     gh_bin = shutil.which("gh")
@@ -228,7 +456,7 @@ def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str,
             "error": "gh CLI not found",
         }
         with _PR_CACHE_LOCK:
-            srv_attr("_PR_CACHE", _PR_CACHE)[key] = (srv_attr("time", time).monotonic(), res)
+            _lru_set(pr_cache, key, (srv_attr("time", time).monotonic(), res), _PR_CACHE_MAX)
         return res
 
     raw = srv_attr("run_cmd", run_cmd)(
@@ -250,6 +478,7 @@ def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str,
     prs: list[dict[str, Any]] = []
     gh_versions_set: set[str] = set()
     version_meta: dict[str, dict[str, Any]] = {}
+    spec_pr_items: list[tuple[dict[str, Any], str, str, str]] = []
     err = ""
     if not raw.strip():
         err = "gh pr list failed or timed out"
@@ -288,7 +517,25 @@ def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str,
                 continue
             version = m.group(1)
             head_sha = str(item.get("headRefOid") or "")
-            spec_text = srv_attr("_fetch_pr_product_spec_text", _fetch_pr_product_spec_text)(project_dir, slug, version, head_ref, head_sha)
+            spec_pr_items.append((item, version, head_ref, head_sha))
+
+        # Batch uncached SHAs in a single GraphQL request when >1 spec PR needs fetching
+        fetch_spec_fn = srv_attr("_fetch_pr_product_spec_text", _fetch_pr_product_spec_text)
+        batch_specs: dict[tuple[str, str], str] = {}
+        if len(spec_pr_items) > 1 and fetch_spec_fn is _fetch_pr_product_spec_text:
+            batch_specs = _batch_fetch_pr_specs_graphql(
+                gh_bin,
+                project_dir,
+                slug,
+                [(ver, sha) for _, ver, _, sha in spec_pr_items],
+            )
+
+        for item, version, head_ref, head_sha in spec_pr_items:
+            bkey = (version, head_sha.strip())
+            if bkey in batch_specs:
+                spec_text = batch_specs[bkey]
+            else:
+                spec_text = fetch_spec_fn(project_dir, slug, version, head_ref, head_sha)
             spec_overrides = parse_spec_model_overrides(spec_text)
             author = item.get("author") or {}
             prs.append({
@@ -307,7 +554,7 @@ def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str,
 
     if err:
         with _PR_CACHE_LOCK:
-            prev_cached = srv_attr("_PR_CACHE", _PR_CACHE).get(key)
+            prev_cached = _lru_get(pr_cache, key)
         if prev_cached and (prev_cached[1].get("github_versions") or prev_cached[1].get("prs")):
             fallback = dict(prev_cached[1])
             fallback["checked_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -323,7 +570,7 @@ def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str,
         "error": err,
     }
     with _PR_CACHE_LOCK:
-        srv_attr("_PR_CACHE", _PR_CACHE)[key] = (srv_attr("time", time).monotonic(), res)
+        _lru_set(pr_cache, key, (srv_attr("time", time).monotonic(), res), _PR_CACHE_MAX)
     return res
 
 

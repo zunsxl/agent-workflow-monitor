@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-import shlex
+import os
 import shutil
 import subprocess
 import sys
@@ -19,6 +19,7 @@ from server.state import (
     AUDIT_RUN_TIMEOUT_SEC,
     AUDIT_STATE_CACHE_TTL_SEC,
     FALLBACK_ROLE_DEFAULTS,
+    VALID_THINKING_LEVELS,
     _AUDIT_ACTIVE,
     _AUDIT_LOCK,
     _clean_pi_child_env,
@@ -27,11 +28,46 @@ from server.state import (
     _snapshot_future,
     agent_registry,
     get_project_profile,
+    is_path_within,
     pid_alive,
     run_cmd,
+    safe_getpgid,
     safe_read_json,
+    safe_read_tail,
     srv_attr,
+    terminate_process_tree,
+    valid_cli_value,
 )
+
+_VALID_AUDIT_KINDS: frozenset[str] = frozenset({"perf-profile", "perf-audit", "art-audit"})
+_PERF_DIR_MAX_DEPTH = 3
+
+
+def _find_latest_profile_summary(perf_dir: Path, max_depth: int = _PERF_DIR_MAX_DEPTH) -> Path | None:
+    """Bounded os.scandir() walk (<=max_depth levels) returning the newest profile-summary.json."""
+    best_path: Path | None = None
+    best_mtime = -1.0
+    stack: list[tuple[Path, int]] = [(perf_dir, 0)]
+    while stack:
+        cur_dir, depth = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < max_depth and not name.startswith("."):
+                                stack.append((Path(entry.path), depth + 1))
+                        elif name == "profile-summary.json" and entry.is_file(follow_symlinks=False):
+                            mtime = entry.stat(follow_symlinks=False).st_mtime
+                            if mtime > best_mtime:
+                                best_mtime = mtime
+                                best_path = Path(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return best_path
 
 
 def _collect_audit_fs_metadata(project_dir: Path, orch_dir: Path | None) -> dict[str, Any]:
@@ -40,7 +76,12 @@ def _collect_audit_fs_metadata(project_dir: Path, orch_dir: Path | None) -> dict
     perf_rel = str((prof.get("build") or {}).get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
     has_perf_auditor = _project_role_available(project_dir, "performance-auditor")
     has_art_auditor = _project_role_available(project_dir, "art-auditor")
-    has_perf_harness = bool(perf_rel and (project_dir / perf_rel).is_file())
+    perf_script = (project_dir / perf_rel) if perf_rel else None
+    has_perf_harness = bool(
+        perf_script is not None
+        and is_path_within(perf_script, project_dir)
+        and perf_script.is_file()
+    )
 
     # Check if perf-audit pipeline exists on a sibling branch when not yet merged into active branch
     perf_branch_hint = ""
@@ -53,25 +94,44 @@ def _collect_audit_fs_metadata(project_dir: Path, orch_dir: Path | None) -> dict
     reports: list[dict[str, Any]] = []
     docs_dir = project_dir / "docs"
     if docs_dir.is_dir():
-        for kind, pat in (("perf", "perf_audit_findings_*.md"), ("art", "art_audit_findings_*.md")):
-            for fp in sorted(docs_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
-                try:
-                    st = fp.stat()
-                    reports.append({
-                        "name": fp.name,
-                        "rel_path": f"docs/{fp.name}",
-                        "kind": kind,
-                        "size_kb": round(st.st_size / 1024.0, 1),
-                        "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                    })
-                except OSError:
-                    continue
+        by_kind: dict[str, list[tuple[float, str, int]]] = {"perf": [], "art": []}
+        try:
+            with os.scandir(docs_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".md"):
+                        continue
+                    if name.startswith("perf_audit_findings_"):
+                        kind = "perf"
+                    elif name.startswith("art_audit_findings_"):
+                        kind = "art"
+                    else:
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        st = entry.stat()
+                        by_kind[kind].append((st.st_mtime, name, st.st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        for kind in ("perf", "art"):
+            by_kind[kind].sort(key=lambda x: x[0], reverse=True)
+            for mtime, name, size_b in by_kind[kind][:8]:
+                reports.append({
+                    "name": name,
+                    "rel_path": f"docs/{name}",
+                    "kind": kind,
+                    "size_kb": round(size_b / 1024.0, 1),
+                    "mtime_utc": datetime.datetime.fromtimestamp(mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                })
 
     latest_profile: dict[str, Any] | None = None
     perf_dir = project_dir / "Saved" / "Perf"
     if perf_dir.is_dir():
-        candidates = sorted(perf_dir.rglob("profile-summary.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for cand in candidates[:1]:
+        cand = _find_latest_profile_summary(perf_dir, max_depth=_PERF_DIR_MAX_DEPTH)
+        if cand is not None:
             parsed = safe_read_json(cand)
             if isinstance(parsed, dict):
                 latest_profile = {
@@ -85,19 +145,32 @@ def _collect_audit_fs_metadata(project_dir: Path, orch_dir: Path | None) -> dict
     recent_runs: list[dict[str, Any]] = []
     audits_log_dir = (orch_dir / "audits") if orch_dir else (project_dir / "Saved" / "Logs" / "orchestrator" / "audits")
     if audits_log_dir.is_dir():
-        for lf in sorted(audits_log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
-            try:
-                st = lf.stat()
-                tail = lf.read_text(encoding="utf-8", errors="replace")[-600:].strip()
-                status = "completed" if "AUDIT RUN EXIT code=0" in tail else ("failed" if "AUDIT RUN EXIT code=" in tail else "running")
-                recent_runs.append({
-                    "name": lf.name,
-                    "status": status,
-                    "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                    "tail": tail.splitlines()[-1] if tail else "",
-                })
-            except OSError:
-                continue
+        log_entries: list[tuple[float, str, Path]] = []
+        try:
+            with os.scandir(audits_log_dir) as it:
+                for entry in it:
+                    if not entry.name.endswith(".log"):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        st = entry.stat()
+                        log_entries.append((st.st_mtime, entry.name, Path(entry.path)))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        log_entries.sort(key=lambda x: x[0], reverse=True)
+        for mtime, name, lpath in log_entries[:8]:
+            tail_raw = safe_read_tail(lpath, max_lines=20, max_bytes=2048)
+            tail = tail_raw[-600:].strip()
+            status = "completed" if "AUDIT RUN EXIT code=0" in tail else ("failed" if "AUDIT RUN EXIT code=" in tail else "running")
+            recent_runs.append({
+                "name": name,
+                "status": status,
+                "mtime_utc": datetime.datetime.fromtimestamp(mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "tail": tail.splitlines()[-1] if tail else "",
+            })
 
     return {
         "has_perf_auditor": has_perf_auditor,
@@ -154,9 +227,79 @@ def collect_audit_pipeline_state(
     }
 
 
+def _build_audit_agent_cmd(
+    role_name: str,
+    project_dir: Path,
+    rendered_dir: Path,
+    rcfg: dict[str, str],
+    prompt_text: str,
+) -> tuple[list[str] | None, str, str]:
+    """Build pi-profile or pi fallback command for an audit agent role."""
+    eff_provider = str(rcfg.get("provider") or "antigravity").strip()
+    eff_model = str(rcfg.get("model") or "gemini-4-neon").strip()
+    eff_thinking = str(rcfg.get("thinking") or "high").strip().lower()
+    if not valid_cli_value(eff_provider):
+        return None, eff_provider, f"Invalid provider '{eff_provider}'."
+    if not valid_cli_value(eff_model):
+        return None, eff_provider, f"Invalid model '{eff_model}'."
+    if eff_thinking not in VALID_THINKING_LEVELS:
+        return None, eff_provider, f"Invalid thinking level '{eff_thinking}'."
+
+    pi_profile_bin = shutil.which("pi-profile")
+    pi_bin = shutil.which("pi")
+    if not pi_profile_bin and not pi_bin:
+        return None, eff_provider, "Neither `pi-profile` nor `pi` CLI was found in PATH."
+
+    active_agents_dir = srv_attr("_ACTIVE_AGENTS_DIR", state._ACTIVE_AGENTS_DIR)
+    active_scan_roots = srv_attr("_ACTIVE_SCAN_ROOTS", state._ACTIVE_SCAN_ROOTS)
+    rendered_doc = agent_registry.write_rendered_role_profile(
+        role_name,
+        project_dir,
+        rendered_dir,
+        agents_dir=active_agents_dir,
+        scan_roots=active_scan_roots or None,
+    )
+    doc_ref = str(rendered_doc) if rendered_doc else f"agents/{role_name}.md"
+    final_prompt = prompt_text.format(doc_ref=doc_ref)
+
+    common_args = [
+        "-p",
+        "--provider",
+        eff_provider,
+        "--model",
+        eff_model,
+        "--thinking",
+        eff_thinking,
+        "--no-session",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--exclude-tools",
+        "subagent,openwiki_*",
+        "--approve",
+    ]
+    if pi_profile_bin:
+        cmd = ["pi-profile", role_name, "--", *common_args, "--", final_prompt]
+    else:
+        rendered_instr = (
+            agent_registry.render_role_profile(
+                role_name,
+                project_dir,
+                agents_dir=active_agents_dir,
+                scan_roots=active_scan_roots or None,
+            ).get("rendered")
+            or ""
+        ).strip()
+        cmd = [str(pi_bin), *common_args]
+        if rendered_instr:
+            cmd.extend(["--append-system-prompt", f"## Role Profile Instructions ({role_name})\n\n{rendered_instr}"])
+        cmd.extend(["--", final_prompt])
+    return cmd, eff_provider, ""
+
+
 def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tuple[HTTPStatus, dict[str, Any]]:
     """Launch a standalone Optimization / Audit pipeline run detached from feature milestones (PROC-006)."""
-    if kind not in ("perf-profile", "perf-audit", "art-audit"):
+    if kind not in _VALID_AUDIT_KINDS:
         return HTTPStatus.BAD_REQUEST, {"error": f"Unknown audit kind: {kind}"}
     audit_key = (str(project_dir.resolve()), kind)
     pid_alive_fn = srv_attr("pid_alive", pid_alive)
@@ -176,95 +319,109 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
     role_defaults = get_role_defaults(project_dir)
     prof = get_project_profile(project_dir)
     rendered_dir = (orch_dir or (project_dir / "Saved" / "Logs" / "orchestrator")) / "rendered-agents"
-    active_agents_dir = srv_attr("_ACTIVE_AGENTS_DIR", state._ACTIVE_AGENTS_DIR)
-    active_scan_roots = srv_attr("_ACTIVE_SCAN_ROOTS", state._ACTIVE_SCAN_ROOTS)
+    eff_provider = ""
 
     if kind == "perf-profile":
         perf_rel = str((prof.get("build") or {}).get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
-        script = project_dir / perf_rel
-        if not script.is_file():
-            return HTTPStatus.BAD_REQUEST, {"error": f"{perf_rel} not found on active branch."}
-        py = str(project_dir / ".venv" / "bin" / "python") if (project_dir / ".venv" / "bin" / "python").is_file() else sys.executable
+        script = (project_dir / perf_rel).resolve() if perf_rel else None
+        if script is None or not is_path_within(script, project_dir) or not script.is_file():
+            return HTTPStatus.BAD_REQUEST, {"error": f"{perf_rel} not found or outside project directory."}
+        venv_py_posix = project_dir / ".venv" / "bin" / "python"
+        venv_py_win = project_dir / ".venv" / "Scripts" / "python.exe"
+        if venv_py_posix.is_file():
+            py = str(venv_py_posix)
+        elif venv_py_win.is_file():
+            py = str(venv_py_win)
+        else:
+            py = sys.executable
         cmd = [py, str(script), "--markdown"]
     elif kind == "perf-audit":
         if not _project_role_available(project_dir, "performance-auditor"):
             return HTTPStatus.BAD_REQUEST, {"error": "performance-auditor profile not enabled or available for this project."}
-        if not shutil.which("pi-profile"):
-            return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
-        rendered_doc = agent_registry.write_rendered_role_profile(
-            "performance-auditor", project_dir, rendered_dir, agents_dir=active_agents_dir, scan_roots=active_scan_roots or None
-        )
-        doc_ref = str(rendered_doc) if rendered_doc else "agents/performance-auditor.md"
         rcfg = role_defaults.get("performance-auditor") or FALLBACK_ROLE_DEFAULTS["performance-auditor"]
-        cmd = [
-            "pi-profile", "performance-auditor", "--", "-p",
-            "--provider", str(rcfg.get("provider") or "antigravity"),
-            "--model", str(rcfg.get("model") or "gemini-4-neon"),
-            "--thinking", str(rcfg.get("thinking") or "high"),
-            "--no-session", "--no-skills", "--no-prompt-templates", "--no-themes",
-            "--exclude-tools", "subagent,openwiki_*", "--approve", "--",
-            f"Run Mode A read-only performance & MEDIUM tech-debt audit per {doc_ref} and open a PR with docs/perf_audit_findings_vX.Y.Z.md.",
-        ]
+        built_cmd, eff_provider, err = _build_audit_agent_cmd(
+            "performance-auditor",
+            project_dir,
+            rendered_dir,
+            rcfg,
+            "Run Mode A read-only performance & MEDIUM tech-debt audit per {doc_ref} and open a PR with docs/perf_audit_findings_vX.Y.Z.md.",
+        )
+        if built_cmd is None:
+            return HTTPStatus.BAD_REQUEST, {"error": err}
+        cmd = built_cmd
     else:
         if not _project_role_available(project_dir, "art-auditor"):
             return HTTPStatus.BAD_REQUEST, {"error": "art-auditor profile not enabled or available for this project."}
-        if not shutil.which("pi-profile"):
-            return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
-        rendered_doc = agent_registry.write_rendered_role_profile(
-            "art-auditor", project_dir, rendered_dir, agents_dir=active_agents_dir, scan_roots=active_scan_roots or None
-        )
-        doc_ref = str(rendered_doc) if rendered_doc else "agents/art-auditor.md"
         rcfg = role_defaults.get("art-auditor") or FALLBACK_ROLE_DEFAULTS["art-auditor"]
-        cmd = [
-            "pi-profile", "art-auditor", "--", "-p",
-            "--provider", str(rcfg.get("provider") or "antigravity"),
-            "--model", str(rcfg.get("model") or "gemini-4-neon"),
-            "--thinking", str(rcfg.get("thinking") or "high"),
-            "--no-session", "--no-skills", "--no-prompt-templates", "--no-themes",
-            "--exclude-tools", "subagent,openwiki_*", "--approve", "--",
-            f"Run read-only art & rendering pipeline audit per {doc_ref} and open a PR with docs/art_audit_findings_vX.Y.Z.md.",
-        ]
-
-    wrapper = (
-        f"cd {shlex.quote(str(project_dir))} && "
-        + " ".join(shlex.quote(c) for c in cmd)
-        + "; rc=$?; echo \"=== AUDIT RUN EXIT code=$rc utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) ===\"; exit $rc"
-    )
-    with log_path.open("w", encoding="utf-8") as lf:
-        lf.write(f"=== AUDIT RUN START kind={kind} utc={ts}Z ===\n")
-        proc = subprocess.Popen(
-            ["bash", "-lc", wrapper],
-            cwd=str(project_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            env=_clean_pi_child_env(),
-            start_new_session=True,
+        built_cmd, eff_provider, err = _build_audit_agent_cmd(
+            "art-auditor",
+            project_dir,
+            rendered_dir,
+            rcfg,
+            "Run read-only art & rendering pipeline audit per {doc_ref} and open a PR with docs/art_audit_findings_vX.Y.Z.md.",
         )
+        if built_cmd is None:
+            return HTTPStatus.BAD_REQUEST, {"error": err}
+        cmd = built_cmd
 
+    env = _clean_pi_child_env()
+    if eff_provider == "antigravity":
+        env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
+        env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
+        env["ANTIGRAVITY_ACP_MODE"] = "auto"
+
+    try:
+        with log_path.open("w", encoding="utf-8", buffering=1) as lf:
+            lf.write(f"=== AUDIT RUN START kind={kind} utc={ts}Z ===\n")
+            lf.flush()
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(project_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+    except OSError as exc:
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to start audit run '{kind}': {exc}"}
+
+    pgid = safe_getpgid(proc.pid)
+    rec: dict[str, Any] = {
+        "pid": proc.pid,
+        "pgid": pgid,
+        "started_ts": time.time(),
+        "log": log_path.name,
+        "stopped": False,
+    }
     with _AUDIT_LOCK:
-        _AUDIT_ACTIVE[audit_key] = {"pid": proc.pid, "started_ts": time.time(), "log": log_path.name}
+        _AUDIT_ACTIVE[audit_key] = rec
     _invalidate_project_cache(project_dir=project_dir, orch_dir=orch_dir)
 
     def _reap_audit() -> None:
+        rc = -1
+        reason = ""
         try:
-            proc.wait(timeout=AUDIT_RUN_TIMEOUT_SEC)
+            rc = proc.wait(timeout=AUDIT_RUN_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
-            term_fn = srv_attr("_terminate_pgid_or_pid")
-            if term_fn is not None:
-                term_fn(proc.pid, proc.pid)
+            terminate_process_tree(proc.pid, pgid)
             try:
                 proc.wait(timeout=5)
             except Exception:
                 pass
-            try:
-                with log_path.open("a", encoding="utf-8") as lf_err:
-                    lf_err.write(f"\n=== AUDIT RUN EXIT code=-15 reason=timeout utc={datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} ===\n")
-            except OSError:
-                pass
+            rc = -15
+            reason = " reason=timeout"
         except Exception:
             pass
         finally:
+            if rec.get("stopped") and not reason:
+                reason = " reason=stopped"
+            try:
+                with log_path.open("a", encoding="utf-8") as lf_end:
+                    done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    lf_end.write(f"\n=== AUDIT RUN EXIT code={rc}{reason} utc={done_utc} ===\n")
+            except OSError:
+                pass
             with _AUDIT_LOCK:
                 if (_AUDIT_ACTIVE.get(audit_key) or {}).get("pid") == proc.pid:
                     _AUDIT_ACTIVE.pop(audit_key, None)
@@ -272,3 +429,47 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
 
     threading.Thread(target=_reap_audit, daemon=True).start()
     return HTTPStatus.OK, {"ok": True, "kind": kind, "pid": proc.pid, "log": log_path.name}
+
+
+def stop_audit_run(
+    project_dir: Path,
+    orch_dir: Path | None = None,
+    kind: str = "",
+) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Stop active standalone audit run(s) for `project_dir` using cross-platform process-tree termination."""
+    clean_kind = str(kind or "").strip().lower()
+    if clean_kind and clean_kind not in _VALID_AUDIT_KINDS:
+        return HTTPStatus.BAD_REQUEST, {"error": f"Unknown audit kind: {clean_kind}"}
+
+    proj_norm = os.path.normcase(str(project_dir.resolve()))
+    to_stop: list[tuple[tuple[str, str], dict[str, Any]]] = []
+    with _AUDIT_LOCK:
+        for k, rec in list(_AUDIT_ACTIVE.items()):
+            if os.path.normcase(str(k[0])) == proj_norm and (not clean_kind or k[1] == clean_kind):
+                rec["stopped"] = True
+                to_stop.append((k, rec))
+                _AUDIT_ACTIVE.pop(k, None)
+
+    if not to_stop:
+        return HTTPStatus.OK, {
+            "ok": True,
+            "stopped": False,
+            "kind": clean_kind or "all",
+            "stopped_kinds": [],
+        }
+
+    stopped_kinds: list[str] = []
+    for k, rec in to_stop:
+        pid = rec.get("pid")
+        pgid = rec.get("pgid")
+        if isinstance(pid, int) and pid > 0:
+            terminate_process_tree(pid, pgid if isinstance(pgid, int) else None)
+        stopped_kinds.append(k[1])
+
+    _invalidate_project_cache(project_dir=project_dir, orch_dir=orch_dir)
+    return HTTPStatus.OK, {
+        "ok": True,
+        "stopped": True,
+        "kind": clean_kind or (stopped_kinds[0] if len(stopped_kinds) == 1 else "all"),
+        "stopped_kinds": stopped_kinds,
+    }

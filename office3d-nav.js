@@ -128,13 +128,15 @@ export function isSegmentClear(ax, az, bx, bz, obstacles, radius = AGENT_RADIUS,
   return true;
 }
 
-/**
- * Push a 2D point out of any overlapping static obstacle or wall boundary.
- * Guarantees hard zero-penetration even when dynamic peer-avoidance steers an agent.
- */
-export function resolveStaticCollisions(pos, obstacles, radius = AGENT_RADIUS, bounds = STUDIO_BOUNDS) {
-  let x = Math.max(bounds.minX + radius, Math.min(pos.x, bounds.maxX - radius));
-  let z = Math.max(bounds.minZ + radius, Math.min(pos.z, bounds.maxZ - radius));
+const ASTAR_DIR_DC = new Int8Array([1, -1, 0, 0, 1, 1, -1, -1]);
+const ASTAR_DIR_DR = new Int8Array([0, 0, 1, -1, 1, -1, 1, -1]);
+const ASTAR_DIR_COST = new Float32Array([1, 1, 1, 1, Math.SQRT2, Math.SQRT2, Math.SQRT2, Math.SQRT2]);
+const WP_CURSOR = Symbol("waypointCursor");
+
+function _resolveStaticCollisionsInto(px, pz, obstacles, radius, bounds, out) {
+  let x = Math.max(bounds.minX + radius, Math.min(px, bounds.maxX - radius));
+  let z = Math.max(bounds.minZ + radius, Math.min(pz, bounds.maxZ - radius));
+  const r2 = radius * radius;
 
   // Two relaxation passes handle corner intersections between neighboring obstacles
   for (let pass = 0; pass < 2; pass++) {
@@ -172,7 +174,7 @@ export function resolveStaticCollisions(pos, obstacles, radius = AGENT_RADIUS, b
           else if (m === dRight) x = obs.maxX + radius + 0.002;
           else if (m === dTop) z = obs.minZ - radius - 0.002;
           else z = obs.maxZ + radius + 0.002;
-        } else if (d2 < radius * radius) {
+        } else if (d2 < r2) {
           const d = Math.sqrt(d2);
           const push = radius - d + 0.002;
           x += (dx / d) * push;
@@ -184,7 +186,18 @@ export function resolveStaticCollisions(pos, obstacles, radius = AGENT_RADIUS, b
     z = Math.max(bounds.minZ + radius, Math.min(z, bounds.maxZ - radius));
   }
 
-  return { x, z };
+  out.x = x;
+  out.z = z;
+  return out;
+}
+
+/**
+ * Push a 2D point out of any overlapping static obstacle or wall boundary.
+ * Guarantees hard zero-penetration even when dynamic peer-avoidance steers an agent.
+ * Optionally accepts a reusable `out` `{ x, z }` target to avoid per-call allocations.
+ */
+export function resolveStaticCollisions(pos, obstacles, radius = AGENT_RADIUS, bounds = STUDIO_BOUNDS, out = null) {
+  return _resolveStaticCollisionsInto(pos.x, pos.z, obstacles, radius, bounds, out || { x: 0, z: 0 });
 }
 
 export class StudioNavigator {
@@ -197,8 +210,28 @@ export class StudioNavigator {
 
     this.cols = Math.ceil((this.bounds.maxX - this.bounds.minX) / this.cellSize) + 1;
     this.rows = Math.ceil((this.bounds.maxZ - this.bounds.minZ) / this.cellSize) + 1;
-    this.blocked = new Uint8Array(this.cols * this.rows);
-    this.proximityCost = new Float32Array(this.cols * this.rows);
+    const total = this.cols * this.rows;
+    this._total = total;
+    this.blocked = new Uint8Array(total);
+    this.proximityCost = new Float32Array(total);
+
+    // Pre-allocated reusable A* scratch buffers stamped with monotonic _searchGen
+    // so findPath() performs zero TypedArray allocations per query.
+    this._gScore = new Float32Array(total);
+    this._fScore = new Float32Array(total);
+    this._cameFrom = new Int32Array(total);
+    this._closedGen = new Uint32Array(total);
+    this._openGen = new Uint32Array(total);
+    this._heap = new Int32Array(total);
+    this._heapPos = new Int32Array(total);
+    this._pathIdxBuf = new Int32Array(total);
+    this._rawX = new Float32Array(total + 2);
+    this._rawZ = new Float32Array(total + 2);
+    this._searchGen = 0;
+
+    // Reusable 2D scratch objects for internal collision resolution
+    this._goalScratch = { x: 0, z: 0 };
+    this._resolveScratch = { x: 0, z: 0 };
 
     this._buildGrid();
   }
@@ -223,9 +256,11 @@ export class StudioNavigator {
   _buildGrid() {
     const softRadius = this.navRadius + 0.28;
     for (let r = 0; r < this.rows; r++) {
+      const z = this.bounds.minZ + r * this.cellSize;
+      const rowOff = r * this.cols;
       for (let c = 0; c < this.cols; c++) {
-        const { x, z } = this._cellToWorld(c, r);
-        const idx = this._idx(c, r);
+        const x = this.bounds.minX + c * this.cellSize;
+        const idx = rowOff + c;
         if (!isPointClear(x, z, this.obstacles, this.navRadius, this.bounds)) {
           this.blocked[idx] = 1;
         } else if (!isPointClear(x, z, this.obstacles, softRadius, this.bounds)) {
@@ -236,28 +271,40 @@ export class StudioNavigator {
     }
   }
 
-  _findNearestWalkableCell(startC, startR) {
-    if (!this.blocked[this._idx(startC, startR)]) return { c: startC, r: startR };
+  _findNearestWalkableIdx(startC, startR) {
+    const startIdx = startR * this.cols + startC;
+    if (!this.blocked[startIdx]) return startIdx;
+    const cols = this.cols;
+    const rows = this.rows;
+    const blocked = this.blocked;
     for (let rad = 1; rad <= 12; rad++) {
-      let best = null;
+      let bestIdx = -1;
       let bestD2 = Infinity;
       for (let dr = -rad; dr <= rad; dr++) {
         for (let dc = -rad; dc <= rad; dc++) {
           if (Math.abs(dr) !== rad && Math.abs(dc) !== rad) continue;
           const nc = startC + dc;
           const nr = startR + dr;
-          if (nc < 0 || nc >= this.cols || nr < 0 || nr >= this.rows) continue;
-          if (this.blocked[this._idx(nc, nr)]) continue;
+          if (nc < 0 || nc >= cols || nr < 0 || nr >= rows) continue;
+          const idx = nr * cols + nc;
+          if (blocked[idx]) continue;
           const d2 = dc * dc + dr * dr;
           if (d2 < bestD2) {
             bestD2 = d2;
-            best = { c: nc, r: nr };
+            bestIdx = idx;
           }
         }
       }
-      if (best) return best;
+      if (bestIdx !== -1) return bestIdx;
     }
-    return null;
+    return -1;
+  }
+
+  _findNearestWalkableCell(startC, startR) {
+    const idx = this._findNearestWalkableIdx(startC, startR);
+    if (idx === -1) return null;
+    const c = idx % this.cols;
+    return { c, r: (idx - c) / this.cols };
   }
 
   /**
@@ -266,143 +313,217 @@ export class StudioNavigator {
    */
   findPath(startX, startZ, goalX, goalZ) {
     // Clamp goal to safe collision-free position (allow approaching tight desk seats cleanly)
-    const goalSafe = isPointClear(goalX, goalZ, this.obstacles, this.agentRadius, this.bounds)
-      ? { x: goalX, z: goalZ }
-      : resolveStaticCollisions({ x: goalX, z: goalZ }, this.obstacles, this.agentRadius + 0.02, this.bounds);
+    let gx = goalX;
+    let gz = goalZ;
+    if (!isPointClear(goalX, goalZ, this.obstacles, this.agentRadius, this.bounds)) {
+      _resolveStaticCollisionsInto(goalX, goalZ, this.obstacles, this.agentRadius + 0.02, this.bounds, this._goalScratch);
+      gx = this._goalScratch.x;
+      gz = this._goalScratch.z;
+    }
 
     // Fast path: direct line-of-sight is completely clear
-    if (isSegmentClear(startX, startZ, goalSafe.x, goalSafe.z, this.obstacles, this.navRadius)) {
-      return [goalSafe];
+    if (isSegmentClear(startX, startZ, gx, gz, this.obstacles, this.navRadius)) {
+      return [{ x: gx, z: gz }];
     }
 
-    const sRaw = this._worldToCell(startX, startZ);
-    const gRaw = this._worldToCell(goalSafe.x, goalSafe.z);
-    const sCell = this._findNearestWalkableCell(sRaw.c, sRaw.r);
-    const gCell = this._findNearestWalkableCell(gRaw.c, gRaw.r);
-    if (!sCell || !gCell) {
-      return [goalSafe];
+    const cols = this.cols;
+    const rows = this.rows;
+    const minX = this.bounds.minX;
+    const minZ = this.bounds.minZ;
+    const invCell = 1 / this.cellSize;
+
+    const sRawC = Math.max(0, Math.min(cols - 1, Math.round((startX - minX) * invCell)));
+    const sRawR = Math.max(0, Math.min(rows - 1, Math.round((startZ - minZ) * invCell)));
+    const gRawC = Math.max(0, Math.min(cols - 1, Math.round((gx - minX) * invCell)));
+    const gRawR = Math.max(0, Math.min(rows - 1, Math.round((gz - minZ) * invCell)));
+
+    const startIdx = this._findNearestWalkableIdx(sRawC, sRawR);
+    const goalIdx = this._findNearestWalkableIdx(gRawC, gRawR);
+    if (startIdx === -1 || goalIdx === -1) {
+      return [{ x: gx, z: gz }];
     }
 
-    const total = this.cols * this.rows;
-    const gScore = new Float32Array(total);
-    gScore.fill(Infinity);
-    const fScore = new Float32Array(total);
-    fScore.fill(Infinity);
-    const cameFrom = new Int32Array(total);
-    cameFrom.fill(-1);
-    const closed = new Uint8Array(total);
-    const inOpen = new Uint8Array(total);
+    const sCellC = startIdx % cols;
+    const sCellR = (startIdx - sCellC) / cols;
+    const gCellC = goalIdx % cols;
+    const gCellR = (goalIdx - gCellC) / cols;
 
-    const startIdx = this._idx(sCell.c, sCell.r);
-    const goalIdx = this._idx(gCell.c, gCell.r);
+    // Advance generation stamp (wrap safely once every ~4 billion queries)
+    this._searchGen += 1;
+    if (this._searchGen >= 0xfffffffe) {
+      this._closedGen.fill(0);
+      this._openGen.fill(0);
+      this._searchGen = 1;
+    }
+    const gen = this._searchGen;
+
+    const gScore = this._gScore;
+    const fScore = this._fScore;
+    const cameFrom = this._cameFrom;
+    const closedGen = this._closedGen;
+    const openGen = this._openGen;
+    const heap = this._heap;
+    const heapPos = this._heapPos;
+    const blocked = this.blocked;
+    const proximityCost = this.proximityCost;
+
     gScore[startIdx] = 0;
-    fScore[startIdx] = Math.hypot(gCell.c - sCell.c, gCell.r - sCell.r);
+    fScore[startIdx] = Math.hypot(gCellC - sCellC, gCellR - sCellR);
+    cameFrom[startIdx] = -1;
+    openGen[startIdx] = gen;
+    heap[0] = startIdx;
+    heapPos[startIdx] = 0;
+    let heapSize = 1;
 
-    // Lightweight binary min-heap on fScore
-    const heap = [startIdx];
-    inOpen[startIdx] = 1;
-
-    const heapPush = (node) => {
-      heap.push(node);
-      let i = heap.length - 1;
+    const siftUp = (idx) => {
+      let i = idx;
+      const node = heap[i];
+      const nodeF = fScore[node];
       while (i > 0) {
         const p = (i - 1) >> 1;
-        if (fScore[heap[p]] <= fScore[heap[i]]) break;
-        const tmp = heap[p];
-        heap[p] = heap[i];
-        heap[i] = tmp;
+        const pNode = heap[p];
+        if (fScore[pNode] <= nodeF) break;
+        heap[i] = pNode;
+        heapPos[pNode] = i;
         i = p;
       }
+      heap[i] = node;
+      heapPos[node] = i;
     };
-    const heapPop = () => {
-      const top = heap[0];
-      const last = heap.pop();
-      if (heap.length > 0) {
-        heap[0] = last;
-        let i = 0;
-        const n = heap.length;
-        while (true) {
-          let smallest = i;
-          const l = (i << 1) + 1;
-          const r = l + 1;
-          if (l < n && fScore[heap[l]] < fScore[heap[smallest]]) smallest = l;
-          if (r < n && fScore[heap[r]] < fScore[heap[smallest]]) smallest = r;
-          if (smallest === i) break;
-          const tmp = heap[i];
-          heap[i] = heap[smallest];
-          heap[smallest] = tmp;
-          i = smallest;
-        }
-      }
-      return top;
-    };
-
-    const DIRS = [
-      [1, 0, 1],
-      [-1, 0, 1],
-      [0, 1, 1],
-      [0, -1, 1],
-      [1, 1, Math.SQRT2],
-      [1, -1, Math.SQRT2],
-      [-1, 1, Math.SQRT2],
-      [-1, -1, Math.SQRT2],
-    ];
 
     let found = false;
-    while (heap.length > 0) {
-      const cur = heapPop();
-      if (closed[cur]) continue;
+    while (heapSize > 0) {
+      // Pop minimum fScore node
+      const cur = heap[0];
+      heapPos[cur] = -1;
+      heapSize -= 1;
+      if (heapSize > 0) {
+        const last = heap[heapSize];
+        const lastF = fScore[last];
+        let i = 0;
+        while (true) {
+          let smallest = i;
+          let smallestF = lastF;
+          const l = (i << 1) + 1;
+          if (l < heapSize) {
+            const lf = fScore[heap[l]];
+            if (lf < smallestF) {
+              smallest = l;
+              smallestF = lf;
+            }
+          }
+          const r = l + 1;
+          if (r < heapSize) {
+            const rf = fScore[heap[r]];
+            if (rf < smallestF) {
+              smallest = r;
+              smallestF = rf;
+            }
+          }
+          if (smallest === i) break;
+          const child = heap[smallest];
+          heap[i] = child;
+          heapPos[child] = i;
+          i = smallest;
+        }
+        heap[i] = last;
+        heapPos[last] = i;
+      }
+
       if (cur === goalIdx) {
         found = true;
         break;
       }
-      closed[cur] = 1;
-      const curC = cur % this.cols;
-      const curR = (cur - curC) / this.cols;
+      closedGen[cur] = gen;
+      const curC = cur % cols;
+      const curR = (cur - curC) / cols;
+      const curG = gScore[cur];
 
       for (let d = 0; d < 8; d++) {
-        const dc = DIRS[d][0];
-        const dr = DIRS[d][1];
+        const dc = ASTAR_DIR_DC[d];
+        const dr = ASTAR_DIR_DR[d];
         const nc = curC + dc;
         const nr = curR + dr;
-        if (nc < 0 || nc >= this.cols || nr < 0 || nr >= this.rows) continue;
-        const nIdx = this._idx(nc, nr);
-        if (closed[nIdx] || this.blocked[nIdx]) continue;
+        if (nc < 0 || nc >= cols || nr < 0 || nr >= rows) continue;
+        const nIdx = nr * cols + nc;
+        if (closedGen[nIdx] === gen || blocked[nIdx]) continue;
         // Strict anti-corner-cutting: diagonal move requires both cardinal neighbors open
         if (dc !== 0 && dr !== 0) {
-          if (this.blocked[this._idx(curC + dc, curR)] || this.blocked[this._idx(curC, curR + dr)]) {
+          if (blocked[curR * cols + (curC + dc)] || blocked[(curR + dr) * cols + curC]) {
             continue;
           }
         }
-        const tentative = gScore[cur] + DIRS[d][2] + this.proximityCost[nIdx];
-        if (tentative < gScore[nIdx]) {
+        const tentative = curG + ASTAR_DIR_COST[d] + proximityCost[nIdx];
+        if (openGen[nIdx] !== gen) {
+          openGen[nIdx] = gen;
           cameFrom[nIdx] = cur;
           gScore[nIdx] = tentative;
-          fScore[nIdx] = tentative + Math.hypot(gCell.c - nc, gCell.r - nr);
-          heapPush(nIdx);
-          inOpen[nIdx] = 1;
+          fScore[nIdx] = tentative + Math.hypot(gCellC - nc, gCellR - nr);
+          const pos = heapSize++;
+          heap[pos] = nIdx;
+          heapPos[nIdx] = pos;
+          siftUp(pos);
+        } else if (tentative < gScore[nIdx]) {
+          cameFrom[nIdx] = cur;
+          gScore[nIdx] = tentative;
+          fScore[nIdx] = tentative + Math.hypot(gCellC - nc, gCellR - nr);
+          siftUp(heapPos[nIdx]);
         }
       }
     }
 
     if (!found) {
-      return [goalSafe];
+      return [{ x: gx, z: gz }];
     }
 
-    // Reconstruct grid path
-    const rawPts = [];
+    // Reconstruct grid path into pre-allocated flat buffers (zero intermediate object allocs)
+    const pathIdxBuf = this._pathIdxBuf;
+    let gridLen = 0;
     let cur = goalIdx;
     while (cur !== -1) {
-      const c = cur % this.cols;
-      const r = (cur - c) / this.cols;
-      rawPts.push(this._cellToWorld(c, r));
+      pathIdxBuf[gridLen++] = cur;
       cur = cameFrom[cur];
     }
-    rawPts.reverse();
 
-    // Prepend actual start and append exact goal for string-pulling
-    const full = [{ x: startX, z: startZ }, ...rawPts, goalSafe];
-    return this._smoothPath(full);
+    const rawX = this._rawX;
+    const rawZ = this._rawZ;
+    const cellSize = this.cellSize;
+    rawX[0] = startX;
+    rawZ[0] = startZ;
+    for (let i = 0; i < gridLen; i++) {
+      const cellIdx = pathIdxBuf[gridLen - 1 - i];
+      const c = cellIdx % cols;
+      const r = (cellIdx - c) / cols;
+      rawX[i + 1] = minX + c * cellSize;
+      rawZ[i + 1] = minZ + r * cellSize;
+    }
+    rawX[gridLen + 1] = gx;
+    rawZ[gridLen + 1] = gz;
+
+    return this._smoothPathCoords(rawX, rawZ, gridLen + 2);
+  }
+
+  _smoothPathCoords(rawX, rawZ, count) {
+    if (count <= 2) return [{ x: rawX[count - 1], z: rawZ[count - 1] }];
+    const smoothed = [];
+    let anchor = 0;
+    const lastIdx = count - 1;
+    while (anchor < lastIdx) {
+      let furthest = anchor + 1;
+      const ax = rawX[anchor];
+      const az = rawZ[anchor];
+      for (let probe = lastIdx; probe > anchor + 1; probe--) {
+        // Use exact agentRadius + small buffer for final approach into seat, navRadius elsewhere
+        const checkRad = probe === lastIdx ? this.agentRadius + 0.02 : this.navRadius;
+        if (isSegmentClear(ax, az, rawX[probe], rawZ[probe], this.obstacles, checkRad)) {
+          furthest = probe;
+          break;
+        }
+      }
+      smoothed.push({ x: rawX[furthest], z: rawZ[furthest] });
+      anchor = furthest;
+    }
+    return smoothed;
   }
 
   _smoothPath(pts) {
@@ -413,7 +534,6 @@ export class StudioNavigator {
     while (anchor < lastIdx) {
       let furthest = anchor + 1;
       for (let probe = lastIdx; probe > anchor + 1; probe--) {
-        // Use exact agentRadius + small buffer for final approach into seat, navRadius elsewhere
         const checkRad = probe === lastIdx ? this.agentRadius + 0.02 : this.navRadius;
         if (isSegmentClear(pts[anchor].x, pts[anchor].z, pts[probe].x, pts[probe].z, this.obstacles, checkRad)) {
           furthest = probe;
@@ -429,46 +549,82 @@ export class StudioNavigator {
   /**
    * Compute one frame of collision-free movement along an agent's waypoint path
    * with smooth agent-to-agent separation and hard static-obstacle clamping.
+   * Uses an O(1) waypoint index cursor (clearing `waypoints.length = 0` upon arrival)
+   * and optional `out` object to eliminate per-frame allocations.
    */
-  stepAgent(pos, waypoints, peers, speed, dt) {
-    if (!waypoints || !waypoints.length) {
-      return { x: pos.x, z: pos.z, vx: 0, vz: 0, arrived: true };
+  stepAgent(pos, waypoints, peers, speed, dt, out = null) {
+    const res = out || { x: 0, z: 0, vx: 0, vz: 0, arrived: false };
+    const wpLen = waypoints ? waypoints.length : 0;
+    if (!wpLen) {
+      res.x = pos.x;
+      res.z = pos.z;
+      res.vx = 0;
+      res.vz = 0;
+      res.arrived = true;
+      return res;
     }
 
-    // Pop intermediate waypoints once reached
-    while (waypoints.length > 1) {
-      const wp = waypoints[0];
-      if (Math.hypot(wp.x - pos.x, wp.z - pos.z) < 0.22) {
-        waypoints.shift();
+    let cursor = waypoints[WP_CURSOR] || 0;
+    if (cursor >= wpLen) {
+      waypoints.length = 0;
+      waypoints[WP_CURSOR] = 0;
+      res.x = pos.x;
+      res.z = pos.z;
+      res.vx = 0;
+      res.vz = 0;
+      res.arrived = true;
+      return res;
+    }
+
+    // Advance O(1) waypoint cursor past reached intermediate waypoints
+    const lastWpIdx = wpLen - 1;
+    const reachSq = 0.22 * 0.22;
+    while (cursor < lastWpIdx) {
+      const wp = waypoints[cursor];
+      const wdx = wp.x - pos.x;
+      const wdz = wp.z - pos.z;
+      if (wdx * wdx + wdz * wdz < reachSq) {
+        cursor += 1;
       } else {
         break;
       }
     }
+    waypoints[WP_CURSOR] = cursor;
 
-    const wp = waypoints[0];
+    const wp = waypoints[cursor];
     const dx = wp.x - pos.x;
     const dz = wp.z - pos.z;
     const dist = Math.hypot(dx, dz);
+    const isLast = cursor === lastWpIdx;
 
-    if (waypoints.length === 1 && dist <= 0.08) {
-      waypoints.shift();
-      return { x: wp.x, z: wp.z, vx: 0, vz: 0, arrived: true };
+    if (isLast && dist <= 0.08) {
+      waypoints.length = 0;
+      waypoints[WP_CURSOR] = 0;
+      res.x = wp.x;
+      res.z = wp.z;
+      res.vx = 0;
+      res.vz = 0;
+      res.arrived = true;
+      return res;
     }
 
-    let dirX = dist > 1e-5 ? dx / dist : 0;
-    let dirZ = dist > 1e-5 ? dz / dist : 0;
+    const dirX = dist > 1e-5 ? dx / dist : 0;
+    const dirZ = dist > 1e-5 ? dz / dist : 0;
 
     // Dynamic peer separation + right-hand passing rule so agents sidestep smoothly
     const minPeerDist = this.agentRadius * 3.4; // ~0.95m personal space
+    const minPeerDistSq = minPeerDist * minPeerDist;
     const hardBodyDist = this.agentRadius * 2.05; // ~0.57m hard shoulder clearance
+    const hardBodyDistSq = hardBodyDist * hardBodyDist;
     let sepX = 0;
     let sepZ = 0;
     for (let i = 0; i < peers.length; i++) {
       const p = peers[i];
       const px = pos.x - p.x;
       const pz = pos.z - p.z;
-      const pd = Math.hypot(px, pz);
-      if (pd > 1e-4 && pd < minPeerDist) {
+      const pdSq = px * px + pz * pz;
+      if (pdSq > 1e-8 && pdSq < minPeerDistSq) {
+        const pd = Math.sqrt(pdSq);
         const strength = (minPeerDist - pd) / minPeerDist;
         const nx = px / pd;
         const nz = pz / pd;
@@ -486,7 +642,7 @@ export class StudioNavigator {
       steerZ /= steerLen;
     }
 
-    const step = waypoints.length === 1 ? Math.min(dist, dt * speed) : dt * speed;
+    const step = isLast ? Math.min(dist, dt * speed) : dt * speed;
     let candX = pos.x + steerX * step;
     let candZ = pos.z + steerZ * step;
 
@@ -495,9 +651,10 @@ export class StudioNavigator {
       const p = peers[i];
       const px = candX - p.x;
       const pz = candZ - p.z;
-      const pd = Math.hypot(px, pz);
-      if (pd < hardBodyDist) {
-        if (pd > 1e-4) {
+      const pdSq = px * px + pz * pz;
+      if (pdSq < hardBodyDistSq) {
+        if (pdSq > 1e-8) {
+          const pd = Math.sqrt(pdSq);
           const push = (hardBodyDist - pd) * 0.65;
           candX += (px / pd) * push;
           candZ += (pz / pd) * push;
@@ -507,9 +664,19 @@ export class StudioNavigator {
       }
     }
 
-    const resolved = resolveStaticCollisions({ x: candX, z: candZ }, this.obstacles, this.agentRadius, this.bounds);
-    const vx = resolved.x - pos.x;
-    const vz = resolved.z - pos.z;
-    return { x: resolved.x, z: resolved.z, vx, vz, arrived: false };
+    const resolved = _resolveStaticCollisionsInto(
+      candX,
+      candZ,
+      this.obstacles,
+      this.agentRadius,
+      this.bounds,
+      this._resolveScratch
+    );
+    res.x = resolved.x;
+    res.z = resolved.z;
+    res.vx = resolved.x - pos.x;
+    res.vz = resolved.z - pos.z;
+    res.arrived = false;
+    return res;
   }
 }

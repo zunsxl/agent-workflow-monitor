@@ -112,6 +112,8 @@ if command -v cygpath >/dev/null 2>&1; then
   WORKDIR="$(cygpath -m "$WORKDIR")"
 fi
 
+[[ "$MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$ ]] || die "Invalid --model value: $MODEL"
+[[ "$EFFORT" =~ ^[a-zA-Z0-9_-]+$ ]] || die "Invalid --effort value: $EFFORT"
 [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "--threads must be a positive integer, got: $THREADS"
 
 case "$SANDBOX" in
@@ -131,9 +133,52 @@ fi
 if [[ -n "$RESUME_SESSION" && "$WORKTREE" -eq 1 ]]; then
   die "Resume in the existing worktree; do not use --worktree"
 fi
-PYTHON="${CODEX_WRAPPER_PYTHON:-python3}"
-command -v "$PYTHON" >/dev/null || PYTHON=python
-command -v "$PYTHON" >/dev/null || die "Python 3 is required for the workspace lock"
+
+select_python() {
+  if [[ -n "${CODEX_WRAPPER_PYTHON:-}" ]]; then
+    if [[ -x "$CODEX_WRAPPER_PYTHON" ]] || command -v "$CODEX_WRAPPER_PYTHON" >/dev/null 2>&1; then
+      printf '%s\n' "$CODEX_WRAPPER_PYTHON"
+      return 0
+    fi
+  fi
+  # On MINGW/MSYS/CYGWIN Windows, prefer native Windows Python (os.name == "nt")
+  # so lock-key normalization and msvcrt locks match the monitor server.
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*)
+      local cand
+      while IFS= read -r cand; do
+        [[ -n "$cand" ]] || continue
+        if "$cand" -c 'import os,sys; sys.exit(0 if os.name == "nt" else 1)' >/dev/null 2>&1; then
+          printf '%s\n' "$cand"
+          return 0
+        fi
+      done < <(type -aP python python3 2>/dev/null || true)
+      if command -v py >/dev/null 2>&1; then
+        cand="$(py -3 -c 'import os,sys; print(sys.executable) if os.name == "nt" else sys.exit(1)' 2>/dev/null | tr -d '\r' || true)"
+        if [[ -n "$cand" ]]; then
+          if command -v cygpath >/dev/null 2>&1; then
+            cand="$(cygpath -u "$cand")"
+          fi
+          if [[ -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+          fi
+        fi
+      fi
+      ;;
+  esac
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "python3"
+    return 0
+  fi
+  if command -v python >/dev/null 2>&1; then
+    printf '%s\n' "python"
+    return 0
+  fi
+  return 1
+}
+
+PYTHON="$(select_python)" || die "Python 3 is required for the workspace lock"
 
 # Detect git repo state
 IN_GIT_REPO=0

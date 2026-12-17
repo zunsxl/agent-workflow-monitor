@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -27,10 +28,21 @@ if str(ORCH_DIR) not in sys.path:
     sys.path.insert(0, str(ORCH_DIR))
 
 import agent_registry  # noqa: E402
+import common  # noqa: E402
 
 DEFAULT_PROVIDER = "openai-codex"
 DEFAULT_MODEL = "gpt-6.3-astra"
 DEFAULT_THINKING = "medium"
+DEFAULT_TIMEOUT_SEC = 1800
+
+VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
+
+
+def _validate_version(version: str) -> str:
+    v = (version or "").strip()
+    if not v or not VERSION_RE.match(v) or ".." in v or "/" in v or "\\" in v:
+        raise ValueError(f"Invalid version label: {version!r} (expected vX.Y.Z without path separators or '..')")
+    return v
 
 
 def _utc_now_iso() -> str:
@@ -76,6 +88,9 @@ def _load_designer_instructions(repo_root: Path) -> str:
 
 
 def _resolve_pdf_builder(repo_root: Path) -> Path:
+    local_builder = repo_root / "tools" / "art" / "build_look_lock_pdf.py"
+    if local_builder.is_file():
+        return local_builder
     return SCRIPT_DIR / "build_look_lock_pdf.py"
 
 
@@ -88,6 +103,7 @@ def build_look_lock_prompt(
     notes: str = "",
 ) -> str:
     """Build the headless prompt for the upfront Designer Look-Lock pass."""
+    version = _validate_version(version)
     instructions = _load_designer_instructions(repo_root)
     spec_rel = spec_path.relative_to(repo_root).as_posix() if spec_path.is_relative_to(repo_root) else str(spec_path)
     manifest_rel = (
@@ -144,7 +160,7 @@ def build_look_lock_prompt(
             '       {"id": "D1", "item": "...", "proposed_default": "...", "alternative": "..."}',
             "     ]",
             "   }",
-            f"5. Run `python3 {shlex.quote(pdf_builder_arg)} --manifest {shlex.quote(manifest_rel)} --version {version}{out_flag}` (if browser/PDF generation is available) and verify the generated PNGs and manifest.",
+            f"5. Run `python3 {shlex.quote(pdf_builder_arg)} --manifest {shlex.quote(manifest_rel)} --version {shlex.quote(version)}{out_flag}` (if browser/PDF generation is available) and verify the generated PNGs and manifest.",
             "6. Do NOT edit docs/specs/vX.Y.Z.md, docs/decisions.md, git branches, or commit/push—return the exact generated mockup relative paths (`docs/references/" + version + "/...png`), manifest path, PDF path (if built), and concise summary of A/B/C options + recommendations back to the Product Manager.",
         ]
     )
@@ -166,16 +182,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--thinking", default=DEFAULT_THINKING)
     parser.add_argument("--output", type=Path, default=None, help="Optional explicit PDF output path")
     parser.add_argument("--notes", default="", help="Optional extra instructions from Product Manager")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT_SEC,
+        help=f"Subprocess timeout in seconds (default: {DEFAULT_TIMEOUT_SEC})",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
+    try:
+        version = _validate_version(args.version)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.timeout <= 0:
+        print(f"ERROR: --timeout must be a positive integer, got {args.timeout}", file=sys.stderr)
+        return 2
+
     repo_root = _find_repo_root(args.repo_root)
-    spec_path = args.spec if args.spec.is_absolute() else (repo_root / args.spec).resolve()
+    spec_path = (args.spec if args.spec.is_absolute() else (repo_root / args.spec)).resolve()
+    if not spec_path.is_relative_to(repo_root):
+        print(f"ERROR: Product spec must reside inside repository root ({repo_root}): {spec_path}", file=sys.stderr)
+        return 2
     if not spec_path.is_file():
         print(f"ERROR: Product spec not found: {spec_path}", file=sys.stderr)
         return 2
 
-    log_dir = repo_root / "Saved" / "Logs" / "look-lock" / args.version
+    log_dir = repo_root / "Saved" / "Logs" / "look-lock" / version
     log_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = log_dir / "manifest.json"
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -183,50 +218,33 @@ def main(argv: list[str] | None = None) -> int:
 
     prompt = build_look_lock_prompt(
         repo_root=repo_root,
-        version=args.version,
+        version=version,
         spec_path=spec_path,
         manifest_path=manifest_path,
         pdf_output=args.output,
         notes=args.notes,
     )
 
-    if shutil.which("pi-profile"):
-        cmd = [
-            "pi-profile",
-            "designer",
-            "--",
-            "-p",
-            "--provider",
-            args.provider,
-            "--model",
-            args.model,
-            "--thinking",
-            args.thinking,
-            "--no-session",
-            "--approve",
-            "--exclude-tools",
-            "subagent",
-            "--",
-            prompt,
-        ]
-    else:
-        pi_bin = shutil.which("pi") or "pi"
-        cmd = [
-            pi_bin,
-            "-p",
-            "--provider",
-            args.provider,
-            "--model",
-            args.model,
-            "--thinking",
-            args.thinking,
-            "--no-session",
-            "--approve",
-            "--exclude-tools",
-            "subagent",
-            "--",
-            prompt,
-        ]
+    pi_profile_bin = shutil.which("pi-profile")
+    pi_bin = None if pi_profile_bin else shutil.which("pi")
+    common_pi_flags = [
+        "-p",
+        "--provider",
+        args.provider,
+        "--model",
+        args.model,
+        "--thinking",
+        args.thinking,
+        "--no-session",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--approve",
+        "--exclude-tools",
+        "subagent",
+        "--",
+        prompt,
+    ]
 
     if args.dry_run:
         print(
@@ -234,10 +252,11 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "dry_run": True,
                     "repo_root": str(repo_root),
-                    "version": args.version,
+                    "version": version,
                     "provider": args.provider,
                     "model": args.model,
                     "thinking": args.thinking,
+                    "timeout": args.timeout,
                     "manifest_path": str(manifest_path),
                     "log_path": str(log_path),
                     "prompt_bytes": len(prompt.encode("utf-8")),
@@ -247,7 +266,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    env = os.environ.copy()
+    if pi_profile_bin:
+        cmd = [pi_profile_bin, "designer", "--", *common_pi_flags]
+    elif pi_bin:
+        cmd = [pi_bin, *common_pi_flags]
+    else:
+        print(
+            "ERROR: Neither 'pi-profile' nor 'pi' executable was found on PATH. Install Pi CLI or check PATH.",
+            file=sys.stderr,
+        )
+        return 127
+
+    env = common.clean_pi_child_env()
     if args.provider == "antigravity":
         env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
         env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
@@ -256,39 +286,52 @@ def main(argv: list[str] | None = None) -> int:
     header = (
         f"=== DESIGNER LOOK-LOCK DISPATCH ({_utc_now_iso()}) ===\n"
         f"Repo:     {repo_root}\n"
-        f"Version:  {args.version}\n"
+        f"Version:  {version}\n"
         f"Spec:     {spec_path}\n"
         f"Route:    provider={args.provider}, model={args.model}, thinking={args.thinking}\n"
+        f"Timeout:  {args.timeout}s\n"
         f"Manifest: {manifest_path}\n"
         f"=================================================\n\n"
     )
     _atomic_write_text(log_path, header)
 
-    with log_path.open("a", encoding="utf-8", buffering=1) as fh:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(repo_root),
-            stdin=subprocess.DEVNULL,
-            stdout=fh,
-            stderr=subprocess.STDOUT,
-            env=env,
-            check=False,
-        )
-        fh.write(f"\n=== DESIGNER LOOK-LOCK EXIT code={proc.returncode} utc={_utc_now_iso()} ===\n")
+    timed_out = False
+    exit_code = 1
+    try:
+        with log_path.open("a", encoding="utf-8", buffering=1) as fh:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(repo_root),
+                    stdin=subprocess.DEVNULL,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    timeout=args.timeout,
+                    check=False,
+                )
+                exit_code = proc.returncode
+                fh.write(f"\n=== DESIGNER LOOK-LOCK EXIT code={exit_code} utc={_utc_now_iso()} ===\n")
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                exit_code = 124
+                fh.write(f"\n=== DESIGNER LOOK-LOCK TIMEOUT after {args.timeout}s utc={_utc_now_iso()} ===\n")
+    except OSError as exc:
+        print(f"ERROR: Failed to launch Designer look-lock subprocess: {exc}", file=sys.stderr)
+        return 126
 
-    print(
-        json.dumps(
-            {
-                "version": args.version,
-                "exit_code": proc.returncode,
-                "manifest_exists": manifest_path.is_file(),
-                "manifest_path": str(manifest_path),
-                "log_path": str(log_path),
-            },
-            indent=2,
-        )
-    )
-    return proc.returncode
+    payload: dict[str, object] = {
+        "version": version,
+        "exit_code": exit_code,
+        "manifest_exists": manifest_path.is_file(),
+        "manifest_path": str(manifest_path),
+        "log_path": str(log_path),
+    }
+    if timed_out:
+        payload["timed_out"] = True
+        payload["timeout"] = args.timeout
+    print(json.dumps(payload, indent=2))
+    return exit_code
 
 
 if __name__ == "__main__":

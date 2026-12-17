@@ -129,6 +129,25 @@
     planStatusText: "",
     planStatusKind: "",
     planPollTimer: null,
+    activeBottomTab: "timeline",
+    briefCache: new Map(),
+    _dagBootHydrated: false,
+    _dagCatalogHydrated: false,
+    _bottomBootHydrated: false,
+    _dagBusGeom: [],
+    _catalogRev: 0,
+    _renderKeys: {
+      summary: "",
+      prBar: "",
+      overseerStrip: "",
+      overseerDrawer: "",
+      delegRail: "",
+      glassHud: "",
+      dag: "",
+      inspector: "",
+      pmChatFinal: "",
+      bottom: { timeline: "", watchdog: "", processes: "" },
+    },
   };
 
   function setOverseerFeedback(msg, type = "", ttlMs = 6000) {
@@ -304,7 +323,206 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function safeHttpUrl(u) {
+    const s = String(u || "").trim();
+    return /^https?:\/\//i.test(s) ? s : "";
+  }
+
+  function safeLocalUrl(u) {
+    const s = String(u || "").trim();
+    return /^\/(files|images|api\/project-file|api\/pm-chat\/pdf)\b/.test(s) ? s : "";
+  }
+
+  function isPageHidden() {
+    return Boolean(typeof document !== "undefined" && document.hidden);
+  }
+
+  function isTelemetryHidden() {
+    return Boolean(els.appShell && els.appShell.classList.contains("telemetry-hidden"));
+  }
+
+  function hasActiveSelectionInside(container) {
+    try {
+      if (!container || typeof window === "undefined" || typeof window.getSelection !== "function") return false;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !String(sel).trim()) return false;
+      const anchor = sel.anchorNode;
+      return Boolean(anchor && typeof container.contains === "function" && container.contains(anchor));
+    } catch {
+      return false;
+    }
+  }
+
+  function syncMockInnerHtmlIfNeeded(el) {
+    if (!el || !Object.prototype.hasOwnProperty.call(el, "_rawHtml") || !Array.isArray(el.children)) return;
+    const serialize = (node) => {
+      if ((node.style && node.style.display === "none") || (typeof node.getAttribute === "function" && node.getAttribute("style") === "display:none")) {
+        return "";
+      }
+      const tag = (node.tagName || "").toLowerCase();
+      if (!tag) return "";
+      let attrs = "";
+      if (node.attributes && typeof node.attributes.entries === "function") {
+        for (const [k, v] of node.attributes.entries()) {
+          attrs += ` ${k}="${esc(v)}"`;
+        }
+      }
+      if (!node.children || !node.children.length) {
+        return `<${tag}${attrs} />`;
+      }
+      return `<${tag}${attrs}>${node.children.map(serialize).join("")}</${tag}>`;
+    };
+    el._rawHtml = el.children.map(serialize).join("");
+  }
+
+  function invalidateRenderKeys(...names) {
+    if (!names.length) {
+      state._renderKeys.summary = "";
+      state._renderKeys.prBar = "";
+      state._renderKeys.overseerStrip = "";
+      state._renderKeys.overseerDrawer = "";
+      state._renderKeys.delegRail = "";
+      state._renderKeys.glassHud = "";
+      state._renderKeys.dag = "";
+      state._renderKeys.inspector = "";
+      state._renderKeys.pmChatFinal = "";
+      state._renderKeys.bottom = { timeline: "", watchdog: "", processes: "" };
+      return;
+    }
+    for (const name of names) {
+      if (name === "bottom") {
+        state._renderKeys.bottom = { timeline: "", watchdog: "", processes: "" };
+      } else if (name in state._renderKeys) {
+        state._renderKeys[name] = "";
+      }
+    }
+  }
+
+  const fetchChannels = {
+    state: { ctrl: null, inFlight: false, etag: "", key: "" },
+    usage: { ctrl: null, inFlight: false, etag: "", key: "" },
+    models: { ctrl: null, inFlight: false, etag: "", key: "" },
+    prs: { ctrl: null, inFlight: false, etag: "", key: "" },
+    activity: { ctrl: null, inFlight: false, etag: "", key: "" },
+    log: { ctrl: null, inFlight: false, etag: "", key: "" },
+    brief: { ctrl: null, inFlight: false, etag: "", key: "" },
+    pmChat: { ctrl: null, inFlight: false, etag: "", key: "" },
+    plan: { ctrl: null, inFlight: false, etag: "", key: "" },
+    files: { ctrl: null, inFlight: false, etag: "", key: "" },
+  };
+
+  function createAbortController() {
+    return typeof AbortController === "function" ? new AbortController() : null;
+  }
+
+  function abortChannel(name) {
+    const ch = fetchChannels[name];
+    if (ch && ch.ctrl) {
+      try {
+        ch.ctrl.abort();
+      } catch {
+        // ignore abort errors
+      }
+      ch.ctrl = null;
+    }
+  }
+
+  function resetChannelEtag(name) {
+    if (!name) {
+      for (const ch of Object.values(fetchChannels)) {
+        ch.etag = "";
+        ch.key = "";
+      }
+      return;
+    }
+    const ch = fetchChannels[name];
+    if (ch) {
+      ch.etag = "";
+      ch.key = "";
+    }
+  }
+
+  function getResponseEtag(res) {
+    if (!res || !res.headers || typeof res.headers.get !== "function") return "";
+    return res.headers.get("etag") || res.headers.get("ETag") || "";
+  }
+
+  async function fetchChannelJson(name, url, { background = false, etagKey = url, useEtag = true } = {}) {
+    const ch = fetchChannels[name];
+    if (!ch) {
+      const res = await fetch(url, { cache: "no-store" });
+      return { ok: res.ok, status: res.status, res };
+    }
+    if (background && ch.inFlight) return { skipped: true };
+    if (!background && ch.ctrl) abortChannel(name);
+    const ctrl = createAbortController();
+    ch.ctrl = ctrl;
+    ch.inFlight = true;
+    const opts = { cache: "no-store" };
+    if (ctrl) opts.signal = ctrl.signal;
+    if (useEtag && background && ch.etag && ch.key === etagKey) {
+      opts.headers = { "If-None-Match": ch.etag };
+    }
+    try {
+      const res = await fetch(url, opts);
+      if (res.status === 304) {
+        return { notModified: true, ok: true, status: 304 };
+      }
+      const nextEtag = getResponseEtag(res);
+      if (useEtag && res.ok && nextEtag) {
+        ch.etag = nextEtag;
+        ch.key = etagKey;
+      } else if (ch.key !== etagKey) {
+        ch.etag = "";
+        ch.key = etagKey;
+      }
+      return { ok: res.ok, status: res.status, res };
+    } catch (err) {
+      if (err && err.name === "AbortError") return { aborted: true };
+      throw err;
+    } finally {
+      if (ch.ctrl === ctrl) {
+        ch.ctrl = null;
+        ch.inFlight = false;
+      }
+    }
+  }
+
+  async function postJsonWithCsrf(url, body) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": CSRF_TOKEN,
+      },
+      body: JSON.stringify(body ?? {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  function closeAllDrawers({ except = [] } = {}) {
+    const skip = new Set(Array.isArray(except) ? except : except ? [except] : []);
+    if (!skip.has("pmChat") && state.pmChatOpen) setPmChatOpen(false);
+    if (!skip.has("defaults") && state.defaultsOpen) setDefaultsDrawerOpen(false);
+    if (!skip.has("files") && state.filesOpen) setFilesDrawerOpen(false);
+    if (!skip.has("overseer") && state.overseerOpen) setOverseerDrawerOpen(false);
+    if (!skip.has("activity") && state.activityOpen) setActivityDrawerOpen(false);
+    if (!skip.has("planUpload") && state.planUploadOpen) setPlanUploadDrawerOpen(false);
+  }
+
+  function syncOffice3DPlayback() {
+    if (!state.office3d) return;
+    const shouldRun = !isPageHidden() && state.pipelineMode === "standard" && state.pipelineViewMode === "delegation";
+    if (shouldRun) {
+      if (typeof state.office3d.resume === "function") state.office3d.resume();
+    } else {
+      if (typeof state.office3d.pause === "function") state.office3d.pause();
+    }
   }
 
   function fmtDuration(sec) {
@@ -371,12 +589,18 @@
     return "lvl-ok";
   }
 
-  async function fetchUsage(forceRefresh = false) {
+  async function fetchUsage(forceRefresh = false, { background = false } = {}) {
+    if (!forceRefresh && isTelemetryHidden()) return;
+    if (background && isPageHidden()) return;
     try {
       const url = `/api/usage${buildQuery({ project: state.projectId, refresh: forceRefresh ? 1 : 0 })}`;
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) return;
-      state.usageData = await res.json();
+      const result = await fetchChannelJson("usage", url, {
+        background: background && !forceRefresh,
+        etagKey: `${state.projectId || ""}|usage`,
+        useEtag: !forceRefresh,
+      });
+      if (result.skipped || result.aborted || result.notModified || !result.ok) return;
+      state.usageData = await result.res.json();
       renderUsageStrip();
     } catch {
       // ignore transient usage fetch errors
@@ -399,7 +623,7 @@
   }
 
   function renderUsageStrip() {
-    if (!els.usageStrip) return;
+    if (!els.usageStrip || isTelemetryHidden()) return;
     const u = state.usageData;
     const ts = state.data && state.data.token_summary;
     const tokTotals = ts && ts.totals && ts.totals.total_tokens > 0 ? ts.totals : null;
@@ -495,7 +719,9 @@
 
   function openLightbox(src, caption) {
     if (!els.imgLightbox || !els.lightboxImg) return;
-    els.lightboxImg.src = src;
+    const safeSrc = safeLocalUrl(src);
+    if (!safeSrc) return;
+    els.lightboxImg.src = safeSrc;
     if (els.lightboxCaption) els.lightboxCaption.textContent = caption || "";
     els.imgLightbox.style.display = "flex";
   }
@@ -573,12 +799,18 @@
 
   function renderChatMarkdown(rawText) {
     const escaped = esc(rawText || "");
-    // Fenced code blocks first
-    let out = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => `<pre>${code}</pre>`);
+    const codeBlocks = [];
+    // Protect fenced code blocks before applying inline code/bold regexes
+    let out = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre><code>${code}</code></pre>`);
+      return `\u0000CODEBLOCK_${idx}\u0000`;
+    });
     // Inline code
     out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
     // Bold
     out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, i) => codeBlocks[Number(i)] || "");
     return out;
   }
 
@@ -599,17 +831,41 @@
       .join("");
   }
 
-  async function fetchPmChat() {
+  function syncPmChatPollTimer() {
+    const shouldPoll = Boolean(state.pmChatOpen || (state.pmChatData && state.pmChatData.busy));
+    if (shouldPoll) {
+      if (!state.pmChatPollTimer) {
+        state.pmChatPollTimer = setInterval(() => {
+          if (isPageHidden()) return;
+          if (state.pmChatOpen || (state.pmChatData && state.pmChatData.busy)) {
+            fetchPmChat({ background: true });
+          } else {
+            syncPmChatPollTimer();
+          }
+        }, 1500);
+      }
+    } else if (state.pmChatPollTimer) {
+      clearInterval(state.pmChatPollTimer);
+      state.pmChatPollTimer = null;
+    }
+  }
+
+  async function fetchPmChat({ background = false } = {}) {
+    if (background && isPageHidden()) return;
     try {
       const url = `/api/pm-chat${buildQuery({ project: state.projectId })}`;
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) return;
+      const result = await fetchChannelJson("pmChat", url, {
+        background,
+        etagKey: `${state.projectId || ""}|pm-chat`,
+      });
+      if (result.skipped || result.aborted || result.notModified || !result.ok) return;
       const prevBusy = Boolean(state.pmChatData && state.pmChatData.busy);
-      state.pmChatData = await res.json();
+      state.pmChatData = await result.res.json();
       if (!state.pmChatModel && state.pmChatData.defaults) {
         state.pmChatModel = { ...state.pmChatData.defaults };
       }
       renderPmChat();
+      syncPmChatPollTimer();
       // If PM just finished responding, refresh GitHub PRs & state in case a new PR was pushed!
       if (prevBusy && !state.pmChatData.busy) {
         fetchGithubPrs(true);
@@ -636,7 +892,11 @@
     if (els.pmChatInput) els.pmChatInput.disabled = !d.available;
 
     if (!d.available) {
-      els.pmChatMessages.innerHTML = `<div class="empty-state">${esc(d.reason || "Clone this project locally to chat with its Product Manager.")}</div>`;
+      const unavailKey = `unavail:${d.reason || ""}`;
+      if (state._renderKeys.pmChatFinal !== unavailKey) {
+        state._renderKeys.pmChatFinal = unavailKey;
+        els.pmChatMessages.innerHTML = `<div class="empty-state">${esc(d.reason || "Clone this project locally to chat with its Product Manager.")}</div>`;
+      }
       return;
     }
 
@@ -644,6 +904,53 @@
       els.pmChatMessages.scrollHeight - els.pmChatMessages.scrollTop - els.pmChatMessages.clientHeight < 60;
 
     const msgs = d.messages || [];
+    const finalSig =
+      `${projName}|${msgs.length}|` +
+      msgs
+        .map(
+          (m) =>
+            `${m.role || ""}:${m.utc || ""}:${String(m.text || "").length}:${String(m.text || "").slice(-16)}:${(m.images && m.images.length) || 0}:${(m.look_lock && m.look_lock.length) || 0}:${(m.pdf_versions && m.pdf_versions.length) || 0}`
+        )
+        .join("|");
+
+    const liveText = d.live_output || "Product Manager is reading docs & thinking...";
+    const liveDur = fmtDuration(d.elapsed_sec || 0);
+
+    // Fast path: finalized messages unchanged -> patch only the live streaming bubble in place
+    if (state._renderKeys.pmChatFinal === finalSig && (msgs.length > 0 || els.pmChatMessages.querySelector(".pm-msg-live"))) {
+      const existingLive = els.pmChatMessages.querySelector(".pm-msg-live");
+      if (busy) {
+        if (existingLive) {
+          const metaTime = existingLive.querySelector(".pm-msg-live-dur");
+          if (metaTime && metaTime.textContent !== liveDur) metaTime.textContent = liveDur;
+          const bodyEl = existingLive.querySelector(".pm-msg-body");
+          const nextLiveHtml = renderChatMarkdown(liveText);
+          if (bodyEl && bodyEl.dataset.liveKey !== `${liveText.length}:${liveText.slice(-32)}`) {
+            bodyEl.dataset.liveKey = `${liveText.length}:${liveText.slice(-32)}`;
+            bodyEl.innerHTML = nextLiveHtml;
+          }
+        } else {
+          const liveDiv = document.createElement("div");
+          liveDiv.className = "pm-msg pm-msg-assistant pm-msg-live";
+          liveDiv.innerHTML = `
+            <div class="pm-msg-meta"><span>● Product Manager working...</span><span class="pm-msg-live-dur">${esc(liveDur)}</span></div>
+            <div class="pm-msg-body" data-live-key="${esc(`${liveText.length}:${liveText.slice(-32)}`)}">${renderChatMarkdown(liveText)}</div>
+          `;
+          els.pmChatMessages.appendChild(liveDiv);
+        }
+        if (wasNearBottom) {
+          els.pmChatMessages.scrollTop = els.pmChatMessages.scrollHeight;
+        }
+        return;
+      }
+      if (!existingLive) {
+        return;
+      }
+      // Transitioned from busy -> idle without new message: rebuild cleanly below
+    }
+
+    state._renderKeys.pmChatFinal = finalSig;
+
     let htmlParts = msgs.map((m) => {
       const isUser = m.role === "user";
       const cls = isUser ? "pm-msg pm-msg-user" : "pm-msg pm-msg-assistant";
@@ -660,11 +967,10 @@
     });
 
     if (busy) {
-      const liveText = d.live_output || "Product Manager is reading docs & thinking...";
       htmlParts.push(`
         <div class="pm-msg pm-msg-assistant pm-msg-live">
-          <div class="pm-msg-meta"><span>● Product Manager working...</span><span>${fmtDuration(d.elapsed_sec || 0)}</span></div>
-          <div class="pm-msg-body">${renderChatMarkdown(liveText)}</div>
+          <div class="pm-msg-meta"><span>● Product Manager working...</span><span class="pm-msg-live-dur">${esc(liveDur)}</span></div>
+          <div class="pm-msg-body" data-live-key="${esc(`${liveText.length}:${liveText.slice(-32)}`)}">${renderChatMarkdown(liveText)}</div>
         </div>
       `);
     }
@@ -692,22 +998,11 @@
   function setPmChatOpen(open) {
     state.pmChatOpen = open;
     if (els.pmChatDrawer) els.pmChatDrawer.classList.toggle("collapsed", !open);
-    if (els.btnPmChat) els.btnPmChat.classList.toggle("active", open);
     if (open) {
-      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
-      if (state.filesOpen) setFilesDrawerOpen(false);
-      if (state.overseerOpen) setOverseerDrawerOpen(false);
-      if (state.activityOpen) setActivityDrawerOpen(false);
-      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
+      closeAllDrawers({ except: ["pmChat"] });
       fetchPmChat();
-      if (!state.pmChatPollTimer) {
-        state.pmChatPollTimer = setInterval(() => {
-          if (state.pmChatOpen || (state.pmChatData && state.pmChatData.busy)) {
-            fetchPmChat();
-          }
-        }, 1500);
-      }
     }
+    syncPmChatPollTimer();
   }
 
   async function sendPmMessage() {
@@ -717,23 +1012,20 @@
     els.pmChatInput.value = "";
     const sel = state.pmChatModel || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
     try {
-      const res = await fetch("/api/pm-chat/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-        body: JSON.stringify({
-          project: state.projectId,
-          message: text,
-          provider: sel.provider,
-          model: sel.model,
-          thinking: sel.thinking,
-        }),
+      resetChannelEtag("pmChat");
+      const { ok, status, data } = await postJsonWithCsrf("/api/pm-chat/send", {
+        project: state.projectId,
+        message: text,
+        provider: sel.provider,
+        model: sel.model,
+        thinking: sel.thinking,
       });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
+      if (ok) {
         state.pmChatData = data;
         renderPmChat();
+        syncPmChatPollTimer();
       } else {
-        setPrFeedback(data.error || `Failed to send message to PM (HTTP ${res.status})`, "err", 12000);
+        setPrFeedback(data.error || `Failed to send message to PM (HTTP ${status})`, "err", 12000);
         renderPrLaunchBar();
       }
     } catch (err) {
@@ -747,11 +1039,17 @@
     const requestedPipeline = state.pipelineMode;
     try {
       const url = `/api/models${buildQuery({ project: state.projectId, pipeline: requestedPipeline })}`;
-      const res = await fetch(url, { cache: "no-store" });
-      if (seq !== state.modelsFetchSeq || !res.ok || requestedPipeline !== state.pipelineMode) return;
-      const catalog = await res.json();
+      const result = await fetchChannelJson("models", url, {
+        background: false,
+        etagKey: `${state.projectId || ""}|${requestedPipeline}`,
+        useEtag: false,
+      });
+      if (result.skipped || result.aborted || seq !== state.modelsFetchSeq || !result.ok || requestedPipeline !== state.pipelineMode) return;
+      const catalog = await result.res.json();
       if (seq !== state.modelsFetchSeq || requestedPipeline !== state.pipelineMode) return;
       state.modelCatalog = catalog;
+      state._catalogRev += 1;
+      invalidateRenderKeys("prBar", "overseerDrawer", "glassHud", "dag", "inspector");
       if (window.PersistencePipeline && typeof window.PersistencePipeline.onModelCatalogUpdate === "function") {
         window.PersistencePipeline.onModelCatalogUpdate(catalog);
       }
@@ -759,7 +1057,11 @@
         if (!isUserEditingSelect(els.prLaunchBar)) renderPrLaunchBar();
         if (state.data) {
           if (!isUserEditingSelect(els.delegationView)) renderDelegationView(state.data);
-          if (!isUserEditingSelect(els.dagCanvas)) renderDAG(state.data);
+          const needInitialDagCatalog = !state._dagCatalogHydrated;
+          if (!isUserEditingSelect(els.dagColumns)) {
+            renderDAG(state.data, { force: needInitialDagCatalog });
+            if (needInitialDagCatalog) state._dagCatalogHydrated = true;
+          }
           if (!isUserEditingSelect(els.inspector)) renderInspector(state.data);
           if (state.overseerOpen && !isUserEditingSelect(els.overseerDrawerBody)) renderOverseerDrawer(state.data);
         }
@@ -814,7 +1116,7 @@
         subtitle: "Persistence pipeline defaults · isolated from Standard · persisted separately",
         defaultPath: "~/.config/agent-workflow-monitor/persistence-default-models.json",
         banner:
-          "Changes saved here apply <strong>only to the Persistence pipeline</strong> (Remediation, Art Reviewer, Code Review, Release Gate; Stage 1 Orchestrator is deterministic and auto-activates on <code>[PERSISTENCE]</code> PRs) and are stored separately from Standard defaults.",
+          "Changes saved here apply <strong>only to the Persistence pipeline</strong> (Remediation, Art Reviewer, Code Review, Release Gate; Stage 1 Orchestrator is deterministic and auto-activates on <code>[PERSISTENT]</code> PRs) and are stored separately from Standard defaults.",
       };
     }
     return {
@@ -968,11 +1270,7 @@
     if (!els.defaultsDrawer) return;
     els.defaultsDrawer.classList.toggle("collapsed", !state.defaultsOpen);
     if (state.defaultsOpen) {
-      if (state.pmChatOpen) setPmChatOpen(false);
-      if (state.filesOpen) setFilesDrawerOpen(false);
-      if (state.overseerOpen) setOverseerDrawerOpen(false);
-      if (state.activityOpen) setActivityDrawerOpen(false);
-      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
+      closeAllDrawers({ except: ["defaults"] });
       state.defaultsDirty = false;
       state.defaultsStatusText = "";
       state.defaultsStatusKind = "";
@@ -992,14 +1290,9 @@
       const payload = reset
         ? { project: state.projectId, pipeline: spec.pipeline, reset: true }
         : { project: state.projectId, pipeline: spec.pipeline, roles: state.defaultsDraft };
-      const res = await fetch("/api/defaults/models", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        state.defaultsStatusText = data.error || `Failed (${res.status})`;
+      const { ok, status, data } = await postJsonWithCsrf("/api/defaults/models", payload);
+      if (!ok) {
+        state.defaultsStatusText = data.error || `Failed (${status})`;
         state.defaultsStatusKind = "err";
         return;
       }
@@ -1013,6 +1306,9 @@
       if (data.models) state.modelCatalog.models = data.models;
       if (data.model_thinking_levels) state.modelCatalog.model_thinking_levels = data.model_thinking_levels;
       if (data.thinking_levels) state.modelCatalog.thinking_levels = data.thinking_levels;
+      state._catalogRev += 1;
+      resetChannelEtag("state");
+      invalidateRenderKeys("prBar", "overseerDrawer", "glassHud", "dag", "inspector");
 
       state.defaultsDirty = false;
       state.defaultsStatusText = reset
@@ -1106,18 +1402,24 @@
       <div class="images-grid">
         ${list
           .map((f) => {
-            const fullUrl = origin ? `${origin}${f.url}` : f.url;
+            const safeUrl = safeLocalUrl(f.url);
+            const fullUrl = safeUrl ? (origin ? `${origin}${safeUrl}` : safeUrl) : "";
             const folderTag = f.folder ? `${f.folder}/` : "";
             const timeLabel = f.mtime_utc ? f.mtime_utc.replace("T", " ").replace("Z", " UTC") : "";
             const extLabel = (f.ext || "file").toUpperCase();
-            const previewHtml = f.is_image
-              ? `<div class="shared-img-thumb-wrap" data-img-url="${esc(f.url)}" data-img-caption="${esc(f.rel_path)}">
-                   <img class="shared-img-thumb" src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy" />
+            const previewHtml = f.is_image && safeUrl
+              ? `<div class="shared-img-thumb-wrap" data-img-url="${esc(safeUrl)}" data-img-caption="${esc(f.rel_path)}">
+                   <img class="shared-img-thumb" src="${esc(safeUrl)}" alt="${esc(f.name)}" loading="lazy" />
                  </div>`
-              : `<a class="shared-file-tile" href="${esc(f.url)}" target="_blank" rel="noopener">
-                   <span class="shared-file-icon">${sharedFileIcon(f.kind)}</span>
-                   <span class="shared-file-ext">${esc(extLabel)}</span>
-                 </a>`;
+              : safeUrl
+                ? `<a class="shared-file-tile" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">
+                     <span class="shared-file-icon">${sharedFileIcon(f.kind)}</span>
+                     <span class="shared-file-ext">${esc(extLabel)}</span>
+                   </a>`
+                : `<div class="shared-file-tile">
+                     <span class="shared-file-icon">${sharedFileIcon(f.kind)}</span>
+                     <span class="shared-file-ext">${esc(extLabel)}</span>
+                   </div>`;
             return `
               <div class="shared-img-card" data-rel-path="${esc(f.rel_path)}">
                 ${previewHtml}
@@ -1129,8 +1431,8 @@
                   </div>
                   <div class="shared-img-actions">
                     <button class="btn-secondary btn-xs btn-file-copy-link" type="button" data-full-url="${esc(fullUrl)}">Copy Link</button>
-                    <a class="btn-secondary btn-xs" href="${esc(f.url)}" target="_blank" rel="noopener">Open</a>
-                    <a class="btn-secondary btn-xs" href="${esc(f.url)}" download="${esc(f.name)}">Save</a>
+                    ${safeUrl ? `<a class="btn-secondary btn-xs" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">Open</a>` : ""}
+                    ${safeUrl ? `<a class="btn-secondary btn-xs" href="${esc(safeUrl)}" download="${esc(f.name)}">Save</a>` : ""}
                     <button class="btn-danger btn-xs btn-file-delete" type="button" data-rel-path="${esc(f.rel_path)}" style="margin-left:auto;">Delete</button>
                   </div>
                 </div>
@@ -1163,14 +1465,9 @@
         if (!relPath) return;
         btn.disabled = true;
         try {
-          const res = await fetch("/api/files/delete", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-            body: JSON.stringify({ rel_path: relPath }),
-          });
-          const resp = await res.json();
-          if (!res.ok) {
-            state.filesStatusText = resp.error || `Delete failed (${res.status})`;
+          const { ok, status, data: resp } = await postJsonWithCsrf("/api/files/delete", { rel_path: relPath });
+          if (!ok) {
+            state.filesStatusText = resp.error || `Delete failed (${status})`;
             state.filesStatusKind = "err";
           } else {
             state.filesData = resp;
@@ -1191,9 +1488,9 @@
 
   async function fetchSharedFiles() {
     try {
-      const res = await fetch("/api/files", { cache: "no-store" });
-      if (!res.ok) return;
-      state.filesData = await res.json();
+      const result = await fetchChannelJson("files", "/api/files", { background: false, useEtag: false });
+      if (result.skipped || result.aborted || !result.ok) return;
+      state.filesData = await result.res.json();
       renderSharedFilesDrawer();
     } catch {
       // ignore transient fetch errors
@@ -1278,11 +1575,7 @@
     if (!els.filesDrawer) return;
     els.filesDrawer.classList.toggle("collapsed", !state.filesOpen);
     if (state.filesOpen) {
-      if (state.pmChatOpen) setPmChatOpen(false);
-      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
-      if (state.overseerOpen) setOverseerDrawerOpen(false);
-      if (state.activityOpen) setActivityDrawerOpen(false);
-      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
+      closeAllDrawers({ except: ["files"] });
       state.filesStatusText = "";
       state.filesStatusKind = "";
       renderSharedFilesDrawer();
@@ -1295,11 +1588,8 @@
     if (!els.overseerDrawer) return;
     els.overseerDrawer.classList.toggle("collapsed", !state.overseerOpen);
     if (state.overseerOpen) {
-      if (state.pmChatOpen) setPmChatOpen(false);
-      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
-      if (state.filesOpen) setFilesDrawerOpen(false);
-      if (state.activityOpen) setActivityDrawerOpen(false);
-      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
+      closeAllDrawers({ except: ["overseer"] });
+      invalidateRenderKeys("overseerDrawer");
       if (state.data) renderOverseerDrawer(state.data);
     }
   }
@@ -1312,11 +1602,7 @@
       els.btnActivitySummary.classList.toggle("active", state.activityOpen);
     }
     if (state.activityOpen) {
-      if (state.pmChatOpen) setPmChatOpen(false);
-      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
-      if (state.filesOpen) setFilesDrawerOpen(false);
-      if (state.overseerOpen) setOverseerDrawerOpen(false);
-      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
+      closeAllDrawers({ except: ["activity"] });
       fetchActivitySummary();
     }
   }
@@ -1394,8 +1680,9 @@
       } else {
         els.planRunSection.style.display = "";
         const st = String(run.status || "running");
-        const prLinkHtml = run.pr_url
-          ? `<a href="${esc(run.pr_url)}" target="_blank" rel="noopener noreferrer">PR ${run.pr_number ? "#" + esc(String(run.pr_number)) : "Link"} ↗</a>`
+        const safeRunPrUrl = safeHttpUrl(run.pr_url);
+        const prLinkHtml = safeRunPrUrl
+          ? `<a href="${esc(safeRunPrUrl)}" target="_blank" rel="noopener noreferrer">PR ${run.pr_number != null ? "#" + esc(String(run.pr_number)) : "Link"} ↗</a>`
           : "";
         const errHtml = run.error ? `<div class="plan-run-error">${esc(run.error)}</div>` : "";
         const logHtml = run.log_tail
@@ -1420,18 +1707,42 @@
     }
   }
 
-  async function fetchPlanUploadStatus() {
+  function syncPlanPollTimer() {
+    const shouldPoll = Boolean(state.planUploadOpen || (state.planUploadData && state.planUploadData.busy));
+    if (shouldPoll) {
+      if (!state.planPollTimer) {
+        state.planPollTimer = setInterval(() => {
+          if (isPageHidden()) return;
+          if (state.planUploadOpen || (state.planUploadData && state.planUploadData.busy)) {
+            fetchPlanUploadStatus({ background: true });
+          } else {
+            syncPlanPollTimer();
+          }
+        }, 3000);
+      }
+    } else if (state.planPollTimer) {
+      clearInterval(state.planPollTimer);
+      state.planPollTimer = null;
+    }
+  }
+
+  async function fetchPlanUploadStatus({ background = false } = {}) {
+    if (background && isPageHidden()) return;
     try {
       const url = `/api/plan/status${buildQuery({ project: state.projectId })}`;
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) return;
+      const result = await fetchChannelJson("plan", url, {
+        background,
+        etagKey: `${state.projectId || ""}|plan-status`,
+      });
+      if (result.skipped || result.aborted || result.notModified || !result.ok) return;
       const prevBusy = Boolean(state.planUploadData && state.planUploadData.busy);
-      state.planUploadData = await res.json();
+      state.planUploadData = await result.res.json();
       if (!state.planUploadModel && state.planUploadData.defaults) {
         state.planUploadModel = { ...state.planUploadData.defaults };
       }
       syncPlanModelSelectors();
       renderPlanUploadDrawer();
+      syncPlanPollTimer();
       if (prevBusy && !state.planUploadData.busy) {
         const run = state.planUploadData.run;
         if (run && run.status === "completed") {
@@ -1455,22 +1766,12 @@
     els.planUploadDrawer.classList.toggle("collapsed", !state.planUploadOpen);
     if (els.btnUploadPlan) els.btnUploadPlan.classList.toggle("active", state.planUploadOpen);
     if (state.planUploadOpen) {
-      if (state.pmChatOpen) setPmChatOpen(false);
-      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
-      if (state.filesOpen) setFilesDrawerOpen(false);
-      if (state.overseerOpen) setOverseerDrawerOpen(false);
-      if (state.activityOpen) setActivityDrawerOpen(false);
+      closeAllDrawers({ except: ["planUpload"] });
       syncPlanModelSelectors();
       renderPlanUploadDrawer();
       fetchPlanUploadStatus();
-      if (!state.planPollTimer) {
-        state.planPollTimer = setInterval(() => {
-          if (state.planUploadOpen || (state.planUploadData && state.planUploadData.busy)) {
-            fetchPlanUploadStatus();
-          }
-        }, 3000);
-      }
     }
+    syncPlanPollTimer();
   }
 
   function handlePlanFileSelected(file) {
@@ -1515,34 +1816,24 @@
     const sel = state.planUploadModel || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
     const versionVal = els.planVersionInput ? els.planVersionInput.value.trim() : "";
     try {
-      const res = await fetch("/api/plan/upload", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-        body: JSON.stringify({
-          project: state.projectId,
-          filename: state.planFileName || "plan.md",
-          content: state.planFileContent,
-          version: versionVal,
-          provider: sel.provider,
-          model: sel.model,
-          thinking: sel.thinking,
-        }),
+      resetChannelEtag("plan");
+      const { ok, status, data } = await postJsonWithCsrf("/api/plan/upload", {
+        project: state.projectId,
+        filename: state.planFileName || "plan.md",
+        content: state.planFileContent,
+        version: versionVal,
+        provider: sel.provider,
+        model: sel.model,
+        thinking: sel.thinking,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        state.planStatusText = data.error || `Upload failed (HTTP ${res.status})`;
+      if (!ok) {
+        state.planStatusText = data.error || `Upload failed (HTTP ${status})`;
         state.planStatusKind = "err";
       } else {
         state.planUploadData = data;
         state.planStatusText = `Software Architect started for ${(data.run && data.run.version) || "plan"}!`;
         state.planStatusKind = "ok";
-        if (!state.planPollTimer) {
-          state.planPollTimer = setInterval(() => {
-            if (state.planUploadOpen || (state.planUploadData && state.planUploadData.busy)) {
-              fetchPlanUploadStatus();
-            }
-          }, 3000);
-        }
+        syncPlanPollTimer();
       }
     } catch (err) {
       state.planStatusText = `Upload error: ${err.message}`;
@@ -1555,21 +1846,18 @@
 
   async function stopPlanUploadRun() {
     try {
-      const res = await fetch("/api/plan/stop", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-        body: JSON.stringify({ project: state.projectId }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
+      resetChannelEtag("plan");
+      const { ok, status, data } = await postJsonWithCsrf("/api/plan/stop", { project: state.projectId });
+      if (ok) {
         state.planUploadData = data;
         state.planStatusText = "Stop signal sent.";
         state.planStatusKind = "";
       } else {
-        state.planStatusText = data.error || `Stop failed (HTTP ${res.status})`;
+        state.planStatusText = data.error || `Stop failed (HTTP ${status})`;
         state.planStatusKind = "err";
       }
       renderPlanUploadDrawer();
+      syncPlanPollTimer();
     } catch (err) {
       state.planStatusText = `Stop error: ${err.message}`;
       state.planStatusKind = "err";
@@ -1582,6 +1870,8 @@
     if (state.activityKey === key) return;
     state.activityKey = key;
     ++state.activityFetchSeq;
+    abortChannel("activity");
+    resetChannelEtag("activity");
     state.activityData = null;
     state.activityError = "";
     state.activityLoading = false;
@@ -1589,6 +1879,7 @@
   }
 
   async function fetchActivitySummary({ background = false } = {}) {
+    if (background && isPageHidden()) return;
     clearMismatchedActivity();
     if (background && state.activityLoading) return;
     const seq = ++state.activityFetchSeq;
@@ -1599,9 +1890,22 @@
       const qs = new URLSearchParams();
       if (projectId) qs.set("project", projectId);
       if (version) qs.set("version", version);
-      const res = await fetch(`/api/activity?${qs.toString()}`, { cache: "no-store" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const url = `/api/activity?${qs.toString()}`;
+      const result = await fetchChannelJson("activity", url, {
+        background,
+        etagKey: `${projectId || ""}|${version || ""}`,
+        useEtag: background,
+      });
+      if (result.skipped || result.aborted) {
+        if (seq === state.activityFetchSeq) state.activityLoading = false;
+        return;
+      }
+      if (result.notModified) {
+        if (seq === state.activityFetchSeq) state.activityLoading = false;
+        return;
+      }
+      if (!result.ok) throw new Error(`HTTP ${result.status}`);
+      const data = await result.res.json();
       if (seq !== state.activityFetchSeq) return;
       const currentSlug = state.data && state.data.project ? state.data.project.github_slug : "";
       const projectMatches =
@@ -1646,7 +1950,13 @@
 
     const tone = d.tone || "idle";
     const prog = d.progress || {};
-    const pct = Number.isFinite(prog.pct) ? prog.pct : 0;
+    const pct = Math.max(0, Math.min(100, Number.isFinite(Number(prog.pct)) ? Number(prog.pct) : 0));
+    const progCompleted = Number(prog.completed) || 0;
+    const progTotal = Number(prog.total) || 0;
+    const progRunning = Number(prog.running) || 0;
+    const progReady = Number(prog.ready) || 0;
+    const progBlocked = Number(prog.blocked) || 0;
+    const progFailed = Number(prog.failed) || 0;
     const activeWork = Array.isArray(d.active_work) ? d.active_work : [];
     const ov = d.overseer || {};
     const blockers = Array.isArray(d.blockers) ? d.blockers : [];
@@ -1713,8 +2023,8 @@
         <div class="activity-progress-wrap">
           <div class="activity-progress-bar"><div class="activity-progress-fill" style="width:${pct}%"></div></div>
           <div class="activity-progress-meta">
-            <span>${prog.completed || 0} / ${prog.total || 0} tickets done (${pct}%)</span>
-            <span>${prog.running || 0} ticket${prog.running === 1 ? "" : "s"} running · ${prog.ready || 0} ready · ${prog.blocked || 0} waiting${prog.failed ? ` · ${prog.failed} failed` : ""}</span>
+            <span>${progCompleted} / ${progTotal} tickets done (${pct}%)</span>
+            <span>${progRunning} ticket${progRunning === 1 ? "" : "s"} running · ${progReady} ready · ${progBlocked} waiting${progFailed ? ` · ${progFailed} failed` : ""}</span>
           </div>
         </div>
       </div>
@@ -1779,28 +2089,25 @@
     }
     state.overseerBusy = true;
     setOverseerFeedback(`Running Overseer action (${action})...`, "", 0);
+    invalidateRenderKeys("overseerStrip", "overseerDrawer");
     renderOverseerStrip(state.data);
     if (state.overseerOpen) renderOverseerDrawer(state.data);
     try {
-      const res = await fetch("/api/overseer/action", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-        body: JSON.stringify({
-          project: proj.id || state.projectId,
-          version,
-          action,
-          pr_number: extra.pr_number ?? null,
-          branch: extra.branch || "",
-          reason: extra.reason || "",
-        }),
+      resetChannelEtag("state");
+      const { ok, status, data } = await postJsonWithCsrf("/api/overseer/action", {
+        project: proj.id || state.projectId,
+        version,
+        action,
+        pr_number: extra.pr_number ?? null,
+        branch: extra.branch || "",
+        reason: extra.reason || "",
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!ok) {
         const retryNote =
-          res.status === 429 && data.retry_after_ts
+          status === 429 && data.retry_after_ts
             ? ` (retry after ${new Date(Number(data.retry_after_ts) * 1000).toISOString().slice(11, 19)} UTC)`
             : "";
-        setOverseerFeedback((data.error || `Overseer ${action} failed (HTTP ${res.status})`) + retryNote, "err", 12000);
+        setOverseerFeedback((data.error || `Overseer ${action} failed (HTTP ${status})`) + retryNote, "err", 12000);
       } else {
         if (data.overseer && state.data) {
           state.data.overseer = data.overseer;
@@ -1824,6 +2131,7 @@
       setOverseerFeedback(`Overseer ${action} error: ${err && err.message ? err.message : String(err)}`, "err", 12000);
     } finally {
       state.overseerBusy = false;
+      invalidateRenderKeys("overseerStrip", "overseerDrawer");
       if (state.data) {
         renderOverseerStrip(state.data);
         if (state.overseerOpen) renderOverseerDrawer(state.data);
@@ -1857,18 +2165,22 @@
     const proj = (d && d.project) || {};
     const ov = (d && d.overseer) || null;
     if (!ov || proj.local_cloned === false) {
-      els.overseerStrip.style.display = "none";
+      if (state._renderKeys.overseerStrip !== "hidden") {
+        state._renderKeys.overseerStrip = "hidden";
+        els.overseerStrip.style.display = "none";
+      }
       return;
     }
     const ver = proj.version || ov.version || "";
     if (!ver || ver === "default") {
-      els.overseerStrip.style.display = "none";
+      if (state._renderKeys.overseerStrip !== "hidden") {
+        state._renderKeys.overseerStrip = "hidden";
+        els.overseerStrip.style.display = "none";
+      }
       return;
     }
-    els.overseerStrip.style.display = "";
-    const vis = _overseerVisualState(ov);
-    els.overseerStrip.className = `overseer-strip state-${vis.cls}`;
 
+    const vis = _overseerVisualState(ov);
     const isAwake = ov.status === "awake" || ov.status === "intervening";
     const isBusy = Boolean(ov.busy || ov.status === "intervening");
     const mcfg = ov.model_cfg || { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "high" };
@@ -1890,6 +2202,25 @@
       (state.overseerFeedback && (!isBusy || state.overseerFeedbackType === "err"))
         ? state.overseerFeedback
         : liveSummary;
+    const ovTok = ov.token_usage && ov.token_usage.total_tokens > 0 ? ov.token_usage : null;
+    const stripKey = [
+      vis.cls,
+      vis.label,
+      isAwake ? 1 : 0,
+      isBusy ? 1 : 0,
+      prTag,
+      relDone ? 1 : 0,
+      merged ? 1 : 0,
+      modelLabel,
+      summaryText,
+      state.overseerBusy ? 1 : 0,
+      ovTok ? `${ovTok.total_tokens}:${ovTok.cost_usd}:${ovTok.cache_hit_pct}` : "",
+    ].join("|");
+    if (state._renderKeys.overseerStrip === stripKey) return;
+    state._renderKeys.overseerStrip = stripKey;
+
+    els.overseerStrip.style.display = "";
+    els.overseerStrip.className = `overseer-strip state-${vis.cls}`;
 
     const disabledAttr = state.overseerBusy ? "disabled" : "";
     const actionBtns = [
@@ -1902,7 +2233,6 @@
         : `<button class="btn-primary btn-xs" type="button" data-overseer-action="wake" ${disabledAttr}>Wake</button>`,
     ].join("");
 
-    const ovTok = ov.token_usage && ov.token_usage.total_tokens > 0 ? ov.token_usage : null;
     const ovTokChip = ovTok
       ? `<span class="overseer-gate-chip" title="Overseer token usage (Peak ctx: ${esc(fmtTokens(ovTok.max_context_tokens))}, First-call cache: ${ovTok.first_call_cache_hit_pct != null ? `${ovTok.first_call_cache_hit_pct}%` : "--"})">${esc(fmtTokens(ovTok.total_tokens))} tok · ${esc(fmtUsd(ovTok.cost_usd))} · ${Math.round(Number(ovTok.cache_hit_pct || 0))}% cache</span>`
       : "";
@@ -1954,12 +2284,47 @@
     const retryWaitSec = ov.retry_after_ts ? Math.max(0, Math.ceil(Number(ov.retry_after_ts) - Date.now() / 1000)) : 0;
     const disabledAttr = state.overseerBusy ? "disabled" : "";
     const matchPr = (state.githubPrs || []).find((p) => p.version === ver) || null;
+    const ovSel = resolveRoleSelection(matchPr, "overseer");
+    const remSel = resolveRoleSelection(matchPr, "overseer-remediator");
+    const journal = Array.isArray(ov.journal) ? ov.journal : [];
+    const drawerKey = [
+      proj.id || "",
+      ver,
+      vis.cls,
+      vis.label,
+      isAwake ? 1 : 0,
+      isBusy ? 1 : 0,
+      retryWaitSec,
+      state.overseerBusy ? 1 : 0,
+      state.overseerFeedback,
+      state.overseerFeedbackType,
+      ov.pr_number || "",
+      ov.release_lock_completed ? 1 : 0,
+      ov.pr_merged_confirmed ? 1 : 0,
+      ov.last_verdict || "",
+      ov.last_success_utc || "",
+      ov.last_error || "",
+      ov.woken_utc || "",
+      ov.last_heartbeat_utc || "",
+      ov.turn_count || 0,
+      ov.intervention_count || 0,
+      ov.delegation_count || 0,
+      ov.session_turn_count || 0,
+      ov.session_max_turns || 6,
+      ov.live_output ? `${ov.live_output.length}:${ov.live_output.slice(-24)}` : "",
+      ov.token_usage ? `${ov.token_usage.total_tokens}:${ov.token_usage.cost_usd}:${ov.token_usage.calls}` : "",
+      journal.length ? `${journal.length}:${journal[0].utc || ""}:${journal[journal.length - 1].utc || ""}` : "0",
+      `${ovSel.provider}/${ovSel.model}/${ovSel.thinking}/${ovSel.source}`,
+      `${remSel.provider}/${remSel.model}/${remSel.thinking}/${remSel.source}`,
+      state._catalogRev,
+    ].join("|");
+    if (state._renderKeys.overseerDrawer === drawerKey) return;
+    state._renderKeys.overseerDrawer = drawerKey;
 
     if (els.overseerDrawerSub) {
       els.overseerDrawerSub.textContent = `${proj.display_name || proj.name || ""} · ${ver || "No version"} · External Control-Plane Observer`;
     }
 
-    const journal = Array.isArray(ov.journal) ? ov.journal : [];
     const journalHtml = journal.length
       ? journal
           .map((item) => {
@@ -2082,9 +2447,13 @@
     const seq = ++state.prFetchSeq;
     try {
       const url = `/api/github/prs${buildQuery({ project: state.projectId, refresh: forceRefresh ? 1 : 0 })}`;
-      const res = await fetch(url, { cache: "no-store" });
-      if (seq !== state.prFetchSeq || !res.ok) return;
-      const data = await res.json();
+      const result = await fetchChannelJson("prs", url, {
+        background: !forceRefresh,
+        etagKey: `${state.projectId || ""}|prs`,
+        useEtag: !forceRefresh,
+      });
+      if (result.skipped || result.aborted || result.notModified || seq !== state.prFetchSeq || !result.ok) return;
+      const data = await result.res.json();
       if (seq !== state.prFetchSeq) return;
       state.githubPrs = data.prs || [];
       state.githubRepo = data.repo || null;
@@ -2106,6 +2475,7 @@
         state.selectedPrNumber = null;
       }
 
+      invalidateRenderKeys("prBar");
       renderPrLaunchBar();
       if (forceRefresh) {
         await fetchState();
@@ -2153,7 +2523,7 @@
     return { provider: selected.provider, model: selected.model, thinking: selected.thinking, source };
   }
 
-  async function persistRoleOverride(version, roleKey, cfg) {
+  async function persistRoleOverride(version, roleKey, cfg, { fromDag = false } = {}) {
     const seq = ++state.overrideSaveSeq;
     const targetProjectId = state.projectId;
     const editKey = `${version || "default"}:${roleKey}`;
@@ -2187,13 +2557,14 @@
     }
 
     const syncAllViews = () => {
+      invalidateRenderKeys("prBar", "overseerStrip", "overseerDrawer", "glassHud", "dag", "inspector");
       // Re-render all model pickers immediately (even if a select still held focus)
       renderPrLaunchBar(true);
       if (state.data) {
         renderOverseerStrip(state.data);
         if (state.overseerOpen) renderOverseerDrawer(state.data);
         renderDelegationView(state.data);
-        renderDAG(state.data);
+        renderDAG(state.data, { force: fromDag });
         renderInspector(state.data);
       }
     };
@@ -2203,29 +2574,17 @@
 
     if (version && version !== "default" && targetProjectId) {
       try {
-        const res = await fetch("/api/pipeline/overrides", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-CSRF-Token": CSRF_TOKEN,
-          },
-          body: JSON.stringify({
-            project: targetProjectId,
-            version,
-            role: roleKey,
-            provider: cfg.provider,
-            model: cfg.model,
-            thinking: cfg.thinking,
-          }),
+        resetChannelEtag("state");
+        const { ok, status, data: saved } = await postJsonWithCsrf("/api/pipeline/overrides", {
+          project: targetProjectId,
+          version,
+          role: roleKey,
+          provider: cfg.provider,
+          model: cfg.model,
+          thinking: cfg.thinking,
         });
         if (seq !== state.overrideSaveSeq || state.projectId !== targetProjectId) return;
-        let saved = {};
-        try {
-          saved = await res.json();
-        } catch {
-          saved = {};
-        }
-        if (res.ok) {
+        if (ok) {
           const savedRoles = saved.roles || {};
           if (!savedRoles[roleKey]) {
             delete state.uiModelEdits[editKey];
@@ -2253,7 +2612,7 @@
             state.data.run_overrides.roles[roleKey] = prevSavedRole;
             if (prevSavedSrc) state.data.run_overrides.sources[roleKey] = prevSavedSrc;
           }
-          setPrFeedback(saved.error || `Failed to save ${roleKey} override (HTTP ${res.status})`, "err", 12000);
+          setPrFeedback(saved.error || `Failed to save ${roleKey} override (HTTP ${status})`, "err", 12000);
         }
       } catch (err) {
         if (matchesDef && prevSavedRole && state.data && state.data.run_overrides) {
@@ -2269,7 +2628,7 @@
     syncAllViews();
   }
 
-  const THINKING_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const THINKING_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"];
 
   function getThinkingLevelsForModel(provider, model) {
     const catalog = state.modelCatalog || {};
@@ -2420,6 +2779,7 @@
       action === "stop" ? "Stopping" : action === "reset" ? "Resetting" : action === "resume" ? "Resuming" : "Starting";
 
     state.stageBusy.add(busyKey);
+    invalidateRenderKeys("prBar", "glassHud", "dag", "inspector");
     setPrFeedback(
       `${actionVerb} ${stageId}${action !== "stop" && action !== "reset" && sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : ""}...`,
       "",
@@ -2433,33 +2793,21 @@
     }
 
     try {
-      const res = await fetch("/api/stage/action", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": CSRF_TOKEN,
-        },
-        body: JSON.stringify({
-          project: state.projectId,
-          version,
-          stage_id: stageId,
-          action,
-          pr_number: activePr ? activePr.number : null,
-          branch: stageBranch,
-          role: roleKey || "",
-          provider: sel.provider || "",
-          model: sel.model || "",
-          thinking: sel.thinking || "",
-        }),
+      resetChannelEtag("state");
+      const { ok, status, data } = await postJsonWithCsrf("/api/stage/action", {
+        project: state.projectId,
+        version,
+        stage_id: stageId,
+        action,
+        pr_number: activePr ? activePr.number : null,
+        branch: stageBranch,
+        role: roleKey || "",
+        provider: sel.provider || "",
+        model: sel.model || "",
+        thinking: sel.thinking || "",
       });
-      let data = {};
-      try {
-        data = await res.json();
-      } catch {
-        data = {};
-      }
-      if (!res.ok) {
-        setPrFeedback(data.error || `Stage ${action} failed for ${stageId} (HTTP ${res.status})`, "err", 12000);
+      if (!ok) {
+        setPrFeedback(data.error || `Stage ${action} failed for ${stageId} (HTTP ${status})`, "err", 12000);
       } else {
         if (action === "reset") {
           const rolesToClear = new Set();
@@ -2495,10 +2843,11 @@
       setPrFeedback(`Error on ${stageId} ${action}: ${err.message}`, "err", 12000);
     } finally {
       state.stageBusy.delete(busyKey);
+      invalidateRenderKeys("prBar", "glassHud", "dag", "inspector");
       renderPrLaunchBar(true);
       if (state.data) {
         if (!isUserEditingSelect(els.delegationView)) renderDelegationView(state.data);
-        if (!isUserEditingSelect(els.dagCanvas)) renderDAG(state.data);
+        if (!isUserEditingSelect(els.dagColumns)) renderDAG(state.data);
         if (!isUserEditingSelect(els.inspector)) renderInspector(state.data);
       }
     }
@@ -2599,26 +2948,12 @@
       if (stageId === "PRODUCT-MANAGER") state.data.automation.enabled = Boolean(wantEnabled);
     }
     try {
-      const res = await fetch("/api/automation", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": CSRF_TOKEN,
-        },
-        body: JSON.stringify({ stage: stageId, enabled: Boolean(wantEnabled) }),
-      });
-      let snap = {};
-      try {
-        snap = await res.json();
-      } catch {
-        snap = {};
-      }
-      let ok = false;
-      if (!res.ok) {
+      resetChannelEtag("state");
+      const { ok, data: snap } = await postJsonWithCsrf("/api/automation", { stage: stageId, enabled: Boolean(wantEnabled) });
+      if (!ok) {
         if (state.data && prevAutomation) state.data.automation = prevAutomation;
         setPrFeedback(snap.error || `Failed to toggle ${stageId} Auto-start`, "err", 12000);
       } else {
-        ok = true;
         if (state.data) {
           state.data.automation = snap;
         }
@@ -2633,6 +2968,7 @@
       setPrFeedback(`Auto-start toggle failed: ${err}`, "err", 12000);
     } finally {
       state.autoStartBusy.delete(stageId);
+      invalidateRenderKeys("prBar", "glassHud", "dag", "inspector");
       renderPrLaunchBar(true);
       if (state.data) {
         renderDelegationView(state.data);
@@ -2715,34 +3051,21 @@
       if (prevNode) prevNode.remediation_passes = nextPasses;
     }
     if (state.data) {
+      invalidateRenderKeys("glassHud", "dag", "inspector");
       renderDelegationView(state.data);
       renderDAG(state.data);
       renderInspector(state.data);
     }
 
     try {
-      const res = await fetch("/api/automation", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": CSRF_TOKEN,
-        },
-        body: JSON.stringify({ stage: stageId, remediation_passes: nextPasses }),
-      });
-      let snap = {};
-      try {
-        snap = await res.json();
-      } catch {
-        snap = {};
-      }
-      let ok = false;
-      if (!res.ok) {
+      resetChannelEtag("state");
+      const { ok, data: snap } = await postJsonWithCsrf("/api/automation", { stage: stageId, remediation_passes: nextPasses });
+      if (!ok) {
         if (state.data && prevAutomation) state.data.automation = prevAutomation;
         const rbNode = state.data && (state.data.nodes || []).find((item) => item && item.id === stageId);
         if (rbNode && prevNodePasses !== undefined) rbNode.remediation_passes = prevNodePasses;
         setPrFeedback(snap.error || `Failed to update ${stageId} remediation passes`, "err", 12000);
       } else {
-        ok = true;
         if (state.data) {
           state.data.automation = snap;
           const node = (state.data.nodes || []).find((item) => item && item.id === stageId);
@@ -2763,6 +3086,7 @@
       setPrFeedback(`Remediation passes update failed: ${err}`, "err", 12000);
     } finally {
       state.remediationPassesBusy.delete(stageId);
+      invalidateRenderKeys("prBar", "glassHud", "dag", "inspector");
       renderPrLaunchBar(true);
       if (state.data) {
         renderDelegationView(state.data);
@@ -2847,7 +3171,7 @@
           }
         }
         think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
-        persistRoleOverride(version, roleKey, { provider: prov, model: mod, thinking: think });
+        persistRoleOverride(version, roleKey, { provider: prov, model: mod, thinking: think }, { fromDag: containerEl === els.dagColumns });
       });
     });
   }
@@ -2857,11 +3181,20 @@
     const prs = state.githubPrs || [];
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
     const isGithubTracked = Boolean(state.data && state.data.project && state.data.project.version_source === "github");
+    const pmAutoArmed = isStageAutoStartEnabled("PRODUCT-MANAGER");
+    const pmAutoBusy = state.autoStartBusy.has("PRODUCT-MANAGER");
+
     if (!prs.length) {
       if (!state.prFeedback && !(hasRunner && isGithubTracked)) {
-        els.prLaunchBar.style.display = "none";
+        if (state._renderKeys.prBar !== "hidden") {
+          state._renderKeys.prBar = "hidden";
+          els.prLaunchBar.style.display = "none";
+        }
         return;
       }
+      const emptyKey = `empty|${hasRunner ? 1 : 0}|${isGithubTracked ? 1 : 0}|${pmAutoArmed ? 1 : 0}|${pmAutoBusy ? 1 : 0}|${state.prFeedbackType}|${state.prFeedback}`;
+      if (!force && state._renderKeys.prBar === emptyKey) return;
+      state._renderKeys.prBar = emptyKey;
       const feedbackHtml = state.prFeedback
         ? `<div class="pr-feedback ${esc(state.prFeedbackType)}">${esc(state.prFeedback)}</div>`
         : "";
@@ -2891,6 +3224,22 @@
     const pr = prs.find((p) => p.number === state.selectedPrNumber) || prs[0];
     state.selectedPrNumber = pr.number;
     const pStatus = pr.pipeline_status || "idle";
+    const ownerAction =
+      pStatus === "blocked" && state.data && state.data.pipeline_state && state.data.pipeline_state.owner_action
+        ? String(state.data.pipeline_state.owner_action)
+        : "";
+    const prBarKey = [
+      prs.map((p) => `${p.number}:${p.version}:${p.pipeline_status || ""}:${p.pipeline_phase || ""}:${p.pipeline_error || ""}:${p.title || ""}:${p.url || ""}`).join(","),
+      state.selectedPrNumber,
+      hasRunner ? 1 : 0,
+      state.pipelineBusy ? 1 : 0,
+      ownerAction,
+      state.prFeedbackType,
+      state.prFeedback,
+    ].join("|");
+    if (!force && state._renderKeys.prBar === prBarKey) return;
+    state._renderKeys.prBar = prBarKey;
+
     const isRunning = pStatus === "running";
     const pillClass =
       pStatus === "running"
@@ -2923,14 +3272,16 @@
     const prSelectorHtml =
       prs.length > 1
         ? `<select id="pr-picker-select" class="pr-select" style="width:auto;">
-            ${prs.map((item) => `<option value="${item.number}" ${item.number === pr.number ? "selected" : ""}>PR #${item.number} (${esc(item.version)})</option>`).join("")}
+            ${prs.map((item) => `<option value="${esc(String(item.number ?? ""))}" ${item.number === pr.number ? "selected" : ""}>PR #${esc(String(item.number ?? ""))} (${esc(item.version)})</option>`).join("")}
           </select>`
         : "";
 
-    const ownerAction =
-      pStatus === "blocked" && state.data && state.data.pipeline_state && state.data.pipeline_state.owner_action
-        ? String(state.data.pipeline_state.owner_action)
-        : "";
+    const safePrUrl = safeHttpUrl(pr.url);
+    const prNumStr = esc(String(pr.number ?? ""));
+    const prLinkHtml = safePrUrl
+      ? `<a class="pr-link" href="${esc(safePrUrl)}" target="_blank" rel="noopener noreferrer">PR #${prNumStr}: ${esc(pr.title)}</a>`
+      : `<span class="pr-link">PR #${prNumStr}: ${esc(pr.title)}</span>`;
+
     const persistentErr = ownerAction || pr.pipeline_error || "";
     const feedbackParts = [];
     if (state.prFeedback) {
@@ -2947,7 +3298,7 @@
         <div class="pr-launch-title-group">
           <span class="pr-pill ${pillClass}">${esc(pillText)}</span>
           ${prSelectorHtml}
-          <a class="pr-link" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">PR #${pr.number}: ${esc(pr.title)}</a>
+          ${prLinkHtml}
           <span class="pr-meta">branch <code>${esc(pr.branch)}</code> • ${esc(specHint)}</span>
         </div>
         <div class="pr-launch-actions">
@@ -3008,24 +3359,17 @@
     }
 
     try {
-      const res = await fetch("/api/pipeline/start", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": CSRF_TOKEN,
-        },
-        body: JSON.stringify({
-          project: state.projectId,
-          pr_number: pr.number,
-          version: pr.version,
-          branch: pr.branch,
-          head_sha: pr.head_sha,
-          overrides,
-        }),
+      resetChannelEtag("state");
+      const { ok, status, data } = await postJsonWithCsrf("/api/pipeline/start", {
+        project: state.projectId,
+        pr_number: pr.number,
+        version: pr.version,
+        branch: pr.branch,
+        head_sha: pr.head_sha,
+        overrides,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setPrFeedback(data.error || `Failed to start pipeline (HTTP ${res.status})`, "err", 12000);
+      if (!ok) {
+        setPrFeedback(data.error || `Failed to start pipeline (HTTP ${status})`, "err", 12000);
       } else {
         state.version = pr.version;
         setPrFeedback(`Pipeline launched (PID ${data.pid}) for ${pr.version}.`, "ok", 8000);
@@ -3057,20 +3401,13 @@
     renderPrLaunchBar();
 
     try {
-      const res = await fetch("/api/pipeline/stop", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": CSRF_TOKEN,
-        },
-        body: JSON.stringify({
-          project: state.projectId,
-          version: pr.version,
-        }),
+      resetChannelEtag("state");
+      const { ok, status, data } = await postJsonWithCsrf("/api/pipeline/stop", {
+        project: state.projectId,
+        version: pr.version,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setPrFeedback(data.error || `Failed to stop pipeline (HTTP ${res.status})`, "err", 12000);
+      if (!ok) {
+        setPrFeedback(data.error || `Failed to stop pipeline (HTTP ${status})`, "err", 12000);
       } else {
         setPrFeedback(`Pipeline stopped for ${pr.version}.`, "ok", 8000);
         await fetchGithubPrs(false);
@@ -3085,22 +3422,38 @@
   }
 
   async function fetchState({ background = false } = {}) {
-    if (background && state.stateFetchInFlight) return;
+    if (background && (state.stateFetchInFlight || isPageHidden())) return;
     clearMismatchedActivity();
     const seq = ++state.stateFetchSeq;
     state.stateFetchInFlight = true;
     const url = `/api/state${buildQuery({ project: state.projectId, version: state.version })}`;
     let pendingDocFetch = null;
     try {
-      const res = await fetch(url, { cache: "no-store" });
-      if (seq !== state.stateFetchSeq) return;
-      if (!res.ok) {
-        if (res.status === 404 && state.projectId) {
+      const result = await fetchChannelJson("state", url, {
+        background,
+        etagKey: `${state.projectId || ""}|${state.version || ""}`,
+      });
+      if (result.skipped || result.aborted || seq !== state.stateFetchSeq) return;
+      if (result.notModified) {
+        state.lastUpdatedAt = Date.now();
+        updateClock();
+        // Still poll live log tail when inspecting a running node in log mode
+        if (state.selectedId && state.data && state.inspDocMode === "log") {
+          const node = (state.data.nodes || []).find((n) => n.id === state.selectedId);
+          if (node && node.status === "running" && node.runs && node.runs.length) {
+            const targetLog = state.selectedLogFile || node.runs[node.runs.length - 1].rel_path;
+            pendingDocFetch = () => fetchLog(targetLog, { background: true });
+          }
+        }
+        return;
+      }
+      if (!result.ok) {
+        if (result.status === 404 && state.projectId) {
           state.projectId = null;
         }
-        throw new Error(`HTTP ${res.status}`);
+        throw new Error(`HTTP ${result.status}`);
       }
-      const data = await res.json();
+      const data = await result.res.json();
       if (seq !== state.stateFetchSeq) return;
       if (state.autoStartBusy.size && state.data && state.data.automation && data && data.automation) {
         const mergedStages = { ...(data.automation.stages || {}) };
@@ -3140,16 +3493,16 @@
           ++state.logFetchSeq;
         }
       }
-      renderAll();
+      renderAll({ background });
 
       if (state.selectedId) {
         const node = data.nodes.find((n) => n.id === state.selectedId);
         if (node) {
           if (state.inspDocMode === "brief" && node.brief_rel_path) {
-            pendingDocFetch = () => fetchBrief(node.brief_rel_path);
+            pendingDocFetch = () => fetchBrief(node.brief_rel_path, node.brief_bytes);
           } else if (node.runs && node.runs.length) {
             const targetLog = state.selectedLogFile || node.runs[node.runs.length - 1].rel_path;
-            pendingDocFetch = () => fetchLog(targetLog);
+            pendingDocFetch = () => fetchLog(targetLog, { background });
           }
         }
       }
@@ -3167,24 +3520,28 @@
     }
   }
 
-  async function fetchLog(relPath) {
+  async function fetchLog(relPath, { background = false } = {}) {
     if (!relPath) return;
+    if (background && isPageHidden()) return;
     const seq = ++state.logFetchSeq;
     state.selectedLogFile = relPath;
     try {
       const url = `/api/log${buildQuery({ project: state.projectId, file: relPath, tail: 220 })}`;
-      const res = await fetch(url, { cache: "no-store" });
-      if (seq !== state.logFetchSeq) return;
-      if (!res.ok) {
-        state.logContent = `(Failed to load log: HTTP ${res.status})`;
+      const result = await fetchChannelJson("log", url, {
+        background,
+        etagKey: `${state.projectId || ""}|${relPath}`,
+      });
+      if (result.skipped || result.aborted || result.notModified || seq !== state.logFetchSeq) return;
+      if (!result.ok) {
+        state.logContent = `(Failed to load log: HTTP ${result.status})`;
       } else {
-        const data = await res.json();
+        const data = await result.res.json();
         if (seq !== state.logFetchSeq) return;
         state.logContent = data.content || "(empty log)";
       }
       if (state.inspDocMode === "log") {
         const logEl = document.getElementById("insp-log-box");
-        if (logEl) {
+        if (logEl && !hasActiveSelectionInside(logEl) && logEl.textContent !== state.logContent) {
           const wasAtBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
           logEl.textContent = state.logContent;
           if (wasAtBottom) logEl.scrollTop = logEl.scrollHeight;
@@ -3195,30 +3552,51 @@
       state.logContent = `(Error loading log: ${err.message || err})`;
       if (state.inspDocMode === "log") {
         const logEl = document.getElementById("insp-log-box");
-        if (logEl) logEl.textContent = state.logContent;
+        if (logEl && !hasActiveSelectionInside(logEl)) logEl.textContent = state.logContent;
       }
     }
   }
 
-  async function fetchBrief(relPath) {
+  async function fetchBrief(relPath, briefBytes = null) {
     if (!relPath) return;
-    const seq = ++state.briefFetchSeq;
+    let resolvedBytes = briefBytes;
+    if (resolvedBytes == null && state.data && state.selectedId) {
+      const selNode = (state.data.nodes || []).find((n) => n.id === state.selectedId);
+      if (selNode && selNode.brief_rel_path === relPath) resolvedBytes = selNode.brief_bytes;
+    }
+    const cacheKey = `${state.projectId || ""}|${relPath}|${resolvedBytes ?? ""}`;
     state.selectedBriefFile = relPath;
+    if (state.briefCache.has(cacheKey)) {
+      state.briefContent = state.briefCache.get(cacheKey);
+      if (state.inspDocMode === "brief") {
+        const boxEl = document.getElementById("insp-log-box");
+        if (boxEl && !hasActiveSelectionInside(boxEl) && boxEl.textContent !== state.briefContent) {
+          boxEl.textContent = state.briefContent;
+        }
+      }
+      return;
+    }
+    const seq = ++state.briefFetchSeq;
     try {
       const url = `/api/brief${buildQuery({ project: state.projectId, file: relPath })}`;
-      const res = await fetch(url, { cache: "no-store" });
-      if (seq !== state.briefFetchSeq) return;
-      if (!res.ok) {
-        state.briefContent = `(Failed to load context packet: HTTP ${res.status})`;
+      const result = await fetchChannelJson("brief", url, { background: false, useEtag: false });
+      if (result.skipped || result.aborted || seq !== state.briefFetchSeq) return;
+      if (!result.ok) {
+        state.briefContent = `(Failed to load context packet: HTTP ${result.status})`;
       } else {
-        const data = await res.json();
+        const data = await result.res.json();
         if (seq !== state.briefFetchSeq) return;
         const warning = data.truncated ? "⚠ Partial context packet — download the full packet above.\n\n" : "";
         state.briefContent = warning + (data.content || "(empty brief)");
+        if (state.briefCache.size >= 40) {
+          const oldestKey = state.briefCache.keys().next().value;
+          if (oldestKey !== undefined) state.briefCache.delete(oldestKey);
+        }
+        state.briefCache.set(cacheKey, state.briefContent);
       }
       if (state.inspDocMode === "brief") {
         const boxEl = document.getElementById("insp-log-box");
-        if (boxEl) {
+        if (boxEl && !hasActiveSelectionInside(boxEl) && boxEl.textContent !== state.briefContent) {
           boxEl.textContent = state.briefContent;
         }
       }
@@ -3227,7 +3605,7 @@
       state.briefContent = `(Error loading context packet: ${err.message || err})`;
       if (state.inspDocMode === "brief") {
         const boxEl = document.getElementById("insp-log-box");
-        if (boxEl) boxEl.textContent = state.briefContent;
+        if (boxEl && !hasActiveSelectionInside(boxEl)) boxEl.textContent = state.briefContent;
       }
     }
   }
@@ -3258,6 +3636,7 @@
           }
         }
       );
+      syncOffice3DPlayback();
     } catch {
       // Fallback gracefully if WebGL is unavailable
       if (els.office3dSub) els.office3dSub.textContent = "3D WebGL unavailable — using HUD & DAG";
@@ -3271,6 +3650,8 @@
     state.inspDocMode = "log";
     state.logContent = "Loading log...";
     state.briefContent = "Loading context packet...";
+    resetChannelEtag("log");
+    invalidateRenderKeys("glassHud", "inspector", "dag");
     els.inspector.classList.remove("collapsed");
     const node = (state.data && state.data.nodes || []).find((n) => n.id === id);
     if (node && !(node.runs && node.runs.length) && node.brief_rel_path) {
@@ -3283,7 +3664,7 @@
     }
     if (node) {
       if (state.inspDocMode === "brief" && node.brief_rel_path) {
-        fetchBrief(node.brief_rel_path);
+        fetchBrief(node.brief_rel_path, node.brief_bytes);
       } else if (node.runs && node.runs.length) {
         fetchLog(node.runs[node.runs.length - 1].rel_path);
       }
@@ -3435,6 +3816,113 @@
     `;
   }
 
+  function renderDelegationRail(d) {
+    if (!els.delegRailList) return;
+    const nodes = d.nodes || [];
+    if (state.delegRailTab === "technical") {
+      const alerts = d.alerts || [];
+      const ticks = (d.ticks || []).slice(-12).reverse();
+      const railKey = `tech|${alerts.slice(0, 8).join("\n")}|${ticks.map((t) => `${t.seq}:${t.active}:${t.tick_ms}:${t.win || 0}`).join(",")}`;
+      if (state._renderKeys.delegRail === railKey) return;
+      state._renderKeys.delegRail = railKey;
+      const items = [];
+      for (const a of alerts.slice(0, 8)) {
+        items.push(`
+          <div class="deleg-log-entry">
+            <div class="deleg-log-top">
+              <span class="deleg-log-role"><span class="dot dot-failed"></span>ALERT</span>
+              <span class="deleg-pill deleg-pill-fail">WARN</span>
+            </div>
+            <div class="deleg-log-msg">${esc(a)}</div>
+          </div>
+        `);
+      }
+      for (const t of ticks) {
+        const seqStr = esc(String(t.seq ?? ""));
+        const activeNum = Number(t.active) || 0;
+        const tickMs = Number(t.tick_ms) || 0;
+        const winNum = Number(t.win) || 0;
+        items.push(`
+          <div class="deleg-log-entry">
+            <div class="deleg-log-top">
+              <span class="deleg-log-role"><span class="dot dot-completed"></span>WATCHDOG #${seqStr}</span>
+              <span class="deleg-log-time">${esc((t.time || "").slice(11, 19))}</span>
+            </div>
+            <div class="deleg-log-badges">
+              <span class="deleg-pill deleg-pill-info">${activeNum} active</span>
+              <span class="deleg-pill deleg-pill-ok">${tickMs} ms</span>
+              ${winNum ? `<span class="deleg-pill deleg-pill-info">${winNum} win</span>` : ""}
+            </div>
+          </div>
+        `);
+      }
+      els.delegRailList.innerHTML = items.length
+        ? items.join("")
+        : `<div class="kanban-empty">No technical logs yet</div>`;
+      return;
+    }
+
+    const tl = d.timeline || [];
+    const railKey = tl.length
+      ? `act-tl|${tl.length}|${tl.slice(0, 30).map((e) => `${e.time || ""}:${e.ticket || ""}:${e.type || ""}:${e.model || ""}:${(e.message || "").slice(0, 32)}`).join("|")}`
+      : `act-nodes|${nodes.slice(0, 14).map((n) => `${n.id}:${n.status}:${n.title || ""}`).join("|")}`;
+    if (state._renderKeys.delegRail === railKey) return;
+    state._renderKeys.delegRail = railKey;
+
+    if (tl.length) {
+      els.delegRailList.innerHTML = tl
+        .slice(0, 30)
+        .map((e) => {
+          const pillCls = e.type === "complete" ? "deleg-pill-ok" : e.type === "fail" ? "deleg-pill-fail" : "deleg-pill-info";
+          const col = roleDotColor(e.role || e.ticket);
+          return `
+            <div class="deleg-log-entry" data-ticket="${esc(e.ticket || "")}">
+              <div class="deleg-log-top">
+                <span class="deleg-log-role"><span class="dot" style="background:${col}"></span>${esc((e.role || e.ticket || "AGENT").toUpperCase())}</span>
+                <span class="deleg-log-time">${esc((e.time || "").slice(11, 19))}</span>
+              </div>
+              <div class="deleg-log-badges">
+                <span class="deleg-pill ${pillCls}">${esc(e.type)}</span>
+                ${e.model ? `<span class="deleg-pill deleg-pill-info">${esc(e.model)}</span>` : ""}
+              </div>
+              <div class="deleg-log-msg">${esc(e.message)}</div>
+            </div>
+          `;
+        })
+        .join("");
+      els.delegRailList.querySelectorAll(".deleg-log-entry[data-ticket]").forEach((el) => {
+        el.addEventListener("click", () => {
+          if (el.dataset.ticket) selectStageNode(el.dataset.ticket);
+        });
+      });
+    } else {
+      // Show live stage summary when no runs have logged yet
+      els.delegRailList.innerHTML = nodes.length
+        ? nodes
+            .slice(0, 14)
+            .map((n) => {
+              const col = roleDotColor(n.owner);
+              const pillCls = n.status === "completed" || n.status === "merged" ? "deleg-pill-ok" : n.status === "failed" ? "deleg-pill-fail" : "deleg-pill-info";
+              return `
+                <div class="deleg-log-entry" data-ticket="${esc(n.id)}">
+                  <div class="deleg-log-top">
+                    <span class="deleg-log-role"><span class="dot" style="background:${col}"></span>${esc(n.id)}</span>
+                    <span class="deleg-pill ${pillCls}">${esc(n.status)}</span>
+                  </div>
+                  <div class="deleg-log-msg">${esc(n.title)}</div>
+                </div>
+              `;
+            })
+            .join("")
+        : `<div class="kanban-empty">No open PR activity yet</div>`;
+      els.delegRailList.querySelectorAll(".deleg-log-entry[data-ticket]").forEach((el) => {
+        el.addEventListener("click", () => {
+          if (el.dataset.ticket) selectStageNode(el.dataset.ticket);
+        });
+      });
+    }
+  }
+
   function renderDelegationView(d) {
     if (!els.delegationView || state.pipelineViewMode !== "delegation") return;
     ensureOffice3D();
@@ -3454,96 +3942,7 @@
     }
 
     // Left Logs Rail (Activity | Technical)
-    if (els.delegRailList) {
-      if (state.delegRailTab === "technical") {
-        const alerts = d.alerts || [];
-        const ticks = (d.ticks || []).slice(-12).reverse();
-        const items = [];
-        for (const a of alerts.slice(0, 8)) {
-          items.push(`
-            <div class="deleg-log-entry">
-              <div class="deleg-log-top">
-                <span class="deleg-log-role"><span class="dot dot-failed"></span>ALERT</span>
-                <span class="deleg-pill deleg-pill-fail">WARN</span>
-              </div>
-              <div class="deleg-log-msg">${esc(a)}</div>
-            </div>
-          `);
-        }
-        for (const t of ticks) {
-          items.push(`
-            <div class="deleg-log-entry">
-              <div class="deleg-log-top">
-                <span class="deleg-log-role"><span class="dot dot-completed"></span>WATCHDOG #${t.seq}</span>
-                <span class="deleg-log-time">${esc((t.time || "").slice(11, 19))}</span>
-              </div>
-              <div class="deleg-log-badges">
-                <span class="deleg-pill deleg-pill-info">${t.active} active</span>
-                <span class="deleg-pill deleg-pill-ok">${t.tick_ms} ms</span>
-                ${t.win ? `<span class="deleg-pill deleg-pill-info">${t.win} win</span>` : ""}
-              </div>
-            </div>
-          `);
-        }
-        els.delegRailList.innerHTML = items.length
-          ? items.join("")
-          : `<div class="kanban-empty">No technical logs yet</div>`;
-      } else {
-        const tl = d.timeline || [];
-        if (tl.length) {
-          els.delegRailList.innerHTML = tl
-            .slice(0, 30)
-            .map((e) => {
-              const pillCls = e.type === "complete" ? "deleg-pill-ok" : e.type === "fail" ? "deleg-pill-fail" : "deleg-pill-info";
-              const col = roleDotColor(e.role || e.ticket);
-              return `
-                <div class="deleg-log-entry" data-ticket="${esc(e.ticket || "")}">
-                  <div class="deleg-log-top">
-                    <span class="deleg-log-role"><span class="dot" style="background:${col}"></span>${esc((e.role || e.ticket || "AGENT").toUpperCase())}</span>
-                    <span class="deleg-log-time">${esc((e.time || "").slice(11, 19))}</span>
-                  </div>
-                  <div class="deleg-log-badges">
-                    <span class="deleg-pill ${pillCls}">${esc(e.type)}</span>
-                    ${e.model ? `<span class="deleg-pill deleg-pill-info">${esc(e.model)}</span>` : ""}
-                  </div>
-                  <div class="deleg-log-msg">${esc(e.message)}</div>
-                </div>
-              `;
-            })
-            .join("");
-          els.delegRailList.querySelectorAll(".deleg-log-entry[data-ticket]").forEach((el) => {
-            el.addEventListener("click", () => {
-              if (el.dataset.ticket) selectStageNode(el.dataset.ticket);
-            });
-          });
-        } else {
-          // Show live stage summary when no runs have logged yet
-          els.delegRailList.innerHTML = nodes.length
-            ? nodes
-                .slice(0, 14)
-                .map((n) => {
-                  const col = roleDotColor(n.owner);
-                  const pillCls = n.status === "completed" || n.status === "merged" ? "deleg-pill-ok" : n.status === "failed" ? "deleg-pill-fail" : "deleg-pill-info";
-                  return `
-                    <div class="deleg-log-entry" data-ticket="${esc(n.id)}">
-                      <div class="deleg-log-top">
-                        <span class="deleg-log-role"><span class="dot" style="background:${col}"></span>${esc(n.id)}</span>
-                        <span class="deleg-pill ${pillCls}">${esc(n.status)}</span>
-                      </div>
-                      <div class="deleg-log-msg">${esc(n.title)}</div>
-                    </div>
-                  `;
-                })
-                .join("")
-            : `<div class="kanban-empty">No open PR activity yet</div>`;
-          els.delegRailList.querySelectorAll(".deleg-log-entry[data-ticket]").forEach((el) => {
-            el.addEventListener("click", () => {
-              if (el.dataset.ticket) selectStageNode(el.dataset.ticket);
-            });
-          });
-        }
-      }
-    }
+    renderDelegationRail(d);
 
     // Option #10: Floating Frosted-Glass Bottom Command HUD
     if (els.glassHud && els.glassHudBody) {
@@ -3558,11 +3957,53 @@
         });
       }
 
+      const ver = d.project && d.project.version ? d.project.version : "";
+      const activePr = (state.githubPrs || []).find((p) => p.version === ver) || null;
       const targetNode = pickHudTargetNode(nodes);
+      const hudNodesSig = nodes
+        .map((n) => {
+          const lastExit = n.runs && n.runs.length ? n.runs[n.runs.length - 1].exit_code : "";
+          const subsSig = (n.substeps || n.stage_details?.substeps || []).map((s) => `${s.id}:${s.status}:${s.detail || ""}`).join(",");
+          const roleSel = state.glassHudTab === "models" && n.role_key ? resolveRoleSelection(activePr, n.role_key) : null;
+          const crStage = n.cold_review_stage;
+          const crSel = state.glassHudTab === "models" && crStage ? resolveRoleSelection(activePr, crStage.role_key || "architect-cold-review") : null;
+          return [
+            n.id,
+            n.status,
+            n.title,
+            n.owner,
+            n.merged_with_warning ? 1 : 0,
+            n.exit_reason || "",
+            lastExit ?? "",
+            n.block_reason || "",
+            (n.live && n.live.pattern_alerts && n.live.pattern_alerts.length) || 0,
+            subsSig,
+            STAGE_AUTO_START_INFO[n.id] ? `${isStageAutoStartEnabled(n.id) ? 1 : 0}:${state.autoStartBusy.has(n.id) ? 1 : 0}` : "",
+            REMEDIATION_PASS_STAGES[n.id] ? `${getStageRemediationPasses(n.id)}:${state.remediationPassesBusy.has(n.id) ? 1 : 0}` : "",
+            state.stageBusy.has(stageBusyKey(n.id, ver)) ? 1 : 0,
+            roleSel ? `${roleSel.provider}/${roleSel.model}/${roleSel.thinking}/${roleSel.source}` : "",
+            crStage ? `${crStage.status || ""}:${crSel ? `${crSel.provider}/${crSel.model}/${crSel.thinking}/${crSel.source}` : ""}` : "",
+          ].join(":");
+        })
+        .join("|");
+      const targetRoleSel = targetNode && targetNode.role_key ? resolveRoleSelection(activePr, targetNode.role_key) : null;
+      const hudKey = [
+        state.glassHudTab,
+        state.glassHudCollapsed ? 1 : 0,
+        state.glassHudHidden ? 1 : 0,
+        state.selectedId || "",
+        ver,
+        d.pipeline && d.pipeline.has_pipeline_runner ? 1 : 0,
+        state._catalogRev,
+        targetNode ? `${targetNode.id}:${targetNode.status}:${targetRoleSel ? `${targetRoleSel.provider}/${targetRoleSel.model}/${targetRoleSel.thinking}` : ""}` : "",
+        hudNodesSig,
+      ].join("#");
+      if (state._renderKeys.glassHud === hudKey) return;
+      state._renderKeys.glassHud = hudKey;
+
       if (els.glassHudModelLabel) {
         if (targetNode) {
-          const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;
-          const eff = targetNode.role_key ? resolveRoleSelection(activePr, targetNode.role_key) : targetNode;
+          const eff = targetRoleSel || targetNode;
           const ml = formatModelLabel(eff.model || targetNode.model, eff.thinking || targetNode.thinking, eff.provider || targetNode.provider);
           els.glassHudModelLabel.textContent = ml ? `Model (${targetNode.id}): ${ml}` : `Model: ${targetNode.id}`;
         } else {
@@ -3575,7 +4016,6 @@
       }
 
       const indexMap = new Map(nodes.map((n, i) => [n.id, i]));
-      const ver = d.project && d.project.version ? d.project.version : "";
       const prevHudScroll = els.glassHudBody.scrollTop;
 
       if (!nodes.length) {
@@ -3664,17 +4104,42 @@
         ? "Drag to orbit 3D office · Click any agent or floating HUD row to inspect & control"
         : "Hover a card to trace lines (cyan = upstream · amber = downstream) · Click to inspect";
     }
+    syncOffice3DPlayback();
     if (state.data) {
       if (isDeleg) {
         renderDelegationView(state.data);
-        if (state.office3d) setTimeout(() => state.office3d.resize(), 40);
+        if (state.office3d && typeof state.office3d.resize === "function") {
+          setTimeout(() => {
+            if (state.office3d && typeof state.office3d.resize === "function") state.office3d.resize();
+          }, 40);
+        }
       } else {
-        renderDAG(state.data);
+        renderDAG(state.data, { force: true });
       }
     }
   }
 
-  function renderAll() {
+  function renderSummaryPills(d) {
+    if (!els.summaryPills) return;
+    const s = (d && d.summary) || {};
+    const running = Number(s.running) || 0;
+    const completed = Number(s.completed) || 0;
+    const total = Number(s.total) || 0;
+    const ready = Number(s.ready) || 0;
+    const nextWave = Number(s.next_wave) || 0;
+    const failed = Number(s.failed) || 0;
+    const key = `${running}|${completed}|${total}|${ready}|${nextWave}|${failed}`;
+    if (state._renderKeys.summary === key) return;
+    state._renderKeys.summary = key;
+    els.summaryPills.innerHTML = `
+      <span class="stat-pill running">${running} Running</span>
+      <span class="stat-pill completed">${completed} / ${total} Done</span>
+      <span class="stat-pill">${ready} Ready${nextWave ? ` (${nextWave} Wave)` : ""}</span>
+      ${failed ? `<span class="stat-pill failed">${failed} Failed</span>` : ""}
+    `;
+  }
+
+  function renderAll({ background = false } = {}) {
     const d = state.data;
     if (!d) return;
 
@@ -3771,13 +4236,7 @@
     }
 
     // Summary pills
-    const s = d.summary || {};
-    els.summaryPills.innerHTML = `
-      <span class="stat-pill running">${s.running || 0} Running</span>
-      <span class="stat-pill completed">${s.completed || 0} / ${s.total || 0} Done</span>
-      <span class="stat-pill">${s.ready || 0} Ready${s.next_wave ? ` (${s.next_wave} Wave)` : ""}</span>
-      ${s.failed ? `<span class="stat-pill failed">${s.failed} Failed</span>` : ""}
-    `;
+    renderSummaryPills(d);
 
     // Hub strip: Watchdog
     const verLabel = wdh.version ? `v${wdh.version} ` : "";
@@ -3856,14 +4315,87 @@
     if (state.overseerOpen && !isUserEditingSelect(els.overseerDrawerBody)) renderOverseerDrawer(d);
     if (state.activityOpen) fetchActivitySummary({ background: true });
     if (!isUserEditingSelect(els.delegationView)) renderDelegationView(d);
-    if (!isUserEditingSelect(els.dagCanvas)) renderDAG(d);
+    const needInitialDagHydrate = !background && !state._dagBootHydrated;
+    if (!isUserEditingSelect(els.dagColumns)) {
+      renderDAG(d, { force: needInitialDagHydrate });
+      if (needInitialDagHydrate) state._dagBootHydrated = true;
+    }
     if (!isUserEditingSelect(els.inspector)) renderInspector(d);
-    renderBottomTabs(d);
+    const needInitialBottomHydrate = !background && !state._bottomBootHydrated;
+    renderBottomTabs(d, { forceAll: needInitialBottomHydrate });
+    if (needInitialBottomHydrate) state._bottomBootHydrated = true;
     updateClock();
   }
 
-  function renderDAG(d) {
+  function renderDAG(d, { force = false } = {}) {
+    if (state.pipelineViewMode !== "dag" && !force) return;
     const allNodes = d.nodes || [];
+    const ver = (d.project && d.project.version) || "";
+    const activePr = (state.githubPrs || []).find((p) => p.version === ver) || null;
+    const dagKey = [
+      (d.project && d.project.id) || "",
+      ver,
+      (d.project && d.project.version_source) || "",
+      d.pipeline && d.pipeline.has_pipeline_runner ? 1 : 0,
+      state.selectedId || "",
+      state._catalogRev,
+      (d.edges || []).map((e) => `${e.from}>${e.to}:${e.active ? 1 : 0}:${e.done ? 1 : 0}`).join(","),
+      allNodes
+        .map((n) => {
+          const lr = n.runs && n.runs.length ? n.runs[n.runs.length - 1] : null;
+          const lv = n.live;
+          const gt = n.git || {};
+          const roleSel = n.role_key ? resolveRoleSelection(activePr, n.role_key) : null;
+          const cr = n.cold_review_stage;
+          const crSel = cr ? resolveRoleSelection(activePr, cr.role_key || "architect-cold-review") : null;
+          return [
+            n.id,
+            n.status,
+            n.kind,
+            n.title,
+            n.owner,
+            n.group_index ?? 99,
+            n.group_name || "",
+            n.parallel ? 1 : 0,
+            n.attached_to || "",
+            n.parent_id || "",
+            n.next_wave ? 1 : 0,
+            n.hardware_flag || "",
+            n.needs_hardware ? 1 : 0,
+            n.merged_with_warning ? 1 : 0,
+            n.exit_reason || "",
+            n.stopped_by_user ? 1 : 0,
+            n.block_reason || "",
+            n.model || "",
+            n.thinking || "",
+            (n.runs && n.runs.length) || 0,
+            lr ? `${lr.exit_code ?? ""}:${lr.duration_sec ?? ""}` : "",
+            lv ? `${lv.elapsed_sec ?? ""}:${lv.idle_sec ?? ""}:${lv.fs_idle_sec ?? ""}:${lv.attempt ?? ""}:${lv.bridge_rescues ?? 0}:${(lv.pattern_alerts && lv.pattern_alerts.length) || 0}` : "",
+            `${gt.dirty_count ?? ""}:${gt.dirty_known === false ? 0 : 1}:${gt.ahead_count ?? ""}:${gt.commits && gt.commits[0] ? gt.commits[0].sha : ""}`,
+            (n.substeps || []).map((s) => `${s.id}:${s.status}:${s.detail || ""}`).join(","),
+            STAGE_AUTO_START_INFO[n.id] ? `${isStageAutoStartEnabled(n.id) ? 1 : 0}:${state.autoStartBusy.has(n.id) ? 1 : 0}` : "",
+            REMEDIATION_PASS_STAGES[n.id] ? `${getStageRemediationPasses(n.id)}:${state.remediationPassesBusy.has(n.id) ? 1 : 0}` : "",
+            state.stageBusy.has(stageBusyKey(n.id, ver)) ? 1 : 0,
+            roleSel ? `${roleSel.provider}/${roleSel.model}/${roleSel.thinking}/${roleSel.source}` : "",
+            cr ? `${cr.status || ""}:${crSel ? `${crSel.provider}/${crSel.model}/${crSel.thinking}/${crSel.source}` : ""}` : "",
+          ].join(":");
+        })
+        .join("|"),
+    ].join("#");
+
+    if (!force && state._renderKeys.dag === dagKey) {
+      syncDagCardFocus(d);
+      if (state.pipelineViewMode === "dag") {
+        if (els.dagEdges && !els.dagEdges.querySelector(".dag-edge")) {
+          requestAnimationFrame(() => drawEdges(d));
+        } else {
+          updateDagEdgeFocus(d);
+        }
+      }
+      return;
+    }
+    state._renderKeys.dag = dagKey;
+
     const nodeIdSet = new Set(allNodes.map((n) => n.id));
     const attachedByParent = new Map();
     const topLevelNodes = [];
@@ -3900,6 +4432,7 @@
           : `No tasks or technical spec detected for <strong>${esc(d.project.name)}</strong> (${esc(d.project.version)}).`;
       els.dagColumns.innerHTML = `<div class="empty-state" style="padding:32px;">${emptyMsg}</div>`;
       els.dagEdges.innerHTML = "";
+      state._dagBusGeom = [];
       return;
     }
 
@@ -3940,23 +4473,25 @@
         if (state.hoveredId === card.dataset.id) return;
         state.hoveredId = card.dataset.id;
         syncDagCardFocus(d);
-        drawEdges(d);
+        updateDagEdgeFocus(d);
       });
       card.addEventListener("mouseleave", () => {
         if (state.hoveredId !== card.dataset.id) return;
         state.hoveredId = null;
         syncDagCardFocus(d);
-        drawEdges(d);
+        updateDagEdgeFocus(d);
       });
     });
 
-    bindModelSelectContainer(els.dagColumns, d.project && d.project.version ? d.project.version : "");
+    bindModelSelectContainer(els.dagColumns, ver);
     bindStageActionButtons(els.dagColumns);
     bindStageAutoStartToggles(els.dagColumns);
     bindStageRemediationControls(els.dagColumns);
 
     syncDagCardFocus(d);
-    requestAnimationFrame(() => drawEdges(d));
+    if (state.pipelineViewMode === "dag") {
+      requestAnimationFrame(() => drawEdges(d));
+    }
   }
 
   function syncDagCardFocus(d) {
@@ -4094,16 +4629,19 @@
 
     let footerHtml = "";
     if (n.status === "running" && live) {
-      const maxWall = (act && act.max_wall_sec) || 7200;
-      const stallSec = (act && act.stall_sec) || 0;
-      const pct = Math.min(100, Math.round(((live.elapsed_sec || 0) / maxWall) * 100));
+      const maxWall = Math.max(1, Number((act && act.max_wall_sec) || 7200));
+      const stallSec = Number((act && act.stall_sec) || 0);
+      const pct = Math.max(0, Math.min(100, Math.round(((Number(live.elapsed_sec) || 0) / maxWall) * 100)));
       const count = n.git?.dirty_count;
       const dirty = !Number.isInteger(count) || n.git?.dirty_known === false
         ? `<span>Git status unknown</span>`
-        : count === 0 ? `<span>clean</span>` : `<span class="dirty-tag">${count} edited</span>`;
-      const attemptNum = live.attempt ?? (act && act.attempt) ?? 1;
-      const rescues = live.bridge_rescues ? ` • ${live.bridge_rescues}r` : "";
-      const idleWarn = stallSec > 0 && (live.idle_sec || 0) >= stallSec * 0.7 ? "⚠ " : "";
+        : count === 0 ? `<span>clean</span>` : `<span class="dirty-tag">${Number(count)} edited</span>`;
+      const attemptNum = Number(live.attempt ?? (act && act.attempt) ?? 1) || 1;
+      const rescuesCount = Number(live.bridge_rescues) || 0;
+      const rescues = rescuesCount ? ` • ${rescuesCount}r` : "";
+      const idleSec = Number(live.idle_sec) || 0;
+      const fsIdleSec = Number(live.fs_idle_sec) || 0;
+      const idleWarn = stallSec > 0 && idleSec >= stallSec * 0.7 ? "⚠ " : "";
       footerHtml = `
         <div class="live-bar-wrap"><div class="live-bar" style="width:${pct}%"></div></div>
         <div class="footer-row">
@@ -4111,7 +4649,7 @@
           ${dirty}
         </div>
         <div class="footer-row">
-          <span>${idleWarn}idle ${live.idle_sec ?? 0}s • fs ${live.fs_idle_sec ?? 0}s${rescues}</span>
+          <span>${idleWarn}idle ${idleSec}s • fs ${fsIdleSec}s${rescues}</span>
           <span>try ${attemptNum}</span>
         </div>
       `;
@@ -4141,10 +4679,12 @@
             : n.exit_reason
               ? ` • ${n.exit_reason}`
               : "";
-      const unmergedCnt = n.git && n.git.ahead_count > 0 ? ` • ${n.git.ahead_count} unmerged` : "";
+      const aheadCnt = Number(n.git && n.git.ahead_count) || 0;
+      const unmergedCnt = aheadCnt > 0 ? ` • ${aheadCnt} unmerged` : "";
+      const exitCodeText = esc(String(lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"));
       footerHtml = `
         <div class="footer-row">
-          <span style="color:var(--failed)">Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}${esc(failReason)}</span>
+          <span style="color:var(--failed)">Exit ${exitCodeText}${esc(failReason)}</span>
           <span>${n.runs.length} attempt${n.runs.length === 1 ? "" : "s"}${unmergedCnt}</span>
         </div>
       `;
@@ -4189,15 +4729,101 @@
     `;
   }
 
+  function updateDagEdgeFocus(d) {
+    const svg = els.dagEdges;
+    if (!svg || state.pipelineViewMode !== "dag") return;
+    const focusId = state.hoveredId || state.selectedId || null;
+    const busGeoms = state._dagBusGeom || [];
+
+    const setMarker = (el, cls) => {
+      const baseMarker = el.dataset && el.dataset.baseMarker;
+      if (!baseMarker) return;
+      if (cls === "focus-up") el.setAttribute("marker-end", "url(#dag-arrow-up)");
+      else if (cls === "focus-down") el.setAttribute("marker-end", "url(#dag-arrow-down)");
+      else if (cls === "dim") el.setAttribute("marker-end", "url(#dag-arrow-dim)");
+      else el.setAttribute("marker-end", baseMarker);
+    };
+
+    const items = svg.querySelectorAll(".dag-edge, .dag-bus-dot");
+    for (const el of items) {
+      el.classList.remove("focus-up", "focus-down", "dim");
+      const busKind = el.dataset && el.dataset.bus;
+      const busIdxStr = el.dataset && el.dataset.busIdx;
+      const busRole = el.dataset && el.dataset.busRole;
+
+      if (busKind === "spine") {
+        if (focusId) el.classList.add("dim");
+        continue;
+      }
+      if (busKind === "spine-focus") {
+        const geom = busGeoms[Number(busIdxStr)];
+        if (focusId && geom && geom.sources.includes(focusId)) {
+          const hiMin = Math.min(geom.srcY[focusId], geom.minTgtY);
+          const hiMax = Math.max(geom.srcY[focusId], geom.maxTgtY);
+          el.setAttribute("d", `M ${geom.xBus} ${hiMin} L ${geom.xBus} ${hiMax}`);
+          el.style.display = "";
+          el.setAttribute("style", "");
+          el.classList.add("focus-down");
+        } else if (focusId && geom && geom.targets.includes(focusId)) {
+          const hiMin = Math.min(geom.minSrcY, geom.tgtY[focusId]);
+          const hiMax = Math.max(geom.maxSrcY, geom.tgtY[focusId]);
+          el.setAttribute("d", `M ${geom.xBus} ${hiMin} L ${geom.xBus} ${hiMax}`);
+          el.style.display = "";
+          el.setAttribute("style", "");
+          el.classList.add("focus-up");
+        } else {
+          el.style.display = "none";
+          el.setAttribute("style", "display:none");
+        }
+        continue;
+      }
+      if (busRole === "in" || busRole === "out") {
+        const geom = busGeoms[Number(busIdxStr)];
+        const srcFocused = Boolean(focusId && geom && geom.sources.includes(focusId));
+        const tgtFocused = Boolean(focusId && geom && geom.targets.includes(focusId));
+        let applied = "";
+        if (busRole === "in") {
+          const fromId = el.dataset.from;
+          if (srcFocused) applied = fromId === focusId ? "focus-down" : "dim";
+          else if (tgtFocused) applied = "focus-up";
+          else if (focusId) applied = "dim";
+        } else {
+          const toId = el.dataset.to;
+          if (srcFocused) applied = "focus-down";
+          else if (tgtFocused) applied = toId === focusId ? "focus-up" : "dim";
+          else if (focusId) applied = "dim";
+        }
+        if (applied) el.classList.add(applied);
+        setMarker(el, applied);
+        continue;
+      }
+
+      // Regular edge path tagged with data-from / data-to
+      let applied = "";
+      if (focusId) {
+        if (el.dataset.to === focusId) applied = "focus-up";
+        else if (el.dataset.from === focusId) applied = "focus-down";
+        else applied = "dim";
+      }
+      if (applied) el.classList.add(applied);
+      setMarker(el, applied);
+    }
+
+    syncMockInnerHtmlIfNeeded(svg);
+  }
+
   function drawEdges(d) {
+    if (state.pipelineViewMode !== "dag") return;
     if (window.innerWidth <= 768) {
       els.dagEdges.innerHTML = "";
+      state._dagBusGeom = [];
       return;
     }
+
+    // Batch ALL DOM geometry reads BEFORE any DOM attribute/innerHTML writes (avoids forced synchronous reflow)
     const stageRect = els.dagStage.getBoundingClientRect();
-    const svg = els.dagEdges;
-    svg.setAttribute("width", String(els.dagStage.scrollWidth));
-    svg.setAttribute("height", String(els.dagStage.scrollHeight));
+    const stageWidth = els.dagStage.scrollWidth;
+    const stageHeight = els.dagStage.scrollHeight;
 
     const f = (n) => (Number.isFinite(n) ? Number(n.toFixed(1)) : 0);
 
@@ -4240,7 +4866,10 @@
       });
     });
 
-    const focusId = state.hoveredId || state.selectedId || null;
+    // DOM write phase begins here
+    const svg = els.dagEdges;
+    svg.setAttribute("width", String(stageWidth));
+    svg.setAttribute("height", String(stageHeight));
 
     const defs = `
       <defs>
@@ -4265,27 +4894,15 @@
       </defs>
     `;
 
-    const arrowFor = (classes) => {
-      if (classes.includes("focus-up")) return "url(#dag-arrow-up)";
-      if (classes.includes("focus-down")) return "url(#dag-arrow-down)";
-      if (classes.includes("dim")) return "url(#dag-arrow-dim)";
+    const baseArrowFor = (classes) => {
       if (classes.includes("active")) return "url(#dag-arrow-active)";
       if (classes.includes("done")) return "url(#dag-arrow-done)";
       return "url(#dag-arrow-default)";
     };
 
-    const layerDim = [];
     const layerBase = [];
-    const layerFocus = [];
-    const pushSvg = (classes, markup) => {
-      if (classes.includes("focus-up") || classes.includes("focus-down") || classes.includes("highlight")) {
-        layerFocus.push(markup);
-      } else if (classes.includes("dim")) {
-        layerDim.push(markup);
-      } else {
-        layerBase.push(markup);
-      }
-    };
+    const layerOverlay = [];
+    const busGeoms = [];
 
     const roundedElbowPath = (x1, y1, xMid, x2, y2, r = 11) => {
       if (Math.abs(y2 - y1) < 1.5) {
@@ -4362,16 +4979,11 @@
       const classes = ["dag-edge", ...extra];
       if (e.active) classes.push("active");
       else if (e.done) classes.push("done");
-      if (focusId) {
-        if (e.to === focusId) classes.push("focus-up");
-        else if (e.from === focusId) classes.push("focus-down");
-        else classes.push("dim");
-      }
       return classes;
     };
 
     // 1. Adjacent-column edges: detect complete bipartite barrier bundles (Sync Bus) first
-    for (const [colOrd, gutterEdges] of adjacentByGutter.entries()) {
+    for (const [, gutterEdges] of adjacentByGutter.entries()) {
       const edgeLookup = new Map();
       const srcToTargets = new Map();
       for (const e of gutterEdges) {
@@ -4421,6 +5033,23 @@
         const minTgtY = Math.min(...tgtBoxes.map((b) => b.cy));
         const maxTgtY = Math.max(...tgtBoxes.map((b) => b.cy));
 
+        const globalBusIdx = busGeoms.length;
+        const srcY = {};
+        for (const sb of srcBoxes) srcY[sb.id] = f(sb.cy);
+        const tgtY = {};
+        for (const tb of tgtBoxes) tgtY[tb.id] = f(tb.cy);
+        busGeoms.push({
+          xBus: f(xBus),
+          sources: bundle.sources,
+          targets: bundle.targets,
+          srcY,
+          tgtY,
+          minSrcY: f(minSrcY),
+          maxSrcY: f(maxSrcY),
+          minTgtY: f(minTgtY),
+          maxTgtY: f(maxTgtY),
+        });
+
         const bundleEdges = [];
         for (const s of bundle.sources) {
           for (const t of bundle.targets) bundleEdges.push(edgeLookup.get(`${s}->${t}`));
@@ -4428,34 +5057,18 @@
         const anyActive = bundleEdges.some((e) => e && e.active);
         const allDone = bundleEdges.length > 0 && bundleEdges.every((e) => e && e.done);
 
-        const srcFocused = Boolean(focusId && bundle.sources.includes(focusId));
-        const tgtFocused = Boolean(focusId && bundle.targets.includes(focusId));
-        const unrelatedFocus = Boolean(focusId && !srcFocused && !tgtFocused);
-
         // Base spine
         const spineClasses = ["dag-edge", "bus-spine"];
         if (anyActive) spineClasses.push("active");
         else if (allDone) spineClasses.push("done");
-        if (focusId) spineClasses.push("dim");
-        pushSvg(
-          spineClasses,
-          `<path class="${spineClasses.join(" ")}" data-bus="spine" d="M ${f(xBus)} ${f(minAllY)} L ${f(xBus)} ${f(maxAllY)}" />`
+        layerBase.push(
+          `<path class="${spineClasses.join(" ")}" data-bus="spine" data-bus-idx="${globalBusIdx}" d="M ${f(xBus)} ${f(minAllY)} L ${f(xBus)} ${f(maxAllY)}" />`
         );
 
-        // Highlighted overlay spine span for focused node inside this barrier
-        if (srcFocused) {
-          const fb = posMap.get(focusId);
-          const hiMin = Math.min(fb.cy, minTgtY);
-          const hiMax = Math.max(fb.cy, maxTgtY);
-          const hiCls = ["dag-edge", "bus-spine", "focus-down"];
-          pushSvg(hiCls, `<path class="${hiCls.join(" ")}" data-bus="spine-focus" d="M ${f(xBus)} ${f(hiMin)} L ${f(xBus)} ${f(hiMax)}" />`);
-        } else if (tgtFocused) {
-          const fb = posMap.get(focusId);
-          const hiMin = Math.min(minSrcY, fb.cy);
-          const hiMax = Math.max(maxSrcY, fb.cy);
-          const hiCls = ["dag-edge", "bus-spine", "focus-up"];
-          pushSvg(hiCls, `<path class="${hiCls.join(" ")}" data-bus="spine-focus" d="M ${f(xBus)} ${f(hiMin)} L ${f(xBus)} ${f(hiMax)}" />`);
-        }
+        // Pre-allocated focus spine toggled purely in-place by updateDagEdgeFocus()
+        layerOverlay.push(
+          `<path class="dag-edge bus-spine" data-bus="spine-focus" data-bus-idx="${globalBusIdx}" style="display:none" d="M ${f(xBus)} ${f(minAllY)} L ${f(xBus)} ${f(maxAllY)}" />`
+        );
 
         // Source trunks entering the vertical sync bus
         for (const sb of srcBoxes) {
@@ -4465,19 +5078,13 @@
           const cls = ["dag-edge", "bus-in"];
           if (sActive) cls.push("active");
           else if (sDone) cls.push("done");
-          if (srcFocused) {
-            cls.push(sb.id === focusId ? "focus-down" : "dim");
-          } else if (tgtFocused) {
-            cls.push("focus-up");
-          } else if (unrelatedFocus) {
-            cls.push("dim");
-          }
-          pushSvg(
-            cls,
-            `<path class="${cls.join(" ")}" data-from="${esc(sb.id)}" d="M ${f(sb.right)} ${f(sb.cy)} L ${f(xBus)} ${f(sb.cy)}" />`
+          layerBase.push(
+            `<path class="${cls.join(" ")}" data-from="${esc(sb.id)}" data-bus-idx="${globalBusIdx}" data-bus-role="in" d="M ${f(sb.right)} ${f(sb.cy)} L ${f(xBus)} ${f(sb.cy)}" />`
           );
           const dotCls = ["dag-bus-dot", ...cls.filter((c) => c !== "dag-edge" && c !== "bus-in")];
-          pushSvg(cls, `<circle class="${dotCls.join(" ")}" cx="${f(xBus)}" cy="${f(sb.cy)}" r="2.8" />`);
+          layerBase.push(
+            `<circle class="${dotCls.join(" ")}" data-from="${esc(sb.id)}" data-bus-idx="${globalBusIdx}" data-bus-role="in" cx="${f(xBus)}" cy="${f(sb.cy)}" r="2.8" />`
+          );
         }
 
         // Target branches exiting the vertical sync bus with directional arrowheads
@@ -4488,19 +5095,14 @@
           const cls = ["dag-edge", "bus-out"];
           if (tActive) cls.push("active");
           else if (tDone) cls.push("done");
-          if (srcFocused) {
-            cls.push("focus-down");
-          } else if (tgtFocused) {
-            cls.push(tb.id === focusId ? "focus-up" : "dim");
-          } else if (unrelatedFocus) {
-            cls.push("dim");
-          }
-          pushSvg(
-            cls,
-            `<path class="${cls.join(" ")}" data-to="${esc(tb.id)}" marker-end="${arrowFor(cls)}" d="M ${f(xBus)} ${f(tb.cy)} L ${f(tb.left - 2)} ${f(tb.cy)}" />`
+          const baseArrow = baseArrowFor(cls);
+          layerBase.push(
+            `<path class="${cls.join(" ")}" data-to="${esc(tb.id)}" data-bus-idx="${globalBusIdx}" data-bus-role="out" data-base-marker="${baseArrow}" marker-end="${baseArrow}" d="M ${f(xBus)} ${f(tb.cy)} L ${f(tb.left - 2)} ${f(tb.cy)}" />`
           );
           const dotCls = ["dag-bus-dot", ...cls.filter((c) => c !== "dag-edge" && c !== "bus-out")];
-          pushSvg(cls, `<circle class="${dotCls.join(" ")}" cx="${f(xBus)}" cy="${f(tb.cy)}" r="2.8" />`);
+          layerBase.push(
+            `<circle class="${dotCls.join(" ")}" data-to="${esc(tb.id)}" data-bus-idx="${globalBusIdx}" data-bus-role="out" cx="${f(xBus)}" cy="${f(tb.cy)}" r="2.8" />`
+          );
         }
       });
 
@@ -4565,10 +5167,10 @@
             xMid = a.right + span * t;
           }
           const classes = baseEdgeClasses(e);
+          const baseArrow = baseArrowFor(classes);
           const dAttr = roundedElbowPath(a.right, y1, xMid, b.left - 2, y2, 11);
-          pushSvg(
-            classes,
-            `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" marker-end="${arrowFor(classes)}" d="${dAttr}" />`
+          layerBase.push(
+            `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" data-base-marker="${baseArrow}" marker-end="${baseArrow}" d="${dAttr}" />`
           );
         }
       }
@@ -4580,6 +5182,7 @@
       const a = posMap.get(e.from);
       const b = posMap.get(e.to);
       const classes = baseEdgeClasses(e);
+      const baseArrow = baseArrowFor(classes);
       let dAttr;
       if (b.rowIdx === a.rowIdx + 1) {
         dAttr = `M ${f(a.cx)} ${f(a.bottom)} L ${f(b.cx)} ${f(b.top - 2)}`;
@@ -4597,9 +5200,8 @@
           9
         );
       }
-      pushSvg(
-        classes,
-        `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" marker-end="${arrowFor(classes)}" d="${dAttr}" />`
+      layerBase.push(
+        `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" data-base-marker="${baseArrow}" marker-end="${baseArrow}" d="${dAttr}" />`
       );
     }
 
@@ -4608,6 +5210,7 @@
       const a = posMap.get(e.from);
       const b = posMap.get(e.to);
       const classes = baseEdgeClasses(e, ["skip-edge"]);
+      const baseArrow = baseArrowFor(classes);
       const xExit = a.right + 16 + (idx % 3) * 7;
       const xEnter = b.left - 18 - (idx % 3) * 7;
       const yLane = -6 - (idx % 3) * 8;
@@ -4622,13 +5225,14 @@
         ],
         10
       );
-      pushSvg(
-        classes,
-        `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" marker-end="${arrowFor(classes)}" d="${dAttr}" />`
+      layerBase.push(
+        `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" data-base-marker="${baseArrow}" marker-end="${baseArrow}" d="${dAttr}" />`
       );
     });
 
-    svg.innerHTML = defs + layerDim.join("") + layerBase.join("") + layerFocus.join("");
+    state._dagBusGeom = busGeoms;
+    svg.innerHTML = defs + layerBase.join("") + layerOverlay.join("");
+    updateDagEdgeFocus(d);
   }
 
   function renderInspector(d) {
@@ -4638,9 +5242,120 @@
       state.selectedId = null;
       state.selectedLogFile = null;
       state.selectedBriefFile = null;
+      state._renderKeys.inspector = "";
       if (els.inspector) els.inspector.classList.add("collapsed");
       return;
     }
+
+    const live = n.live;
+    const act = n.active_meta;
+    const git = n.git || {};
+    const ver = (d.project && d.project.version) || "";
+    const activePr = (state.githubPrs || []).find((p) => p.version === ver) || null;
+    const roleSel = n.role_key ? resolveRoleSelection(activePr, n.role_key) : null;
+    const crStage = n.cold_review_stage;
+    const crSel = crStage ? resolveRoleSelection(activePr, crStage.role_key || "architect-cold-review") : null;
+    const hasRuns = Boolean(n.runs && n.runs.length);
+    const hasBrief = Boolean(n.brief_rel_path);
+    const showBrief = state.inspDocMode === "brief" && hasBrief;
+    const activeRel = state.selectedLogFile || (hasRuns ? n.runs[n.runs.length - 1].rel_path : "");
+    const resets = d.reset_history || [];
+    const inspStructKey = [
+      (d.project && d.project.id) || "",
+      ver,
+      n.id,
+      n.status,
+      n.title,
+      n.owner,
+      n.model || "",
+      n.thinking || "",
+      n.provider || "",
+      n.group_name || "",
+      n.branch || "",
+      n.runtime || "",
+      n.hardware_flag || "",
+      n.needs_hardware ? 1 : 0,
+      n.brief_rel_path || "",
+      n.brief_bytes ?? "",
+      n.mirror_dir || "",
+      n.merged_with_warning ? 1 : 0,
+      n.exit_reason || "",
+      n.merge_commit ? n.merge_commit.sha || "" : "",
+      n.parent_id || "",
+      n.downstream_owner || "",
+      n.scope || "",
+      (n.checks || []).join(","),
+      (n.owns || []).join(","),
+      (n.shared_edits || []).join(","),
+      live ? `1:${(live.pattern_alerts || []).join(",")}` : "0",
+      git.worktree_status || "",
+      git.exists ? 1 : 0,
+      git.dirty_known === false ? 0 : 1,
+      git.dirty_count ?? "",
+      (git.changes || []).map((c) => `${c.status}:${c.path}`).join(","),
+      git.history_known === false ? 0 : 1,
+      git.ahead_count ?? "",
+      (git.commits || []).slice(0, 4).map((c) => `${c.sha}:${c.subject}`).join(","),
+      (n.runs || []).map((r) => `${r.run_id}:${r.rel_path}:${r.exit_code ?? ""}:${r.is_live ? 1 : 0}:${r.output_truncated ? 1 : 0}:${r.duration_sec ?? ""}`).join(","),
+      (n.substeps || []).map((s) => `${s.id}:${s.status}:${s.detail || ""}`).join(","),
+      n.architect_details ? JSON.stringify(n.architect_details) : "",
+      n.stage_details ? JSON.stringify(n.stage_details) : "",
+      crStage ? `${crStage.id || ""}:${crStage.status || ""}:${crSel ? `${crSel.provider}/${crSel.model}/${crSel.thinking}/${crSel.source}` : ""}` : "",
+      roleSel ? `${roleSel.provider}/${roleSel.model}/${roleSel.thinking}/${roleSel.source}` : "",
+      STAGE_AUTO_START_INFO[n.id] ? `${isStageAutoStartEnabled(n.id) ? 1 : 0}:${state.autoStartBusy.has(n.id) ? 1 : 0}` : "",
+      REMEDIATION_PASS_STAGES[n.id] ? `${getStageRemediationPasses(n.id)}:${state.remediationPassesBusy.has(n.id) ? 1 : 0}` : "",
+      state.stageBusy.has(stageBusyKey(n.id, ver)) ? 1 : 0,
+      d.pipeline && d.pipeline.has_pipeline_runner ? 1 : 0,
+      resets.length,
+      d.historical_merges ? Object.keys(d.historical_merges).length : 0,
+      state.inspDocMode,
+      activeRel,
+      state._catalogRev,
+    ].join("#");
+
+    const procSummary =
+      live && (live.harness_count != null || live.desc_count != null)
+        ? `${Number(live.harness_count ?? 0)} harness / ${Number(live.desc_count ?? 0)} desc`
+        : "--";
+    const winRescues = live
+      ? `${Number(live.win_scope_workers ?? 0)} ext • ${Number(live.bridge_rescues ?? 0)} rescue${Number(live.bridge_rescues ?? 0) === 1 ? "" : "s"}`
+      : "--";
+
+    // Fast path: same node/tab structure -> patch live telemetry & #insp-log-box textContent in place (preserves selection & scroll)
+    if (state._renderKeys.inspector === inspStructKey) {
+      if (live) {
+        const setLive = (key, val) => {
+          const el = els.inspBody.querySelector(`[data-insp-live="${key}"]`);
+          if (el && el.textContent !== val) el.textContent = val;
+        };
+        setLive("elapsed", `${fmtDuration(live.elapsed_sec)} / ${fmtDuration(act?.max_wall_sec)}`);
+        setLive("idle", `${Number(live.idle_sec ?? 0)}s / ${Number(live.fs_idle_sec ?? 0)}s`);
+        setLive("profile", String(live.profile || act?.profile || "--"));
+        setLive("pid-log", `${live.pid != null ? String(live.pid) : "--"} • ${fmtBytes(live.log_bytes)}`);
+        setLive("proc-tree", procSummary);
+        setLive("win-rescues", winRescues);
+      }
+      if (hasRuns || hasBrief) {
+        const logEl = document.getElementById("insp-log-box");
+        const nextBoxContent = showBrief
+          ? state.briefContent || "Loading context packet..."
+          : state.logContent || "Loading log...";
+        if (logEl && !hasActiveSelectionInside(logEl) && logEl.textContent !== nextBoxContent) {
+          const hasScroll =
+            Number.isFinite(logEl.scrollHeight) &&
+            Number.isFinite(logEl.clientHeight) &&
+            Number.isFinite(logEl.scrollTop);
+          const prevScrollTop = hasScroll ? logEl.scrollTop : 0;
+          const wasAtBottom = hasScroll ? logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40 : false;
+          logEl.textContent = nextBoxContent;
+          if (hasScroll) {
+            logEl.scrollTop = !showBrief && wasAtBottom ? logEl.scrollHeight : prevScrollTop;
+          }
+        }
+      }
+      return;
+    }
+    state._renderKeys.inspector = inspStructKey;
 
     els.inspId.innerHTML = `
       <span class="status-dot ${esc(n.status)}"></span>
@@ -4649,9 +5364,6 @@
     `;
     els.inspTitle.textContent = n.title;
 
-    const live = n.live;
-    const act = n.active_meta;
-    const git = n.git || {};
     const modelText = formatModelLabel(n.model, n.thinking, n.provider) || "Pending";
 
     let sections = "";
@@ -4860,11 +5572,6 @@
     }
 
     if (live) {
-      const procSummary =
-        live.harness_count != null || live.desc_count != null
-          ? `${live.harness_count ?? 0} harness / ${live.desc_count ?? 0} desc`
-          : "--";
-      const winRescues = `${live.win_scope_workers ?? 0} ext • ${live.bridge_rescues ?? 0} rescue${(live.bridge_rescues ?? 0) === 1 ? "" : "s"}`;
       const patAlerts =
         live.pattern_alerts && live.pattern_alerts.length
           ? `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Alerts: ${esc(live.pattern_alerts.join(", "))}</div>`
@@ -4873,12 +5580,12 @@
         <div class="insp-section">
           <h3>Live Watchdog Telemetry</h3>
           <div class="kv-grid">
-            <div class="kv-item"><div class="kv-k">Elapsed</div><div class="kv-v">${fmtDuration(live.elapsed_sec)} / ${fmtDuration(act?.max_wall_sec)}</div></div>
-            <div class="kv-item"><div class="kv-k">Idle / FS Idle</div><div class="kv-v">${live.idle_sec ?? 0}s / ${live.fs_idle_sec ?? 0}s</div></div>
-            <div class="kv-item"><div class="kv-k">Profile</div><div class="kv-v">${esc(live.profile || act?.profile || "--")}</div></div>
-            <div class="kv-item"><div class="kv-k">PID / Log</div><div class="kv-v">${live.pid ?? "--"} • ${fmtBytes(live.log_bytes)}</div></div>
-            <div class="kv-item"><div class="kv-k">Process Tree</div><div class="kv-v">${esc(procSummary)}</div></div>
-            <div class="kv-item"><div class="kv-k">Workers / Rescues</div><div class="kv-v">${esc(winRescues)}</div></div>
+            <div class="kv-item"><div class="kv-k">Elapsed</div><div class="kv-v" data-insp-live="elapsed">${fmtDuration(live.elapsed_sec)} / ${fmtDuration(act?.max_wall_sec)}</div></div>
+            <div class="kv-item"><div class="kv-k">Idle / FS Idle</div><div class="kv-v" data-insp-live="idle">${Number(live.idle_sec ?? 0)}s / ${Number(live.fs_idle_sec ?? 0)}s</div></div>
+            <div class="kv-item"><div class="kv-k">Profile</div><div class="kv-v" data-insp-live="profile">${esc(live.profile || act?.profile || "--")}</div></div>
+            <div class="kv-item"><div class="kv-k">PID / Log</div><div class="kv-v" data-insp-live="pid-log">${esc(String(live.pid ?? "--"))} • ${fmtBytes(live.log_bytes)}</div></div>
+            <div class="kv-item"><div class="kv-k">Process Tree</div><div class="kv-v" data-insp-live="proc-tree">${esc(procSummary)}</div></div>
+            <div class="kv-item"><div class="kv-k">Workers / Rescues</div><div class="kv-v" data-insp-live="win-rescues">${esc(winRescues)}</div></div>
           </div>
           ${patAlerts}
         </div>
@@ -4931,7 +5638,6 @@
       `;
     }
 
-    const resets = d.reset_history || [];
     const linkedTicket = (id) => {
       if (d.nodes.some((node) => node.id === id)) {
         return `<button class="insp-subtab" data-related="${esc(id)}">${esc(id)}</button>`;
@@ -4951,10 +5657,7 @@
       </div>`;
     }
 
-    const hasRuns = Boolean(n.runs && n.runs.length);
-    const hasBrief = Boolean(n.brief_rel_path);
     if (hasRuns) {
-      const activeRel = state.selectedLogFile || n.runs[n.runs.length - 1].rel_path;
       const runItems = n.runs
         .slice()
         .reverse()
@@ -4985,10 +5688,9 @@
     }
 
     if (hasRuns || hasBrief) {
-      const showBrief = state.inspDocMode === "brief" && hasBrief;
       const activeFileLabel = showBrief
         ? n.brief_rel_path.split("/").pop()
-        : (state.selectedLogFile || (hasRuns ? n.runs[n.runs.length - 1].rel_path : "")).split("/").pop();
+        : (activeRel || "").split("/").pop();
       const boxContent = showBrief ? state.briefContent || "Loading context packet..." : state.logContent || "Loading log...";
       sections += `
         <div class="insp-section">
@@ -5038,6 +5740,7 @@
     els.inspBody.querySelectorAll(".run-item").forEach((el) => {
       el.addEventListener("click", () => {
         state.inspDocMode = "log";
+        resetChannelEtag("log");
         fetchLog(el.dataset.log);
         renderInspector(state.data);
       });
@@ -5052,7 +5755,7 @@
         state.inspDocMode = mode;
         renderInspector(state.data);
         if (mode === "brief" && n.brief_rel_path) {
-          fetchBrief(n.brief_rel_path);
+          fetchBrief(n.brief_rel_path, n.brief_bytes);
         } else if (mode === "log" && n.runs && n.runs.length) {
           fetchLog(state.selectedLogFile || n.runs[n.runs.length - 1].rel_path);
         }
@@ -5060,63 +5763,104 @@
     });
   }
 
-  function renderBottomTabs(d) {
-    const tl = d.timeline || [];
-    els.tabTimeline.innerHTML = tl.length
-      ? `<div class="timeline-list">${tl
-          .map(
-            (e) => `
+  const MAX_VISIBLE_TIMELINE = 250;
+  const MAX_VISIBLE_PROCESSES = 250;
+
+  function renderBottomTabs(d, { forceAll = false } = {}) {
+    if (!d) return;
+    if (state.bottomCollapsed && !forceAll) return;
+
+    const activeTab = state.activeBottomTab || "timeline";
+    const renderTimeline = forceAll || activeTab === "timeline";
+    const renderWatchdog = forceAll || activeTab === "watchdog";
+    const renderProcesses = forceAll || activeTab === "processes";
+
+    if (renderTimeline && els.tabTimeline) {
+      const tl = d.timeline || [];
+      const tlSlice = tl.length > MAX_VISIBLE_TIMELINE ? tl.slice(0, MAX_VISIBLE_TIMELINE) : tl;
+      const tlKey = `${d.project.version || ""}|${tl.length}|${tlSlice.length ? `${tlSlice[0].time || ""}:${tlSlice[0].message || ""}:${tlSlice[tlSlice.length - 1].time || ""}` : ""}`;
+      if (state._renderKeys.bottom.timeline !== tlKey) {
+        state._renderKeys.bottom.timeline = tlKey;
+        const overflowNote =
+          tl.length > MAX_VISIBLE_TIMELINE
+            ? `<div class="empty-state" style="padding:8px 10px; font-size:11px;">Showing latest ${MAX_VISIBLE_TIMELINE} of ${tl.length} timeline events.</div>`
+            : "";
+        els.tabTimeline.innerHTML = tlSlice.length
+          ? `${overflowNote}<div class="timeline-list">${tlSlice
+              .map(
+                (e) => `
           <div class="timeline-item">
             <span class="tl-time">${esc(e.time)}</span>
             <span class="tl-badge tl-${esc(e.type)}">${esc(e.type)}</span>
             <span>${esc(e.message)}</span>
             ${e.model ? `<span class="model-badge" style="margin-left:auto">${esc(e.model)}</span>` : ""}
           </div>`
-          )
-          .join("")}</div>`
-      : `<div class="empty-state">No dispatch events recorded for ${esc(d.project.version)} yet.</div>`;
-
-    const ticks = d.ticks || [];
-    const maxTick = Math.max(1000, ...ticks.map((t) => t.tick_ms));
-    const sparkPoints = ticks
-      .map((t, i) => {
-        const x = ticks.length > 1 ? (i / (ticks.length - 1)) * 250 : 0;
-        const y = 65 - (t.tick_ms / maxTick) * 58;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(" ");
-
-    const alerts = d.alerts || [];
-    const wdh = d.watchdog_health || {};
-    const overlaps = (d.dag_plan && d.dag_plan.spec_same_group_overlaps) || [];
-    const sameGroupPairs = new Set(overlaps.map((o) => [...(o.tickets || [])].sort().join("|")));
-    const dagOverlaps = ((d.dag_plan && d.dag_plan.spec_dag_incomparable_overlaps) || []).filter(
-      (o) => !sameGroupPairs.has([...(o.tickets || [])].sort().join("|"))
-    );
-    const pipe = d.pipeline || {};
-    const overlapLines = [];
-    if (overlaps.length) {
-      overlapLines.push(
-        `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Spec same-group overlaps: ${overlaps
-          .map((o) => `${esc(o.group)}: ${esc((o.tickets || []).join(" vs "))}`)
-          .join("; ")}</div>`
-      );
+              )
+              .join("")}</div>`
+          : `<div class="empty-state">No dispatch events recorded for ${esc(d.project.version)} yet.</div>`;
+      }
     }
-    if (dagOverlaps.length) {
-      const fmtGrp = (g) => (/^\d+$/.test(String(g)) ? `G${g}` : String(g));
-      overlapLines.push(
-        `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Spec DAG-incomparable overlaps: ${dagOverlaps
-          .map((o) => {
-            const grpLabel = (o.groups || []).filter(Boolean).map(fmtGrp).join("/");
-            const pairLabel = (o.tickets || []).join(" vs ");
-            return grpLabel ? `${esc(grpLabel)}: ${esc(pairLabel)}` : esc(pairLabel);
+
+    if (renderWatchdog && els.tabWatchdog) {
+      const ticks = d.ticks || [];
+      const alerts = d.alerts || [];
+      const wdh = d.watchdog_health || {};
+      const overlaps = (d.dag_plan && d.dag_plan.spec_same_group_overlaps) || [];
+      const sameGroupPairs = new Set(overlaps.map((o) => [...(o.tickets || [])].sort().join("|")));
+      const dagOverlaps = ((d.dag_plan && d.dag_plan.spec_dag_incomparable_overlaps) || []).filter(
+        (o) => !sameGroupPairs.has([...(o.tickets || [])].sort().join("|"))
+      );
+      const pipe = d.pipeline || {};
+      const lastTick = ticks.length ? ticks[ticks.length - 1] : null;
+      const wdKey = [
+        ticks.length,
+        lastTick ? `${lastTick.seq}:${lastTick.tick_ms}` : "",
+        wdh.version || "",
+        wdh.healthy ? 1 : 0,
+        wdh.degraded ? 1 : 0,
+        (wdh.degraded_reasons || []).join(","),
+        wdh.reason || "",
+        d.project.orch_dir || "",
+        pipe.mirror_dir || "",
+        alerts.length,
+        alerts.slice(0, 8).join("\n"),
+        overlaps.map((o) => `${o.group}:${(o.tickets || []).join(",")}`).join(";"),
+        dagOverlaps.map((o) => `${(o.groups || []).join("/")}:${(o.tickets || []).join(",")}`).join(";"),
+      ].join("|");
+      if (state._renderKeys.bottom.watchdog !== wdKey) {
+        state._renderKeys.bottom.watchdog = wdKey;
+        const maxTick = Math.max(1000, ...ticks.map((t) => Number(t.tick_ms) || 0));
+        const sparkPoints = ticks
+          .map((t, i) => {
+            const x = ticks.length > 1 ? (i / (ticks.length - 1)) * 250 : 0;
+            const y = 65 - ((Number(t.tick_ms) || 0) / maxTick) * 58;
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
           })
-          .join("; ")}</div>`
-      );
-    }
-    const overlapHtml = overlapLines.join("");
+          .join(" ");
 
-    els.tabWatchdog.innerHTML = `
+        const overlapLines = [];
+        if (overlaps.length) {
+          overlapLines.push(
+            `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Spec same-group overlaps: ${overlaps
+              .map((o) => `${esc(o.group)}: ${esc((o.tickets || []).join(" vs "))}`)
+              .join("; ")}</div>`
+          );
+        }
+        if (dagOverlaps.length) {
+          const fmtGrp = (g) => (/^\d+$/.test(String(g)) ? `G${g}` : String(g));
+          overlapLines.push(
+            `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Spec DAG-incomparable overlaps: ${dagOverlaps
+              .map((o) => {
+                const grpLabel = (o.groups || []).filter(Boolean).map(fmtGrp).join("/");
+                const pairLabel = (o.tickets || []).join(" vs ");
+                return grpLabel ? `${esc(grpLabel)}: ${esc(pairLabel)}` : esc(pairLabel);
+              })
+              .join("; ")}</div>`
+          );
+        }
+        const overlapHtml = overlapLines.join("");
+
+        els.tabWatchdog.innerHTML = `
       <div class="watchdog-grid">
         <div>
           <div class="hub-label" style="margin-bottom:6px">Watchdog Tick Latency (last ${ticks.length} heartbeats)</div>
@@ -5124,7 +5868,7 @@
             <polyline fill="none" stroke="#22d3ee" stroke-width="2" points="${sparkPoints}" />
           </svg>
           <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">
-            Latest: ${ticks.length ? `${ticks[ticks.length - 1].tick_ms} ms (seq #${ticks[ticks.length - 1].seq})` : "--"}
+            Latest: ${lastTick ? `${Number(lastTick.tick_ms) || 0} ms (seq #${esc(String(lastTick.seq ?? ""))})` : "--"}
             ${wdh.version ? ` • v${esc(wdh.version)}` : ""} • ${esc(wdh.healthy && wdh.degraded ? `degraded: ${(wdh.degraded_reasons || []).join(", ") || "slow heartbeat"}` : wdh.reason || "offline")}
           </div>
           <div style="font-size:11px; color:var(--text-dim); margin-top:3px;">
@@ -5140,21 +5884,32 @@
         </div>
       </div>
     `;
+      }
+    }
 
-    const procs = d.processes || [];
-    els.tabProcesses.innerHTML = procs.length
-      ? `
+    if (renderProcesses && els.tabProcesses) {
+      const procs = d.processes || [];
+      const procSlice = procs.length > MAX_VISIBLE_PROCESSES ? procs.slice(0, MAX_VISIBLE_PROCESSES) : procs;
+      const procKey = `${procs.length}|${procSlice.map((p) => `${p.pid}:${p.cpu}:${p.mem}:${p.etime || ""}`).join(",")}`;
+      if (state._renderKeys.bottom.processes !== procKey) {
+        state._renderKeys.bottom.processes = procKey;
+        const overflowNote =
+          procs.length > MAX_VISIBLE_PROCESSES
+            ? `<div class="empty-state" style="padding:8px 10px; font-size:11px;">Showing first ${MAX_VISIBLE_PROCESSES} of ${procs.length} processes.</div>`
+            : "";
+        els.tabProcesses.innerHTML = procSlice.length
+          ? `${overflowNote}
         <table class="proc-table">
           <thead><tr><th>PID</th><th>Kind</th><th>CPU%</th><th>MEM%</th><th>Uptime</th><th>Command</th></tr></thead>
           <tbody>
-            ${procs
+            ${procSlice
               .map(
                 (p) => `
               <tr>
-                <td>${p.pid}</td>
+                <td>${esc(String(p.pid ?? ""))}</td>
                 <td><span class="chip">${esc(p.kind)}</span></td>
-                <td>${p.cpu.toFixed(1)}%</td>
-                <td>${p.mem.toFixed(1)}%</td>
+                <td>${Number(p.cpu || 0).toFixed(1)}%</td>
+                <td>${Number(p.mem || 0).toFixed(1)}%</td>
                 <td>${esc(p.etime)}</td>
                 <td>${esc(p.cmd)}</td>
               </tr>`
@@ -5162,7 +5917,9 @@
               .join("")}
           </tbody>
         </table>`
-      : `<div class="empty-state">No agent processes detected.</div>`;
+          : `<div class="empty-state">No agent processes detected.</div>`;
+      }
+    }
   }
 
   function updateClock() {
@@ -5188,6 +5945,9 @@
     state.planUploadModel = null;
     state.planStatusText = "";
     state.planStatusKind = "";
+    state.briefCache.clear();
+    resetChannelEtag();
+    invalidateRenderKeys();
     ++state.logFetchSeq;
     ++state.briefFetchSeq;
     if (els.inspector) els.inspector.classList.add("collapsed");
@@ -5220,14 +5980,10 @@
       els.btnCloneProject.disabled = true;
       els.btnCloneProject.textContent = "Cloning...";
       try {
-        const res = await fetch("/api/project/clone", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-          body: JSON.stringify({ project: state.projectId }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          setPrFeedback(data.error || `Clone failed (HTTP ${res.status})`, "err", 12000);
+        resetChannelEtag("state");
+        const { ok, status, data } = await postJsonWithCsrf("/api/project/clone", { project: state.projectId });
+        if (!ok) {
+          setPrFeedback(data.error || `Clone failed (HTTP ${status})`, "err", 12000);
         } else {
           setPrFeedback(`Cloned ${slug} to ${data.path}`, "ok", 8000);
           await fetchState();
@@ -5248,6 +6004,10 @@
     state.selectedId = null;
     state.selectedLogFile = null;
     state.selectedBriefFile = null;
+    resetChannelEtag("state");
+    resetChannelEtag("log");
+    resetChannelEtag("brief");
+    invalidateRenderKeys();
     ++state.logFetchSeq;
     ++state.briefFetchSeq;
     if (els.inspector) els.inspector.classList.add("collapsed");
@@ -5273,6 +6033,7 @@
       fetchUsage(true);
       return;
     }
+    resetChannelEtag("state");
     fetchState();
     fetchGithubPrs(false);
     fetchUsage(true);
@@ -5285,6 +6046,8 @@
   els.btnCloseInspector.addEventListener("click", () => {
     els.inspector.classList.add("collapsed");
     state.selectedId = null;
+    state._renderKeys.inspector = "";
+    invalidateRenderKeys("glassHud", "dag");
     if (state.data) {
       renderDelegationView(state.data);
       renderDAG(state.data);
@@ -5295,6 +6058,9 @@
     state.bottomCollapsed = !state.bottomCollapsed;
     els.tabsBody.classList.toggle("collapsed", state.bottomCollapsed);
     els.btnToggleBottom.textContent = state.bottomCollapsed ? "▴" : "▾";
+    if (!state.bottomCollapsed && state.data) {
+      renderBottomTabs(state.data);
+    }
   });
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -5302,12 +6068,16 @@
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
-      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+      const nextTab = btn.dataset.tab || "timeline";
+      state.activeBottomTab = nextTab;
+      const panel = document.getElementById(`tab-${nextTab}`);
+      if (panel) panel.classList.add("active");
       if (state.bottomCollapsed) {
         state.bottomCollapsed = false;
         els.tabsBody.classList.remove("collapsed");
         els.btnToggleBottom.textContent = "▾";
       }
+      if (state.data) renderBottomTabs(state.data);
     });
   });
 
@@ -5330,8 +6100,14 @@
       if (ev.target === els.imgLightbox) closeLightbox();
     });
   }
+  // Unified Escape keydown listener (closes lightbox first if open, otherwise closes active drawer)
   window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") closeLightbox();
+    if (ev.key !== "Escape") return;
+    if (els.imgLightbox && els.imgLightbox.style.display === "flex") {
+      closeLightbox();
+      return;
+    }
+    closeAllDrawers();
   });
 
   if (els.btnPmClose) {
@@ -5352,14 +6128,10 @@
     els.btnPmStop.addEventListener("click", async () => {
       els.btnPmStop.disabled = true;
       try {
-        const res = await fetch("/api/pm-chat/stop", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-          body: JSON.stringify({ project: state.projectId }),
-        });
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          setPrFeedback(data.error || `PM stop failed (HTTP ${res.status})`, "err", 10000);
+        resetChannelEtag("pmChat");
+        const { ok, status, data } = await postJsonWithCsrf("/api/pm-chat/stop", { project: state.projectId });
+        if (!ok) {
+          setPrFeedback(data.error || `PM stop failed (HTTP ${status})`, "err", 10000);
           renderPrLaunchBar();
         }
         await fetchPmChat();
@@ -5423,9 +6195,33 @@
     });
   }
   if (els.filesSearchInput) {
+    let filesSearchTimer = null;
+    let filesSearchTrailing = false;
     els.filesSearchInput.addEventListener("input", () => {
-      state.filesFilter = els.filesSearchInput.value || "";
-      renderSharedFilesDrawer();
+      const nextVal = els.filesSearchInput.value || "";
+      state.filesFilter = nextVal;
+      if (!nextVal) {
+        if (filesSearchTimer) {
+          clearTimeout(filesSearchTimer);
+          filesSearchTimer = null;
+        }
+        filesSearchTrailing = false;
+        renderSharedFilesDrawer();
+        return;
+      }
+      if (!filesSearchTimer) {
+        renderSharedFilesDrawer();
+        filesSearchTrailing = false;
+        filesSearchTimer = setTimeout(() => {
+          filesSearchTimer = null;
+          if (filesSearchTrailing) {
+            filesSearchTrailing = false;
+            renderSharedFilesDrawer();
+          }
+        }, 150);
+      } else {
+        filesSearchTrailing = true;
+      }
     });
   }
 
@@ -5500,28 +6296,16 @@
   if (els.btnPlanStop) {
     els.btnPlanStop.addEventListener("click", () => stopPlanUploadRun());
   }
-  window.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape") return;
-    if (state.defaultsOpen) setDefaultsDrawerOpen(false);
-    if (state.filesOpen) setFilesDrawerOpen(false);
-    if (state.overseerOpen) setOverseerDrawerOpen(false);
-    if (state.activityOpen) setActivityDrawerOpen(false);
-    if (state.pmChatOpen) setPmChatOpen(false);
-    if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
-  });
 
   if (els.btnPmReset) {
     els.btnPmReset.addEventListener("click", async () => {
       els.btnPmReset.disabled = true;
       try {
-        const res = await fetch("/api/pm-chat/reset", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-          body: JSON.stringify({ project: state.projectId }),
-        });
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          setPrFeedback(data.error || `PM reset failed (HTTP ${res.status})`, "err", 10000);
+        resetChannelEtag("pmChat");
+        invalidateRenderKeys("pmChatFinal");
+        const { ok, status, data } = await postJsonWithCsrf("/api/pm-chat/reset", { project: state.projectId });
+        if (!ok) {
+          setPrFeedback(data.error || `PM reset failed (HTTP ${status})`, "err", 10000);
           renderPrLaunchBar();
         }
         await fetchPmChat();
@@ -5563,10 +6347,13 @@
         } else {
           setPmChatOpen(false);
           if (view !== "pipeline") {
+            state.activeBottomTab = view;
+            state.bottomCollapsed = false;
             document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === view));
             document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${view}`));
             els.tabsBody.classList.remove("collapsed");
             els.inspector.classList.add("collapsed");
+            if (state.data) renderBottomTabs(state.data);
           }
         }
         window.scrollTo({ top: 0, behavior: "smooth" });
@@ -5634,6 +6421,10 @@
         // ignore
       }
       applyTelemetryVisibility();
+      if (telemetryVisible) {
+        renderUsageStrip();
+        fetchUsage(false);
+      }
     });
   }
   if (els.glassHudTabs) {
@@ -5671,14 +6462,21 @@
       if (state.hoveredId && state.data) {
         state.hoveredId = null;
         syncDagCardFocus(state.data);
-        drawEdges(state.data);
+        updateDagEdgeFocus(state.data);
       }
     });
   }
 
+  let dagResizeTimer = null;
   window.addEventListener("resize", () => {
-    if (state.data) drawEdges(state.data);
-    if (state.office3d) state.office3d.resize();
+    if (state.pipelineMode !== "standard" || state.pipelineViewMode !== "dag" || !state.data) return;
+    if (dagResizeTimer) clearTimeout(dagResizeTimer);
+    dagResizeTimer = setTimeout(() => {
+      dagResizeTimer = null;
+      if (state.pipelineMode === "standard" && state.pipelineViewMode === "dag" && state.data) {
+        drawEdges(state.data);
+      }
+    }, 60);
   });
 
   if (window.innerWidth > 768 && state.pipelineViewMode === "delegation") {
@@ -5816,11 +6614,9 @@
     }
 
     if (next === "persistence") {
-      if (state.pmChatOpen) setPmChatOpen(false);
-      if (state.overseerOpen) setOverseerDrawerOpen(false);
-      if (state.activityOpen) setActivityDrawerOpen(false);
-      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
+      closeAllDrawers({ except: ["defaults", "files"] });
       if (els.inspector) els.inspector.classList.add("collapsed");
+      syncOffice3DPlayback();
       const curProj = getCurrentProjectInfo();
       if (curProj) syncHeaderForPersistence(curProj);
       if (!state.projectsList.length) {
@@ -5836,11 +6632,12 @@
       if (window.PersistencePipeline && typeof window.PersistencePipeline.deactivate === "function") {
         window.PersistencePipeline.deactivate();
       }
+      syncOffice3DPlayback();
       if (changed) {
         if (state.data) {
           renderAll();
-          drawEdges(state.data);
-          if (state.office3d) state.office3d.resize();
+          if (state.pipelineViewMode === "dag") drawEdges(state.data);
+          if (state.office3d && typeof state.office3d.resize === "function") state.office3d.resize();
           fetchState({ background: true });
         } else {
           fetchState().then(() => fetchGithubPrs(true));
@@ -5872,15 +6669,44 @@
     Promise.all([fetchProjectsList(), fetchModels()]).then(() => {
       state.lastUpdatedAt = Date.now();
       updateClock();
-      fetchUsage(true);
+      if (!isTelemetryHidden()) fetchUsage(true);
     });
   } else {
     Promise.all([fetchModels(), fetchState()]).then(() => {
       fetchGithubPrs(true);
-      fetchUsage(true);
+      if (!isTelemetryHidden()) fetchUsage(true);
     });
   }
+
+  // Visibility-aware polling & 3D WebGL playback controller
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      syncOffice3DPlayback();
+      if (isPageHidden()) return;
+      updateClock();
+      if (state.autoRefresh) {
+        if (state.pipelineMode === "standard") {
+          fetchState({ background: true });
+        } else if (state.pipelineMode === "persistence") {
+          if (window.PersistencePipeline && typeof window.PersistencePipeline.poll === "function") {
+            window.PersistencePipeline.poll();
+          }
+        }
+        if (!isTelemetryHidden()) {
+          fetchUsage(false, { background: true });
+        }
+      }
+      if (state.pmChatOpen || (state.pmChatData && state.pmChatData.busy)) {
+        fetchPmChat({ background: true });
+      }
+      if (state.planUploadOpen || (state.planUploadData && state.planUploadData.busy)) {
+        fetchPlanUploadStatus({ background: true });
+      }
+    });
+  }
+
   setInterval(() => {
+    if (isPageHidden()) return;
     updateClock();
     if (state.autoRefresh && state.pipelineMode === "standard") {
       fetchState({ background: true });
@@ -5891,10 +6717,11 @@
     }
   }, 3000);
   setInterval(() => {
-    if (state.autoRefresh && state.pipelineMode === "standard") fetchGithubPrs(false);
-  }, 30000);
-  setInterval(() => {
-    if (state.autoRefresh) fetchUsage(false);
+    if (isPageHidden() || isTelemetryHidden()) return;
+    if (state.autoRefresh) fetchUsage(false, { background: true });
   }, 15000);
-  setInterval(updateClock, 1000);
+  setInterval(() => {
+    if (isPageHidden()) return;
+    updateClock();
+  }, 1000);
 })();
