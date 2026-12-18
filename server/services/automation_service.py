@@ -243,7 +243,7 @@ def set_stage_auto_start(
 
 
 def set_stage_remediation_passes(stage_id: str, passes: Any) -> tuple[int, dict[str, Any]]:
-    """Configure the allowed number of remediation passes for REVIEW-DESIGN or REVIEW-ART."""
+    """Configure the allowed number of review/remediation passes for supported stages."""
     norm = normalize_auto_start_stage(stage_id)
     if norm not in REVIEW_REMEDIATION_PASS_STAGES:
         supported = ", ".join(REVIEW_REMEDIATION_PASS_STAGES)

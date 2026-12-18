@@ -2506,6 +2506,8 @@ test("REVIEW-DESIGN and REVIEW-ART render remediation passes toggle in DAG, Insp
   });
 
   const extraNodes = [
+    mkStage("PRODUCT-MANAGER", 0, "Product Manager", "product-manager", "Product Manager"),
+    mkStage("SOFTWARE-ARCHITECT", 1, "Software Architect", "software-architect", "Software Architect"),
     mkStage("STAGE1-GATES", 5, "Stage 1: Gates & Visual Review", "orchestrator", "Orchestrator"),
     mkStage("REVIEW-DESIGN", 5, "Stage 1: Gates & Visual Review", "designer", "Designer"),
     mkStage("REVIEW-ART", 5, "Stage 1: Gates & Visual Review", "art-reviewer", "Art Reviewer"),
@@ -2522,17 +2524,23 @@ test("REVIEW-DESIGN and REVIEW-ART render remediation passes toggle in DAG, Insp
   });
   await flush();
 
-  // 1. 3D Glass HUD renders compact remediation passes toggle ONLY on REVIEW-DESIGN and REVIEW-ART
+  // 1. 3D Glass HUD renders compact pass-count toggle on PRODUCT-MANAGER, SOFTWARE-ARCHITECT, REVIEW-DESIGN, and REVIEW-ART
+  doc.querySelector('.glass-hud-tab[data-hud-tab="all"]').click();
+  await flush();
   const hudBody = doc.getElementById("glass-hud-body");
+  assert.ok(hudBody.querySelector('.stage-remediation-row.compact[data-remediation-stage="PRODUCT-MANAGER"]'));
+  assert.ok(hudBody.querySelector('.stage-remediation-row.compact[data-remediation-stage="SOFTWARE-ARCHITECT"]'));
   assert.ok(hudBody.querySelector('.stage-remediation-row.compact[data-remediation-stage="REVIEW-DESIGN"]'));
   assert.ok(hudBody.querySelector('.stage-remediation-row.compact[data-remediation-stage="REVIEW-ART"]'));
   assert.equal(hudBody.querySelector('.stage-remediation-row[data-remediation-stage="STAGE1-GATES"]'), null);
   assert.equal(hudBody.querySelector('.stage-remediation-row[data-remediation-stage="CODE-REVIEW"]'), null);
 
-  // 2. Classic DAG renders full remediation passes toggle ONLY on REVIEW-DESIGN and REVIEW-ART
+  // 2. Classic DAG renders full pass-count toggle on PRODUCT-MANAGER, SOFTWARE-ARCHITECT, REVIEW-DESIGN, and REVIEW-ART
   doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
   await flush();
   const dag = doc.getElementById("dag-columns");
+  assert.ok(dag.querySelector('.stage-remediation-row[data-remediation-stage="PRODUCT-MANAGER"]'));
+  assert.ok(dag.querySelector('.stage-remediation-row[data-remediation-stage="SOFTWARE-ARCHITECT"]'));
   assert.ok(dag.querySelector('.stage-remediation-row[data-remediation-stage="REVIEW-DESIGN"]'));
   assert.ok(dag.querySelector('.stage-remediation-row[data-remediation-stage="REVIEW-ART"]'));
   for (const nonVisual of ["STAGE1-GATES", "CODE-REVIEW", "RELEASE-LOCK"]) {
@@ -2542,6 +2550,21 @@ test("REVIEW-DESIGN and REVIEW-ART render remediation passes toggle in DAG, Insp
       `${nonVisual} must not render remediation passes toggle`
     );
   }
+
+  // 2b. Change PRODUCT-MANAGER to 2 passes and SOFTWARE-ARCHITECT to 0 passes in DAG
+  dag.querySelector('.stage-remediation-btn[data-stage-id="PRODUCT-MANAGER"][data-passes="2"]').click();
+  await flush();
+  assert.ok(
+    apiCalls.find((c) => c.url === "/api/automation" && c.method === "POST" && c.body?.stage === "PRODUCT-MANAGER" && c.body?.remediation_passes === 2),
+    "Expected POST /api/automation with remediation_passes=2 for PRODUCT-MANAGER"
+  );
+  dag.querySelector('.stage-remediation-btn[data-stage-id="SOFTWARE-ARCHITECT"][data-passes="0"]').click();
+  await flush();
+  assert.ok(
+    apiCalls.find((c) => c.url === "/api/automation" && c.method === "POST" && c.body?.stage === "SOFTWARE-ARCHITECT" && c.body?.remediation_passes === 0),
+    "Expected POST /api/automation with remediation_passes=0 for SOFTWARE-ARCHITECT"
+  );
+  assert.equal(dag.querySelector('.stage-remediation-row[data-remediation-stage="SOFTWARE-ARCHITECT"]').dataset.passes, "0");
 
   // 3. Change REVIEW-DESIGN to 3 passes in DAG
   const designBtn3 = dag.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="3"]');

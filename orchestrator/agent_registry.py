@@ -177,6 +177,8 @@ FALLBACK_REGISTRY: dict[str, Any] = {
         ],
         "nested_cold_reviews": [],
         "remediation_pass_stages": [
+            "PRODUCT-MANAGER",
+            "SOFTWARE-ARCHITECT",
             "REVIEW-ART",
             "CODE-REVIEW",
         ],

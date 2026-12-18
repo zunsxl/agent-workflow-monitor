@@ -3813,9 +3813,17 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     # 1. Default snapshot
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/automation") as resp:
                         snap = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(snap["remediation_passes"], {"CODE-REVIEW": 1, "REVIEW-ART": 1})
+                    self.assertEqual(
+                        snap["remediation_passes"],
+                        {
+                            "PRODUCT-MANAGER": 1,
+                            "SOFTWARE-ARCHITECT": 1,
+                            "CODE-REVIEW": 1,
+                            "REVIEW-ART": 1,
+                        },
+                    )
 
-                    # 2. Single-stage update via POST /api/automation
+                    # 2. Single-stage update via POST /api/automation (including planner alias & software-architect)
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}/api/automation",
                         data=json.dumps({"stage": "CODE-REVIEW", "remediation_passes": 3}).encode("utf-8"),
@@ -3827,6 +3835,26 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     self.assertEqual(snap2["remediation_passes"]["CODE-REVIEW"], 3)
                     self.assertEqual(snap2["remediation_passes"]["REVIEW-ART"], 1)
 
+                    req_planner = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/automation",
+                        data=json.dumps({"stage": "planner", "remediation_passes": 2}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_planner) as resp:
+                        snap_planner = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(snap_planner["remediation_passes"]["PRODUCT-MANAGER"], 2)
+
+                    req_arch = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/automation",
+                        data=json.dumps({"stage": "SOFTWARE-ARCHITECT", "remediation_passes": 0}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_arch) as resp:
+                        snap_arch = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(snap_arch["remediation_passes"]["SOFTWARE-ARCHITECT"], 0)
+
                     # 3. Bulk update via POST /api/automation
                     req_bulk = urllib.request.Request(
                         f"http://127.0.0.1:{port}/api/automation",
@@ -3836,20 +3864,26 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     )
                     with urllib.request.urlopen(req_bulk) as resp:
                         snap3 = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(snap3["remediation_passes"], {"CODE-REVIEW": 3, "REVIEW-ART": 0})
+                    expected_passes = {
+                        "PRODUCT-MANAGER": 2,
+                        "SOFTWARE-ARCHITECT": 0,
+                        "CODE-REVIEW": 3,
+                        "REVIEW-ART": 0,
+                    }
+                    self.assertEqual(snap3["remediation_passes"], expected_passes)
 
                     # 4. Persistence survives reload & toggling auto-start preserves remediation_passes
                     self.assertEqual(
                         server._load_persisted_remediation_passes(),
-                        {"CODE-REVIEW": 3, "REVIEW-ART": 0},
+                        expected_passes,
                     )
                     st_code, snap4 = server.set_stage_auto_start(cfg, "CODE-REVIEW", True)
                     self.assertEqual(st_code, 200)
                     self.assertTrue(snap4["stages"]["CODE-REVIEW"])
-                    self.assertEqual(snap4["remediation_passes"], {"CODE-REVIEW": 3, "REVIEW-ART": 0})
+                    self.assertEqual(snap4["remediation_passes"], expected_passes)
                     self.assertEqual(
                         server._load_persisted_remediation_passes(),
-                        {"CODE-REVIEW": 3, "REVIEW-ART": 0},
+                        expected_passes,
                     )
 
                     # 5. Dead WORKFLOW_*_REMEDIATION_PASSES env vars are no longer injected
@@ -3863,6 +3897,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                         {"stage": "CODE-REVIEW", "remediation_passes": -1},
                         {"stage": "REVIEW-ART", "remediation_passes": 6},
                         {"stage": "CODE-REVIEW", "remediation_passes": True},
+                        {"stage": "SOFTWARE-ARCHITECT", "remediation_passes": 6},
                     ):
                         bad_req = urllib.request.Request(
                             f"http://127.0.0.1:{port}/api/automation",
@@ -3878,9 +3913,13 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     projects = server.discover_projects([repo], [])
                     st = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.3.0")
                     by_id = {n["id"]: n for n in st["nodes"]}
+                    self.assertEqual(by_id["PRODUCT-MANAGER"]["remediation_passes"], 2)
+                    self.assertEqual(by_id["SOFTWARE-ARCHITECT"]["remediation_passes"], 0)
                     self.assertEqual(by_id["CODE-REVIEW"]["remediation_passes"], 3)
                     self.assertEqual(by_id["REVIEW-ART"]["remediation_passes"], 0)
-                    self.assertEqual(st["automation"]["remediation_passes"], {"CODE-REVIEW": 3, "REVIEW-ART": 0})
+                    self.assertEqual(st["automation"]["remediation_passes"], expected_passes)
+                    pm_metrics = {m["label"]: m["value"] for m in by_id["PRODUCT-MANAGER"]["stage_details"]["metrics"]}
+                    self.assertEqual(pm_metrics["Cold Review Passes"], "2")
                     art_metrics = {m["label"]: m["value"] for m in by_id["REVIEW-ART"]["stage_details"]["metrics"]}
                     self.assertEqual(art_metrics["Remediation Passes"], "0")
                 finally:

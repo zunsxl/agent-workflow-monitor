@@ -2295,6 +2295,7 @@ def parse_pm_substeps(
     raw_cold_mentions = bool(
         re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|PM-COLD-REVIEW|subagent)", combined_cold_log, re.I)
     )
+    pm_configured_passes = get_stage_remediation_passes("PRODUCT-MANAGER")
     if cold_stage_running:
         cold_status = "running"
         cold_detail = "Read-only cold reviewer analyzing spec..."
@@ -2322,6 +2323,9 @@ def parse_pm_substeps(
         cold_status = "running" if pm_status == "running" else ("completed" if pm_status == "completed" else "failed")
         cold_detail = "Cold review active..." if pm_status == "running" else ("Completed" if pm_status == "completed" else "Interrupted")
         cold_passes = max(cold_passes, 1)
+    elif pm_configured_passes == 0:
+        cold_status = "completed" if pm_status == "completed" else "pending"
+        cold_detail = "Skipped (0 passes configured)"
     elif pm_status == "completed":
         cold_status = "completed"
         cold_detail = "Triaged"
@@ -2388,8 +2392,13 @@ def parse_pm_substeps(
     metrics = [
         {
             "label": "Cold Independent Review",
-            "value": f"{cr_label}{f' (Pass {cold_passes})' if cold_passes else ''}{f' · {cold_findings} findings' if cold_findings is not None else ''}{triage_suffix}",
+            "value": (
+                "SKIPPED (0 passes)"
+                if (pm_configured_passes == 0 and not cold_passes and not cold_verdict)
+                else f"{cr_label}{f' (Pass {cold_passes})' if cold_passes else ''}{f' · {cold_findings} findings' if cold_findings is not None else ''}{triage_suffix}"
+            ),
         },
+        {"label": "Cold Review Passes", "value": str(pm_configured_passes)},
         {
             "label": "Spec PR",
             "value": f"#{matching_pr['number']} ({matching_pr['branch']})" if matching_pr else "Awaiting PR",
@@ -2404,7 +2413,8 @@ def parse_pm_substeps(
         "cold_review": {
             "status": cold_status,
             "passes": cold_passes,
-            "verdict": cold_verdict or ("COMPLETED" if cold_status == "completed" else ""),
+            "configured_passes": pm_configured_passes,
+            "verdict": cold_verdict or ("SKIPPED" if (pm_configured_passes == 0 and not cold_passes) else ("COMPLETED" if cold_status == "completed" else "")),
             "findings": cold_findings,
             "accepted": cold_accepted,
             "rejected": cold_rejected,
@@ -2498,6 +2508,7 @@ def parse_architect_substeps(
     raw_cold_mentions = bool(
         re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|ARCHITECT-COLD-REVIEW|subagent)", combined_cold_log, re.I)
     )
+    arch_configured_passes = get_stage_remediation_passes("SOFTWARE-ARCHITECT")
     if cold_stage_running:
         cold_status = "running"
         cold_detail = "Read-only cold reviewer analyzing tech spec..."
@@ -2532,6 +2543,9 @@ def parse_architect_substeps(
             cold_status = "failed"
             cold_detail = "Interrupted"
         cold_passes = max(cold_passes, 1)
+    elif arch_configured_passes == 0:
+        cold_status = "completed" if (arch_status == "completed" and has_spec) else "pending"
+        cold_detail = "Skipped (0 passes configured)"
     elif arch_status == "completed" and has_spec:
         cold_status = "completed"
         cold_detail = "Triaged"
@@ -2577,7 +2591,8 @@ def parse_architect_substeps(
         "cold_review": {
             "status": cold_status,
             "passes": cold_passes,
-            "verdict": cold_verdict or ("COMPLETED" if cold_status == "completed" else ""),
+            "configured_passes": arch_configured_passes,
+            "verdict": cold_verdict or ("SKIPPED" if (arch_configured_passes == 0 and not cold_passes) else ("COMPLETED" if cold_status == "completed" else "")),
             "findings": cold_findings,
             "accepted": cold_accepted,
             "rejected": cold_rejected,

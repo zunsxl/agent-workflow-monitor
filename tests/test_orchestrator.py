@@ -3051,6 +3051,48 @@ class TestAntiTruncationAndRecovery(unittest.TestCase):
             self.assertEqual(rc2, 0, msg2)
             self.assertIn("executive skipped: ARCH-001", msg2)
 
+    def test_stage_remediation_passes_loader_and_cold_review_prompts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            auto_file = Path(td) / "auto-start.json"
+            auto_file.write_text(
+                json.dumps(
+                    {
+                        "remediation_passes": {
+                            "PRODUCT-MANAGER": 0,
+                            "SOFTWARE-ARCHITECT": 3,
+                            "REVIEW-ART": 2,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"WORKFLOW_AUTO_START_FILE": str(auto_file)}):
+                loaded = orch_common.load_stage_remediation_passes()
+            self.assertEqual(loaded["PRODUCT-MANAGER"], 0)
+            self.assertEqual(loaded["SOFTWARE-ARCHITECT"], 3)
+            self.assertEqual(loaded["REVIEW-ART"], 2)
+            self.assertEqual(loaded["CODE-REVIEW"], 1)
+
+            # Outcome parser handles pass, findings, and accepted counts
+            st, findings, accepted = orch_pipeline._parse_cold_review_outcome(
+                "[ARCHITECT-STEP] COLD-REVIEW: pass=2 status=RESOLVED findings=3 accepted=0 rejected=3 summary=none",
+                "ARCHITECT-STEP",
+            )
+            self.assertEqual((st, findings, accepted), ("RESOLVED", 3, 0))
+
+            # 0-pass PM prompt skips cold review; multi-pass prompts embed pass numbers
+            pm_skip = orch_pipeline.build_pm_prompt(Path(td), "v0.9.0", "v0.9.0-spec", 42, skip_cold_review=True)
+            self.assertIn("0 cold review passes configured", pm_skip)
+            self.assertNotIn("INDEPENDENT COLD REVIEW FINDINGS", pm_skip)
+
+            arch_skip = orch_pipeline.build_architect_prompt(Path(td), "v0.9.0", "v0.9.0-spec", 42, cold_review_passes=0)
+            self.assertIn("0 cold review passes configured", arch_skip)
+            self.assertIn("DIRECT HAND OFF TO ORCHESTRATOR", arch_skip)
+
+            arch_cr2 = orch_pipeline.build_architect_cold_review_prompt("v0.9.0", "v0.9.0-spec", pass_num=2, max_passes=3)
+            self.assertIn("pass 2/3", arch_cr2)
+            self.assertIn("pass=2 status=<PASS|FINDINGS>", arch_cr2)
+
 
 if __name__ == "__main__":
     unittest.main()

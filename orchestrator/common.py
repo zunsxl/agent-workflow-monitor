@@ -383,6 +383,45 @@ def load_stage_auto_start() -> dict[str, bool]:
     return defaults
 
 
+def load_stage_remediation_passes() -> dict[str, int]:
+    """Load persisted per-stage pass counts (0..5, default 1) matching Agent Workflow Monitor."""
+    defaults: dict[str, int] = {
+        "PRODUCT-MANAGER": 1,
+        "SOFTWARE-ARCHITECT": 1,
+        "REVIEW-DESIGN": 1,
+        "REVIEW-ART": 1,
+        "CODE-REVIEW": 1,
+    }
+    path = auto_start_config_path()
+    if not path.is_file():
+        return defaults
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return defaults
+    raw = data.get("remediation_passes") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return defaults
+    for key in list(defaults.keys()):
+        if key not in raw:
+            continue
+        val = raw[key]
+        if isinstance(val, bool) or val is None:
+            continue
+        if isinstance(val, int):
+            parsed = val
+        elif isinstance(val, str) and val.strip().lstrip("+-").isdigit():
+            try:
+                parsed = int(val.strip())
+            except ValueError:
+                continue
+        else:
+            continue
+        if 0 <= parsed <= 5:
+            defaults[key] = parsed
+    return defaults
+
+
 EPHEMERAL_PI_ENV_KEYS: tuple[str, ...] = tuple(
     dict.fromkeys(("PI_CODING_AGENT_DIR", *platform_proc.EPHEMERAL_PI_ENV_KEYS))
 )

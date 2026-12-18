@@ -1311,7 +1311,7 @@ def _collect_state_snapshot(
             wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
             git_info = _cached_git_info(wt_path, br, (act or {}).get("base_sha")) if (runs or act or wt) else {"exists": False}
 
-            return {
+            node_dict: dict[str, Any] = {
                 "id": sid,
                 "kind": "pipeline",
                 "title": title,
@@ -1355,6 +1355,9 @@ def _collect_state_snapshot(
                 "runs": runs,
                 "git": git_info,
             }
+            if sid in REVIEW_REMEDIATION_PASS_STAGES:
+                node_dict["remediation_passes"] = get_stage_remediation_passes(sid)
+            return node_dict
 
         pm_title = (
             f"PR #{matching_pr['number']}: Cold Review & Gates ({version})"
@@ -1400,10 +1403,10 @@ def _collect_state_snapshot(
             if pm_cold_running
             else (
                 str(pm_cold_state.get("status") or "")
-                if str(pm_cold_state.get("status") or "") in ("completed", "failed")
+                if str(pm_cold_state.get("status") or "") in ("completed", "failed", "skipped")
                 else (
                     pm_telemetry["cold_review"]["status"]
-                    if pm_telemetry["cold_review"]["status"] in ("completed", "failed")
+                    if pm_telemetry["cold_review"]["status"] in ("completed", "failed", "skipped")
                     else ("ready" if (matching_pr or has_prod_spec_file) else "pending")
                 )
             )
@@ -1471,10 +1474,10 @@ def _collect_state_snapshot(
             if cold_stage_running
             else (
                 str(cold_state.get("status") or "")
-                if str(cold_state.get("status") or "") in ("completed", "failed")
+                if str(cold_state.get("status") or "") in ("completed", "failed", "skipped")
                 else (
                     arch_telemetry["cold_review"]["status"]
-                    if arch_telemetry["cold_review"]["status"] in ("completed", "failed")
+                    if arch_telemetry["cold_review"]["status"] in ("completed", "failed", "skipped")
                     else ("ready" if (spec_text and spec_text.strip()) else "pending")
                 )
             )

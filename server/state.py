@@ -431,10 +431,18 @@ POST_EXEC_AUTO_START_STAGES: tuple[str, ...] = tuple(
     )
 )
 REVIEW_REMEDIATION_PASS_STAGES: tuple[str, ...] = tuple(
-    _BOOT_STAGES.get("remediation_pass_stages")
-    or (
-        "REVIEW-DESIGN",
-        "REVIEW-ART",
+    dict.fromkeys(
+        (
+            "PRODUCT-MANAGER",
+            "SOFTWARE-ARCHITECT",
+            *(
+                _BOOT_STAGES.get("remediation_pass_stages")
+                or (
+                    "REVIEW-DESIGN",
+                    "REVIEW-ART",
+                )
+            ),
+        )
     )
 )
 DEFAULT_REMEDIATION_PASSES: int = 1
@@ -442,6 +450,7 @@ MIN_REMEDIATION_PASSES: int = 0
 MAX_REMEDIATION_PASSES: int = 5
 _AUTO_START_STAGE_ALIASES: dict[str, str] = {
     "pm": "PRODUCT-MANAGER",
+    "planner": "PRODUCT-MANAGER",
     "product-manager": "PRODUCT-MANAGER",
     "product_manager": "PRODUCT-MANAGER",
     "sa": "SOFTWARE-ARCHITECT",

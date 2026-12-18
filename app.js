@@ -2966,6 +2966,22 @@
   }
 
   const REMEDIATION_PASS_STAGES = {
+    "PRODUCT-MANAGER": {
+      displayName: "Product Manager",
+      label: "Cold Review",
+      compactLabel: "CR",
+      unit: "cold review pass",
+      zeroTitle: "0 cold review passes (skip cold review)",
+      hint: "Configure how many independent cold review passes Planner / Product Manager may run (0 = skip cold review)",
+    },
+    "SOFTWARE-ARCHITECT": {
+      displayName: "Software Architect",
+      label: "Cold Review",
+      compactLabel: "CR",
+      unit: "cold review pass",
+      zeroTitle: "0 cold review passes (skip cold review)",
+      hint: "Configure how many independent cold review passes Software Architect may run (0 = skip cold review)",
+    },
     "REVIEW-DESIGN": {
       displayName: "Designer Visual Review",
       hint: "Configure how many remediation passes Designer Visual Review may run (0 = review only)",
@@ -3000,16 +3016,18 @@
     const current = getStageRemediationPasses(n.id);
     const busy = state.remediationPassesBusy.has(n.id);
     const isCompact = extraClass.includes("compact");
-    const labelText = isCompact ? "Rem" : "Remediation";
+    const labelText = isCompact ? (info.compactLabel || "Rem") : (info.label || "Remediation");
+    const unit = info.unit || "remediation pass";
+    const zeroTitle = info.zeroTitle || "0 remediation passes (review only)";
     const btnsHtml = REMEDIATION_PASS_OPTIONS.map((opt) => {
       const selected = current === opt;
-      const optTitle = opt === 0 ? "0 remediation passes (review only)" : `${opt} remediation pass${opt === 1 ? "" : "es"}`;
+      const optTitle = opt === 0 ? zeroTitle : `${opt} ${unit}${opt === 1 ? "" : "es"}`;
       return `<button type="button" class="stage-remediation-btn ${selected ? "active" : ""}" data-stage-id="${esc(n.id)}" data-passes="${opt}" aria-pressed="${selected ? "true" : "false"}" title="${esc(optTitle)}" ${busy ? "disabled" : ""}>${opt}</button>`;
     }).join("");
     return `
       <div class="${extraClass} ${current > 0 ? "has-passes" : ""}" data-remediation-stage="${esc(n.id)}" data-passes="${current}" title="${esc(info.hint)}">
         <span class="stage-remediation-label">${labelText}</span>
-        <div class="stage-remediation-toggle" role="group" aria-label="${esc(info.displayName)} remediation passes">
+        <div class="stage-remediation-toggle" role="group" aria-label="${esc(info.displayName)} ${esc(unit)}es">
           ${btnsHtml}
         </div>
       </div>
@@ -3059,7 +3077,8 @@
         }
         const info = REMEDIATION_PASS_STAGES[stageId];
         const label = (info && info.displayName) || stageId;
-        setPrFeedback(`${label} remediation passes set to ${nextPasses}.`, "ok", 6000);
+        const unit = (info && info.unit) || "remediation pass";
+        setPrFeedback(`${label} ${unit}es set to ${nextPasses}.`, "ok", 6000);
       }
       state._lastRemPassOk = ok;
     } catch (err) {
