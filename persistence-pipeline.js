@@ -1109,11 +1109,16 @@
     const proj = getActiveProject();
     const projId = (apiProj && apiProj.id) || (proj && proj.id) || "";
     const localCloned = apiProj ? apiProj.local_cloned !== false : proj ? proj.local_cloned !== false : true;
+    const hasRemote = Boolean(
+      (apiProj && (apiProj.has_remote || apiProj.github_slug)) ||
+      (proj && (proj.github_slug || proj.github_url))
+    );
+    const canRunPersistence = localCloned || hasRemote;
     const sid = state.selectedStageId;
     const rec = getStageRecord(sid);
     const cfg = (state.data && state.data.config) || {};
     const anyRunning = isAnyStageRunning();
-    const nextKey = computeRenderKey(projId, sid, anyRunning, localCloned);
+    const nextKey = computeRenderKey(projId, sid, anyRunning, canRunPersistence);
     const telHost = root.querySelector("#pers-telemetry-host");
 
     const canPatchInPlace =
@@ -1421,8 +1426,20 @@
     const apiProj = state.data && state.data.project;
     const projId = (apiProj && apiProj.id) || (proj && proj.id) || "";
     const projName = (apiProj && apiProj.name) || (proj && (proj.display_name || proj.name || proj.id)) || "No project selected";
-    const projPath = (apiProj && apiProj.path) || (proj && (proj.path || proj.github_slug)) || "";
+    const remoteSlug = (apiProj && apiProj.github_slug) || (proj && proj.github_slug) || "";
+    const workspaceMode = (apiProj && apiProj.workspace_mode) || "";
+    const workspacePath = (apiProj && apiProj.workspace_path) || "";
+    const projPath =
+      workspaceMode === "remote-isolated"
+        ? `Remote: ${remoteSlug || projName} (isolated workspace)`
+        : (apiProj && apiProj.path) || (proj && (proj.path || proj.github_slug)) || "";
+    const projTitle = workspacePath || projPath;
     const localCloned = apiProj ? apiProj.local_cloned !== false : proj ? proj.local_cloned !== false : true;
+    const hasRemote = Boolean(
+      (apiProj && (apiProj.has_remote || apiProj.github_slug)) ||
+      (proj && (proj.github_slug || proj.github_url))
+    );
+    const canRunPersistence = localCloned || hasRemote;
 
     const cfg = (state.data && state.data.config) || {};
     const settings = (state.data && state.data.settings) || { stage_remediation_passes: {} };
@@ -1437,8 +1454,8 @@
 
     const feedbackHtml = state.feedback
       ? `<div class="pers-feedback ${esc(state.feedbackKind)}">${esc(state.feedback)}</div>`
-      : !localCloned
-        ? `<div class="pers-feedback err">This repository is remote-only. Click <strong>Clone Locally</strong> in the topbar before running Persistence stages.</div>`
+      : !canRunPersistence
+        ? `<div class="pers-feedback err">This repository has no remote URL or local checkout available for Persistence stages.</div>`
         : "";
 
     const trackHtml = stagesList
@@ -1476,16 +1493,16 @@
       `
       : "";
 
-    state.lastRenderedKey = computeRenderKey(projId, selId, anyRunning, localCloned);
+    state.lastRenderedKey = computeRenderKey(projId, selId, anyRunning, canRunPersistence);
     root.innerHTML = `
       <div class="v2-toolbar">
         <div class="v2-toolbar-left">
           <span class="v2-mode-badge">Persistence</span>
-          <span class="v2-project-chip" id="v2-project-chip" title="${esc(projPath)}">${esc(projName)}</span>
-          ${projPath ? `<span class="v2-project-path">${esc(projPath)}</span>` : ""}
+          <span class="v2-project-chip" id="v2-project-chip" title="${esc(projTitle)}">${esc(projName)}</span>
+          ${projPath ? `<span class="v2-project-path" title="${esc(projTitle)}">${esc(projPath)}</span>` : ""}
         </div>
         <div class="v2-toolbar-right">
-          <button type="button" class="btn-secondary" id="btn-pers-check-prs" ${state.busy || !localCloned ? "disabled" : ""} title="Check GitHub pull requests for [PERSISTENT] right now">
+          <button type="button" class="btn-secondary" id="btn-pers-check-prs" ${state.busy || !canRunPersistence ? "disabled" : ""} title="Check GitHub pull requests for [PERSISTENT] right now">
             <svg class="ui-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="4.5" cy="3.8" r="1.5" stroke="currentColor" stroke-width="1.4"/><circle cx="4.5" cy="12.2" r="1.5" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="12.2" r="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 5.3v5.4M11.5 10.7V6.3A2.3 2.3 0 0 0 9.2 4H7.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             <span>Check PRs Now</span>
           </button>
@@ -1497,7 +1514,7 @@
         </div>
       </div>
 
-      ${renderPrWatchStripHtml(localCloned, anyRunning)}
+      ${renderPrWatchStripHtml(canRunPersistence, anyRunning)}
 
       <div class="pers-stage-track" aria-label="Persistence pipeline stages">
         ${trackHtml}
@@ -1507,7 +1524,7 @@
 
       <div class="pers-content-grid">
         <section class="pers-card pers-config-card" aria-label="Selected Stage Configuration">
-          ${renderStageControlPanel(selId, selRec, cfg, settings, localCloned, anyRunning, feedbackHtml)}
+          ${renderStageControlPanel(selId, selRec, cfg, settings, canRunPersistence, anyRunning, feedbackHtml)}
         </section>
 
         <section class="pers-card pers-telemetry-card" aria-label="Stage Live Output & Status">

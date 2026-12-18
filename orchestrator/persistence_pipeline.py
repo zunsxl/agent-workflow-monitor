@@ -639,6 +639,199 @@ def _state_file(orch_dir: Path) -> Path:
     return _state_dir(orch_dir) / "state.json"
 
 
+def persistence_workspaces_root() -> Path:
+    """Root directory where Persistence Pipeline stores isolated remote-tracking clones."""
+    explicit = (os.environ.get("WORKFLOW_PERSISTENCE_WORKSPACES_DIR") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg_cache = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+    return base / "agent-workflow-monitor" / "workspaces"
+
+
+def _workspace_key(project: dict[str, Any], remote_url: str) -> str:
+    raw_label = str(project.get("github_slug") or project.get("id") or project.get("name") or "repo").strip()
+    safe_label = re.sub(r"[^a-zA-Z0-9._-]+", "__", raw_label).strip("._-") or "repo"
+    url_hash = hashlib.sha256(remote_url.strip().encode("utf-8")).hexdigest()[:10]
+    return f"{safe_label}-{url_hash}"
+
+
+def _is_network_git_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return u.startswith(("https://", "http://", "ssh://", "git://", "git@"))
+
+
+def _resolve_remote_url(project: dict[str, Any]) -> str:
+    """Resolve the canonical remote Git URL to track for a project.
+    Uses isolated remote tracking whenever the project has a GitHub slug/URL,
+    is remote-only (`local_cloned=False`), or has a network `origin` remote."""
+    gh_url = str(project.get("github_url") or "").strip()
+    slug = str(project.get("github_slug") or "").strip()
+    has_gh_meta = bool(gh_url or (slug and platform_proc.valid_github_slug(slug)))
+    is_remote_only = project.get("local_cloned", True) is False
+
+    origin_url = ""
+    local_raw = str(project.get("path") or "").strip()
+    if local_raw:
+        local_dir = Path(local_raw)
+        if local_dir.is_dir():
+            try:
+                p = _run_cmd(["git", "-C", str(local_dir), "remote", "get-url", "origin"], cwd=local_dir, timeout=10)
+                if p.returncode == 0 and (p.stdout or "").strip():
+                    origin_url = (p.stdout or "").strip()
+            except Exception:
+                pass
+
+    if has_gh_meta or is_remote_only:
+        if origin_url:
+            return origin_url
+        if gh_url:
+            return gh_url if gh_url.endswith(".git") else f"{gh_url.rstrip('/')}.git"
+        if slug and platform_proc.valid_github_slug(slug):
+            return f"https://github.com/{slug}.git"
+    if _is_network_git_url(origin_url):
+        return origin_url
+    return ""
+
+
+def _resolve_orch_dir(project: dict[str, Any]) -> Path | None:
+    """Resolve the orchestrator state/log directory for a project (works for remote-only projects too)."""
+    raw_orch = str(project.get("orch_dir") or "").strip()
+    if raw_orch:
+        return Path(raw_orch)
+    raw_path = str(project.get("path") or "").strip()
+    if raw_path:
+        pdir = Path(raw_path)
+        if pdir.is_dir():
+            return pdir / ".orchestrator"
+    remote_url = _resolve_remote_url(project)
+    if remote_url:
+        return persistence_workspaces_root() / "_state" / _workspace_key(project, remote_url)
+    return None
+
+
+def _resolve_monitor_workspace_path(project: dict[str, Any]) -> tuple[Path | None, bool, str]:
+    """Return `(workspace_path, is_remote_isolated, remote_url)` for a project.
+    Whenever a project has a remote repository, Persistence Pipeline runs inside its
+    own isolated remote-tracking clone so local branch switches or uncommitted edits
+    in the user's checkout can never interfere with PR verification."""
+    remote_url = _resolve_remote_url(project)
+    if remote_url:
+        ws_dir = persistence_workspaces_root() / _workspace_key(project, remote_url)
+        return ws_dir, True, remote_url
+    raw_path = str(project.get("path") or "").strip()
+    if raw_path:
+        return Path(raw_path), False, ""
+    return None, False, ""
+
+
+def _local_git_common_dir(local_dir: Path) -> Path | None:
+    try:
+        p = _run_cmd(["git", "-C", str(local_dir), "rev-parse", "--git-common-dir"], cwd=local_dir, timeout=10)
+        if p.returncode != 0:
+            return None
+        raw = (p.stdout or "").strip()
+        if not raw:
+            return None
+        gd = Path(raw)
+        return gd if gd.is_absolute() else (local_dir / gd).resolve()
+    except Exception:
+        return None
+
+
+def _sync_isolated_workspace_git_config(ws_dir: Path, local_dir: Path | None) -> None:
+    """Configure LFS object cache sharing (if local LFS cache exists) and copy repo-local
+    git user identity so isolated clones avoid re-downloading multi-GB LFS blobs."""
+    try:
+        # 1. Reuse local LFS object storage if available; unset if stale/deleted
+        cur_lfs = _run_cmd(["git", "-C", str(ws_dir), "config", "--local", "--get", "lfs.storage"], cwd=ws_dir, timeout=10)
+        cur_lfs_path = (cur_lfs.stdout or "").strip() if cur_lfs.returncode == 0 else ""
+        desired_lfs = ""
+        if local_dir is not None and local_dir.is_dir():
+            common_dir = _local_git_common_dir(local_dir)
+            if common_dir is not None and (common_dir / "lfs").is_dir():
+                desired_lfs = str((common_dir / "lfs").resolve())
+        if desired_lfs:
+            if cur_lfs_path != desired_lfs:
+                _run_cmd(["git", "-C", str(ws_dir), "config", "--local", "lfs.storage", desired_lfs], cwd=ws_dir, timeout=10)
+        elif cur_lfs_path and not Path(cur_lfs_path).is_dir():
+            _run_cmd(["git", "-C", str(ws_dir), "config", "--local", "--unset", "lfs.storage"], cwd=ws_dir, timeout=10)
+
+        # 2. Propagate repo-local user.name / user.email if set on local checkout (helpful in tests & per-repo identities)
+        if local_dir is not None and local_dir.is_dir():
+            for key in ("user.name", "user.email"):
+                existing = _run_cmd(["git", "-C", str(ws_dir), "config", "--local", "--get", key], cwd=ws_dir, timeout=10)
+                if existing.returncode == 0 and (existing.stdout or "").strip():
+                    continue
+                src = _run_cmd(["git", "-C", str(local_dir), "config", "--local", "--get", key], cwd=local_dir, timeout=10)
+                val = (src.stdout or "").strip() if src.returncode == 0 else ""
+                if val:
+                    _run_cmd(["git", "-C", str(ws_dir), "config", "--local", key, val], cwd=ws_dir, timeout=10)
+    except Exception:
+        pass
+
+
+def _ensure_monitor_workspace(project: dict[str, Any]) -> tuple[bool, Path | None, bool, str]:
+    """Ensure the monitor's isolated remote-tracking workspace exists and is ready.
+    Returns `(ok, exec_dir, is_remote_isolated, error_message)`."""
+    ws_dir, is_isolated, remote_url = _resolve_monitor_workspace_path(project)
+    if ws_dir is None:
+        return False, None, False, "Project has neither a remote repository URL nor a local directory."
+    if not is_isolated:
+        if not ws_dir.is_dir():
+            return False, None, False, f"Project directory does not exist: {ws_dir}"
+        return True, ws_dir, False, ""
+
+    local_raw = str(project.get("path") or "").strip()
+    local_dir = Path(local_raw) if (local_raw and project.get("local_cloned", True) and Path(local_raw).is_dir()) else None
+
+    is_valid_repo = False
+    if ws_dir.is_dir() and (ws_dir / ".git").exists():
+        chk = _run_cmd(["git", "-C", str(ws_dir), "rev-parse", "--git-dir"], cwd=ws_dir, timeout=15)
+        is_valid_repo = chk.returncode == 0
+
+    if not is_valid_repo:
+        if ws_dir.exists():
+            shutil.rmtree(ws_dir, ignore_errors=True)
+        ws_dir.parent.mkdir(parents=True, exist_ok=True)
+        clone_cmd = ["git", "clone", "--no-checkout"]
+        if local_dir is not None and (local_dir / ".git").exists():
+            clone_cmd.extend(["--reference-if-able", str(local_dir), "--dissociate"])
+        clone_cmd.extend(["--", remote_url, str(ws_dir)])
+        cl = _run_cmd(clone_cmd, cwd=ws_dir.parent, timeout=300)
+        if cl.returncode != 0:
+            err_txt = (cl.stderr or cl.stdout or "git clone failed").strip()
+            shutil.rmtree(ws_dir, ignore_errors=True)
+            return False, None, True, f"Failed to initialize isolated remote workspace from {remote_url}: {err_txt[:400]}"
+    else:
+        cur_url_p = _run_cmd(["git", "-C", str(ws_dir), "remote", "get-url", "origin"], cwd=ws_dir, timeout=10)
+        cur_url = (cur_url_p.stdout or "").strip() if cur_url_p.returncode == 0 else ""
+        if cur_url and cur_url != remote_url:
+            _run_cmd(["git", "-C", str(ws_dir), "remote", "set-url", "origin", remote_url], cwd=ws_dir, timeout=10)
+
+    _sync_isolated_workspace_git_config(ws_dir, local_dir)
+    return True, ws_dir, True, ""
+
+
+def _ensure_workspace_has_head(exec_dir: Path, active_pr: dict[str, Any] | None = None, *, is_isolated: bool = False) -> tuple[bool, str]:
+    """Ensure a freshly cloned `--no-checkout` isolated workspace has a checked-out HEAD before running a stage."""
+    if not is_isolated:
+        return True, ""
+    head_p = _run_cmd(["git", "-C", str(exec_dir), "rev-parse", "--verify", "HEAD"], cwd=exec_dir, timeout=15)
+    if head_p.returncode == 0:
+        return True, ""
+    if isinstance(active_pr, dict) and int(active_pr.get("number") or 0) > 0:
+        co_ok, _, co_err = _checkout_pr_branch(exec_dir, active_pr, clean_workspace=True)
+        return co_ok, co_err
+    for ref in ("origin/HEAD", "origin/main", "origin/master"):
+        ver = _run_cmd(["git", "-C", str(exec_dir), "rev-parse", "--verify", ref], cwd=exec_dir, timeout=10)
+        if ver.returncode == 0:
+            co = _run_cmd(["git", "-C", str(exec_dir), "checkout", "--detach", ref], cwd=exec_dir, timeout=60)
+            if co.returncode == 0:
+                return True, ""
+    return False, "Isolated workspace has no checked-out commit and no active PR."
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     for cand in (path, path.with_name(path.name + ".bak")):
         if not cand.is_file():
@@ -1907,9 +2100,16 @@ def _cleanup_stale_persistence_branches(project_dir: Path, *, keep_branch: str =
         pass
 
 
-def _checkout_pr_branch(project_dir: Path, pr: dict[str, Any]) -> tuple[bool, str, str]:
+def _checkout_pr_branch(
+    project_dir: Path,
+    pr: dict[str, Any],
+    *,
+    clean_workspace: bool = False,
+) -> tuple[bool, str, str]:
     """Fetch and check out the PR head branch in `project_dir`, verifying `head_sha`
     to prevent fork PR branch shadowing and cleaning up stale `persistence/pr-*` branches.
+    When `clean_workspace=True` (monitor-managed isolated remote clone), cleans leftover
+    artifacts and syncs local `base_branch` to `origin/<base_branch>`.
     Returns (ok, checked_out_branch, error_message).
     """
     pr_num = int(pr.get("number") or 0)
@@ -1934,22 +2134,28 @@ def _checkout_pr_branch(project_dir: Path, pr: dict[str, Any]) -> tuple[bool, st
         return bool(actual_sha) and (actual_sha == expected_sha or actual_sha.startswith(expected_sha))
 
     try:
-        porcelain = _run_cmd(
-            ["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"],
-            cwd=project_dir,
-            timeout=20,
-        )
-        if porcelain.returncode != 0:
-            err_txt = (porcelain.stderr or porcelain.stdout).strip()
-            if "not a git repository" in err_txt.lower():
-                return False, "", f"Project directory is not a Git repository: {project_dir}"
-            return False, "", f"git status failed: {err_txt}"
-        if porcelain.stdout.strip():
-            return (
-                False,
-                "",
-                f"Cannot grab PR #{pr_num}: working tree has uncommitted changes. Commit, stash, or clean them first.",
+        if clean_workspace:
+            has_head = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify", "HEAD"], cwd=project_dir, timeout=15)
+            if has_head.returncode == 0:
+                _run_cmd(["git", "-C", str(project_dir), "reset", "--hard", "HEAD"], cwd=project_dir, timeout=60)
+                _run_cmd(["git", "-C", str(project_dir), "clean", "-fd"], cwd=project_dir, timeout=60)
+        else:
+            porcelain = _run_cmd(
+                ["git", "-C", str(project_dir), "status", "--porcelain", "--", ".", ":!.orchestrator"],
+                cwd=project_dir,
+                timeout=20,
             )
+            if porcelain.returncode != 0:
+                err_txt = (porcelain.stderr or porcelain.stdout).strip()
+                if "not a git repository" in err_txt.lower():
+                    return False, "", f"Project directory is not a Git repository: {project_dir}"
+                return False, "", f"git status failed: {err_txt}"
+            if porcelain.stdout.strip():
+                return (
+                    False,
+                    "",
+                    f"Cannot grab PR #{pr_num}: working tree has uncommitted changes. Commit, stash, or clean them first.",
+                )
 
         checked_out = False
         last_err = ""
@@ -2075,6 +2281,14 @@ def _checkout_pr_branch(project_dir: Path, pr: dict[str, Any]) -> tuple[bool, st
 
         cur_p = _run_cmd(["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout=15)
         actual_branch = cur_p.stdout.strip() if cur_p.returncode == 0 else head_branch
+        if clean_workspace and base_branch and actual_branch != base_branch:
+            remote_base_sha = _rev_parse_commit(f"refs/remotes/origin/{base_branch}")
+            if remote_base_sha:
+                _run_cmd(
+                    ["git", "-C", str(project_dir), "branch", "-f", "--", base_branch, f"refs/remotes/origin/{base_branch}"],
+                    cwd=project_dir,
+                    timeout=15,
+                )
         _cleanup_stale_persistence_branches(project_dir, keep_branch=actual_branch)
         return True, (actual_branch or head_branch), ""
     except Exception as exc:
@@ -2583,8 +2797,10 @@ def get_persistence_state(
     selected_remediation: str | None = None,
 ) -> dict[str, Any]:
     project_id = str(project.get("id") or "")
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
-    project_dir = Path(project["path"]) if project.get("path") else None
+    orch_dir = _resolve_orch_dir(project)
+    ws_dir, is_isolated, remote_url = _resolve_monitor_workspace_path(project)
+    local_dir = Path(project["path"]) if project.get("path") else None
+    project_dir = ws_dir if (ws_dir is not None and ws_dir.is_dir()) else local_dir
     run_script, next_ver_script = get_skill_scripts()
     clamped_tail = max(10, min(int(tail_lines), 1000))
     sel_stage_clean = str(selected_stage or "").strip().lower()
@@ -2593,7 +2809,11 @@ def get_persistence_state(
     sel_rem_clean = str(selected_remediation or "").strip()
 
     # Resolve workspace_root outside locks so git subprocesses never block lock holders
-    ws_root = _cached_workspace_root(project_dir)
+    ws_root = (
+        ws_dir.resolve()
+        if (is_isolated and ws_dir is not None)
+        else _cached_workspace_root(project_dir)
+    )
 
     with _get_project_lock(project_id):
         st = _load_project_state(orch_dir)
@@ -2720,8 +2940,11 @@ def get_persistence_state(
             "id": project_id,
             "name": project.get("display_name") or project.get("name") or project_id,
             "path": project.get("path") or "",
-            "github_slug": project.get("github_slug") or "",
+            "github_slug": project.get("github_slug") or _resolve_github_slug(project, local_dir),
             "local_cloned": bool(project.get("local_cloned", True)),
+            "has_remote": bool(remote_url),
+            "workspace_mode": "remote-isolated" if is_isolated else "local",
+            "workspace_path": str(ws_dir) if ws_dir is not None else "",
         },
         "config": {
             "thinking_levels": list(THINKING_LEVELS),
@@ -4720,15 +4943,18 @@ def activate_pr(
     force: bool = False,
     include_state: bool = True,
 ) -> tuple[int, dict[str, Any]]:
-    """Grab an open [PERSISTENT] pull request, check out its branch, and immediately activate Orchestrator."""
+    """Grab an open [PERSISTENT] pull request, check out its branch in the monitor's
+    isolated remote-tracking workspace, and immediately activate Orchestrator."""
     project_id = str(project.get("id") or "")
-    if not project.get("local_cloned", True) or not project.get("path"):
-        return 400, {"error": "Project is not cloned locally. Clone it first before activating a PR."}
+    ws_dir, is_isolated, _remote_url = _resolve_monitor_workspace_path(project)
+    orch_dir = _resolve_orch_dir(project)
+    if ws_dir is None or orch_dir is None:
+        return 400, {"error": "Project has neither a remote repository nor a local checkout."}
+    if not is_isolated and not ws_dir.is_dir():
+        return 400, {"error": f"Project directory does not exist: {ws_dir}"}
 
-    project_dir = Path(project["path"])
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else (project_dir / ".orchestrator")
-    if not project_dir.is_dir():
-        return 400, {"error": f"Project directory does not exist: {project_dir}"}
+    local_dir = Path(project["path"]) if project.get("path") else None
+    trust_dir = ws_dir if ws_dir.is_dir() else (local_dir if (local_dir and local_dir.is_dir()) else None)
 
     pr_num = int(pr.get("number") or 0)
     pr_title = str(pr.get("title") or "").strip()
@@ -4737,11 +4963,11 @@ def activate_pr(
     if not force and not is_persistence_pr_title(pr_title):
         return 400, {"error": f"PR #{pr_num} title does not contain {PR_TITLE_MARKER}."}
     if not force:
-        trusted, trust_err = _check_pr_trust(pr, project_dir=project_dir)
+        trusted, trust_err = _check_pr_trust(pr, project_dir=trust_dir)
         if not trusted:
             return 403, {"error": f"PR #{pr_num}: {trust_err}"}
 
-    root = _cached_workspace_root(project_dir) or codex_guard.workspace_root(project_dir).resolve()
+    root = ws_dir.resolve() if is_isolated else (_cached_workspace_root(ws_dir) or codex_guard.workspace_root(ws_dir).resolve())
     active_ctx: dict[str, Any] = {
         "stage_id": ORCHESTRATOR_STAGE_ID,
         "run_id": f"pr-{pr_num}-{uuid.uuid4().hex[:6]}",
@@ -4762,14 +4988,14 @@ def activate_pr(
             project_id,
             orch_dir,
             st,
-            project_dir=project_dir,
+            project_dir=ws_dir if ws_dir.is_dir() else None,
             workspace_root=root,
             check_pipeline_lease=False,
         )
         busy, busy_stage = _is_project_busy_locked(
             project_id,
             st,
-            project_dir=project_dir,
+            project_dir=ws_dir if ws_dir.is_dir() else None,
             workspace_root=root,
             check_pipeline_lease=False,
         )
@@ -4783,8 +5009,20 @@ def activate_pr(
 
     worker_started = False
     try:
-        # Fetch and check out the PR branch outside locks while holding the pipeline lease + _ACTIVE_RUNS slot
-        co_ok, checked_out_branch, co_err = _checkout_pr_branch(project_dir, pr)
+        # Ensure isolated remote workspace and fetch/check out the PR branch outside locks
+        ws_ok, exec_dir, exec_isolated, ws_err = _ensure_monitor_workspace(project)
+        if not ws_ok or exec_dir is None:
+            with _LOCK:
+                watch_entry = dict(_PR_WATCH_STATUS.get(project_id) or {})
+                watch_entry["last_error"] = ws_err
+                _PR_WATCH_STATUS[project_id] = watch_entry
+            return 400, {"error": ws_err or "Failed to prepare monitor workspace."}
+
+        co_ok, checked_out_branch, co_err = _checkout_pr_branch(
+            exec_dir,
+            pr,
+            clean_workspace=exec_isolated,
+        )
         if not co_ok:
             with _LOCK:
                 watch_entry = dict(_PR_WATCH_STATUS.get(project_id) or {})
@@ -4794,7 +5032,7 @@ def activate_pr(
 
         grabbed_utc = _utc_now()
         remote_head_branch = str(pr.get("head_branch") or "").strip()
-        resolved_head_sha = str(pr.get("head_sha") or "").strip() or _git_head_sha(project_dir)
+        resolved_head_sha = str(pr.get("head_sha") or "").strip() or _git_head_sha(exec_dir)
         active_pr_record: dict[str, Any] = {
             "number": pr_num,
             "title": pr_title,
@@ -4840,7 +5078,7 @@ def activate_pr(
 
             def _runner() -> None:
                 try:
-                    _run_orchestrator_loop_sync(project_id, project_dir, orch_dir, active_ctx, resume=False)
+                    _run_orchestrator_loop_sync(project_id, exec_dir, orch_dir, active_ctx, resume=False)
                 finally:
                     with _LOCK:
                         if _ACTIVE_RUNS.get(project_id) is active_ctx:
@@ -4886,7 +5124,9 @@ def poll_project_prs(
     """Poll open pull requests for a single project; auto-grab and activate the first matching [PERSISTENT] PR."""
     project_id = str(project.get("id") or "")
     checked_utc = _utc_now()
-    if not project.get("local_cloned", True) or not project.get("path"):
+    ws_dir, is_isolated, remote_url = _resolve_monitor_workspace_path(project)
+    orch_dir = _resolve_orch_dir(project)
+    if ws_dir is None or orch_dir is None:
         return {
             "project": project_id,
             "checked_utc": checked_utc,
@@ -4894,8 +5134,7 @@ def poll_project_prs(
             "activated_pr": None,
             "error": "",
         }
-    project_dir = Path(project["path"])
-    if not project_dir.is_dir():
+    if not is_isolated and not ws_dir.is_dir():
         return {
             "project": project_id,
             "checked_utc": checked_utc,
@@ -4903,8 +5142,9 @@ def poll_project_prs(
             "activated_pr": None,
             "error": "",
         }
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else (project_dir / ".orchestrator")
-    ws_root = _cached_workspace_root(project_dir)
+    local_dir = Path(project["path"]) if project.get("path") else None
+    project_dir = ws_dir if ws_dir.is_dir() else (local_dir if (local_dir and local_dir.is_dir()) else None)
+    ws_root = ws_dir.resolve() if is_isolated else _cached_workspace_root(project_dir)
 
     # Fast-skip GitHub poll if project is already busy (avoid unnecessary gh calls while running)
     if auto_activate:
@@ -5023,10 +5263,15 @@ def poll_project_prs(
 
 
 def poll_and_activate_projects(projects: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Poll all locally cloned projects concurrently for open [PERSISTENT] PRs and immediately activate matching PRs."""
+    """Poll all remote-tracked or locally cloned projects concurrently for open [PERSISTENT] PRs and immediately activate matching PRs."""
     candidates = [
         proj for proj in projects
-        if isinstance(proj, dict) and proj.get("local_cloned", True) and proj.get("path")
+        if isinstance(proj, dict)
+        and (
+            bool(proj.get("github_slug"))
+            or bool(proj.get("github_url"))
+            or (proj.get("local_cloned", True) and bool(proj.get("path")))
+        )
     ]
     if not candidates:
         return []
@@ -5102,12 +5347,12 @@ def start_stage(
         return 400, {"error": f"Unknown Persistence stage: {stage_id}"}
 
     project_id = str(project.get("id") or "")
-    if not project.get("local_cloned", True) or not project.get("path"):
-        return 400, {"error": "Project is not cloned locally."}
-    project_dir = Path(project["path"])
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else (project_dir / ".orchestrator")
-    if not project_dir.is_dir():
-        return 400, {"error": f"Project directory does not exist: {project_dir}"}
+    ws_dir, is_isolated, _remote_url = _resolve_monitor_workspace_path(project)
+    orch_dir = _resolve_orch_dir(project)
+    if ws_dir is None or orch_dir is None:
+        return 400, {"error": "Project has neither a remote repository nor a local checkout."}
+    if not is_isolated and not ws_dir.is_dir():
+        return 400, {"error": f"Project directory does not exist: {ws_dir}"}
 
     prov_clean = str(provider or "").strip()
     mod_clean = str(model or "").strip()
@@ -5120,7 +5365,11 @@ def start_stage(
         if think_clean and think_clean not in PERSISTENCE_VALID_THINKING_LEVELS:
             return 400, {"error": f"Invalid thinking level '{think_clean}' for {sid}."}
 
-    root = _cached_workspace_root(project_dir) or codex_guard.workspace_root(project_dir).resolve()
+    root = ws_dir.resolve() if is_isolated else (_cached_workspace_root(ws_dir) or codex_guard.workspace_root(ws_dir).resolve())
+    ws_ok, exec_dir, exec_isolated, ws_err = _ensure_monitor_workspace(project)
+    if not ws_ok or exec_dir is None:
+        return 400, {"error": ws_err or "Failed to prepare monitor workspace."}
+
     with _get_project_lock(project_id), ExitStack() as startup:
         if startup.enter_context(codex_guard.lease(root, "pipeline")) is None or codex_guard.busy(root):
             return 409, {"error": "Codex or Persistence pipeline is already running in this workspace. Wait for it to finish before retrying."}
@@ -5129,14 +5378,14 @@ def start_stage(
             project_id,
             orch_dir,
             st,
-            project_dir=project_dir,
+            project_dir=exec_dir,
             workspace_root=root,
             check_pipeline_lease=False,
         )
         busy, busy_stage = _is_project_busy_locked(
             project_id,
             st,
-            project_dir=project_dir,
+            project_dir=exec_dir,
             workspace_root=root,
             check_pipeline_lease=False,
         )
@@ -5149,6 +5398,11 @@ def start_stage(
                 return 400, {
                     "error": f"Cannot start Release stage until all verification stages pass. Pending/failed: {', '.join(missing)}."
                 }
+
+        active_pr_snap = dict(st["active_pr"]) if isinstance(st.get("active_pr"), dict) else None
+        head_ok, head_err = _ensure_workspace_has_head(exec_dir, active_pr_snap, is_isolated=exec_isolated)
+        if not head_ok:
+            return 400, {"error": head_err or "Isolated workspace checkout failed."}
 
         st["workspace_root"] = str(root)
         if sid != ORCHESTRATOR_STAGE_ID and (prov_clean or mod_clean or think_clean):
@@ -5184,13 +5438,13 @@ def start_stage(
         def _runner() -> None:
             try:
                 if sid == ORCHESTRATOR_STAGE_ID:
-                    _run_orchestrator_loop_sync(project_id, project_dir, orch_dir, active_ctx, resume=resume)
+                    _run_orchestrator_loop_sync(project_id, exec_dir, orch_dir, active_ctx, resume=resume)
                 elif sid == QUALITY_GATES_STAGE_ID:
-                    _execute_quality_gates_sync(project_id, project_dir, orch_dir, active_ctx)
+                    _execute_quality_gates_sync(project_id, exec_dir, orch_dir, active_ctx)
                 elif sid == RELEASE_STAGE_ID:
-                    _execute_release_stage_sync(project_id, project_dir, orch_dir, active_ctx, is_resume=resume)
+                    _execute_release_stage_sync(project_id, exec_dir, orch_dir, active_ctx, is_resume=resume)
                 else:
-                    _execute_review_stage_sync(sid, project_id, project_dir, orch_dir, active_ctx)
+                    _execute_review_stage_sync(sid, project_id, exec_dir, orch_dir, active_ctx)
             finally:
                 with _LOCK:
                     if _ACTIVE_RUNS.get(project_id) is active_ctx:
@@ -5247,14 +5501,18 @@ def spawn_remediation(
         return 400, {"error": f"Remediation source_stage must be one of: {', '.join(POST_EXEC_STAGE_IDS)}"}
 
     project_id = str(project.get("id") or "")
-    if not project.get("local_cloned", True) or not project.get("path"):
-        return 400, {"error": "Project is not cloned locally."}
-    project_dir = Path(project["path"])
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else (project_dir / ".orchestrator")
-    if not project_dir.is_dir():
-        return 400, {"error": f"Project directory does not exist: {project_dir}"}
+    ws_dir, is_isolated, _remote_url = _resolve_monitor_workspace_path(project)
+    orch_dir = _resolve_orch_dir(project)
+    if ws_dir is None or orch_dir is None:
+        return 400, {"error": "Project has neither a remote repository nor a local checkout."}
+    if not is_isolated and not ws_dir.is_dir():
+        return 400, {"error": f"Project directory does not exist: {ws_dir}"}
 
-    root = _cached_workspace_root(project_dir) or codex_guard.workspace_root(project_dir).resolve()
+    root = ws_dir.resolve() if is_isolated else (_cached_workspace_root(ws_dir) or codex_guard.workspace_root(ws_dir).resolve())
+    ws_ok, exec_dir, exec_isolated, ws_err = _ensure_monitor_workspace(project)
+    if not ws_ok or exec_dir is None:
+        return 400, {"error": ws_err or "Failed to prepare monitor workspace."}
+
     with _get_project_lock(project_id), ExitStack() as startup:
         if startup.enter_context(codex_guard.lease(root, "pipeline")) is None or codex_guard.busy(root):
             return 409, {"error": "Codex or Persistence pipeline is already running in this workspace. Wait for it to finish before retrying."}
@@ -5263,19 +5521,23 @@ def spawn_remediation(
             project_id,
             orch_dir,
             st,
-            project_dir=project_dir,
+            project_dir=exec_dir,
             workspace_root=root,
             check_pipeline_lease=False,
         )
         busy, busy_stage = _is_project_busy_locked(
             project_id,
             st,
-            project_dir=project_dir,
+            project_dir=exec_dir,
             workspace_root=root,
             check_pipeline_lease=False,
         )
         if busy:
             return 409, {"error": f"Persistence pipeline is already running ({busy_stage}). Stop it first."}
+        active_pr_snap = dict(st["active_pr"]) if isinstance(st.get("active_pr"), dict) else None
+        head_ok, head_err = _ensure_workspace_has_head(exec_dir, active_pr_snap, is_isolated=exec_isolated)
+        if not head_ok:
+            return 400, {"error": head_err or "Isolated workspace checkout failed."}
         st["workspace_root"] = str(root)
         _save_project_state(orch_dir, st)
 
@@ -5303,7 +5565,7 @@ def spawn_remediation(
             try:
                 _execute_remediation_sync(
                     project_id,
-                    project_dir,
+                    exec_dir,
                     orch_dir,
                     source_stage=sid,
                     findings_text=findings_clean,
@@ -5335,7 +5597,7 @@ def spawn_remediation(
 
 def stop_active(project: dict[str, Any], stage_id: str | None = None) -> tuple[int, dict[str, Any]]:
     project_id = str(project.get("id") or "")
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
+    orch_dir = _resolve_orch_dir(project)
 
     procs_to_kill: list[subprocess.Popen[Any]] = []
     jobs_to_wait: list[_WindowsJob] = []
@@ -5431,12 +5693,13 @@ def reset_stage(project: dict[str, Any], stage_id: str) -> tuple[int, dict[str, 
     if sid not in STAGE_SPEC_BY_ID:
         return 400, {"error": f"Unknown Persistence stage: {stage_id}"}
     project_id = str(project.get("id") or "")
-    project_dir = Path(project["path"]) if project.get("path") else None
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
+    ws_dir, is_isolated, _remote_url = _resolve_monitor_workspace_path(project)
+    project_dir = ws_dir if (ws_dir is not None and ws_dir.is_dir()) else None
+    orch_dir = _resolve_orch_dir(project)
     if orch_dir is None:
-        return 400, {"error": "Project is not cloned locally."}
+        return 400, {"error": "Project has neither a remote repository nor a local checkout."}
 
-    ws_root = _cached_workspace_root(project_dir)
+    ws_root = ws_dir.resolve() if (is_isolated and ws_dir is not None) else _cached_workspace_root(project_dir)
     with _get_project_lock(project_id):
         st = _load_project_state(orch_dir)
         st = _reconcile_state_locked(
@@ -5479,9 +5742,9 @@ def set_stage_override(
     if sid == ORCHESTRATOR_STAGE_ID:
         return 400, {"error": "Stage 1 (Orchestrator) is deterministic supervision and does not use a model."}
     project_id = str(project.get("id") or "")
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
+    orch_dir = _resolve_orch_dir(project)
     if orch_dir is None:
-        return 400, {"error": "Project is not cloned locally."}
+        return 400, {"error": "Project has neither a remote repository nor a local checkout."}
 
     if not clear:
         prov_clean = str(provider or "").strip()
@@ -5530,9 +5793,9 @@ def update_settings(
     fast_skip_non_art_pass1: bool | None = None,
 ) -> tuple[int, dict[str, Any]]:
     project_id = str(project.get("id") or "")
-    orch_dir = Path(project["orch_dir"]) if project.get("orch_dir") else None
+    orch_dir = _resolve_orch_dir(project)
     if orch_dir is None:
-        return 400, {"error": "Project is not cloned locally."}
+        return 400, {"error": "Project has neither a remote repository nor a local checkout."}
 
     if stage_remediation_passes is not None and not isinstance(stage_remediation_passes, dict):
         return 400, {"error": "stage_remediation_passes must be an object mapping stage_id to pass count."}

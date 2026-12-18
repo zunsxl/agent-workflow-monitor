@@ -242,7 +242,11 @@ class _LiveMonitorHarness:
         self.project_id = ""
 
     def __enter__(self) -> "_LiveMonitorHarness":
-        merged_env = {"PERSISTENCE_REVIEW_STAGGER_SEC": "0", **self.env_overrides}
+        merged_env = {
+            "PERSISTENCE_REVIEW_STAGGER_SEC": "0",
+            "WORKFLOW_PERSISTENCE_WORKSPACES_DIR": str(self.repo.parent / ".monitor-workspaces"),
+            **self.env_overrides,
+        }
         for k, v in merged_env.items():
             self._prev_env[k] = os.environ.get(k)
             os.environ[k] = v
@@ -399,7 +403,7 @@ if args[:2] == ["pr", "merge"]:
     repo_dir = {str(repo)!r}
     subprocess.run(["git", "-C", repo_dir, "fetch", "-q", "origin", "feat/persistence-42"], check=True)
     subprocess.run(["git", "-C", repo_dir, "checkout", "-q", "main"], check=True)
-    subprocess.run(["git", "-C", repo_dir, "merge", "-q", "--no-ff", "feat/persistence-42", "-m", "Merge PR #42"], check=True)
+    subprocess.run(["git", "-C", repo_dir, "merge", "-q", "--no-ff", "FETCH_HEAD", "-m", "Merge PR #42"], check=True)
     subprocess.run(["git", "-C", repo_dir, "push", "-q", "origin", "main"], check=True)
     print("Merged pull request #42")
     sys.exit(0)
@@ -872,7 +876,9 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                     and s["stages"]["release"]["status"] == "completed"
                 )
                 self.assertEqual(st1["active_pr"]["head_sha"], pr_sha_1)
-                self.assertIn("rev-1", (repo / "app.txt").read_text(encoding="utf-8"))
+                ws1 = Path(st1["project"]["workspace_path"])
+                self.assertIn("rev-1", (ws1 / "app.txt").read_text(encoding="utf-8"))
+                self.assertEqual((repo / "app.txt").read_text(encoding="utf-8"), "initial\n")
 
                 # Poll 3: Same PR #73 with same head_sha -> deduplicated (no duplicate activation!)
                 c3, r3 = h.post_json("/api/persistence/pr-watch/poll", {"project": h.project_id})
@@ -907,7 +913,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                     and s["stages"]["orchestrator"]["status"] == "completed"
                     and s["stages"]["release"]["status"] == "completed"
                 )
-                self.assertIn("rev-2", (repo / "app.txt").read_text(encoding="utf-8"))
+                ws2 = Path(st2["project"]["workspace_path"])
+                self.assertIn("rev-2", (ws2 / "app.txt").read_text(encoding="utf-8"))
                 self.assertEqual(st2["pr_watch"]["processed_prs"]["73"]["head_sha"], pr_sha_2)
 
     def test_e2e_5_per_stage_model_overrides_and_isolated_defaults_propagate_to_pi_profile_argv(self) -> None:
@@ -1620,7 +1627,7 @@ if args[:2] == ["pr", "merge"]:
     repo_dir = {str(repo)!r}
     subprocess.run(["git", "-C", repo_dir, "fetch", "-q", "origin", "feat/premerge-88"], check=True)
     subprocess.run(["git", "-C", repo_dir, "checkout", "-q", "main"], check=True)
-    subprocess.run(["git", "-C", repo_dir, "merge", "-q", "--no-ff", "feat/premerge-88", "-m", "Merge PR #88"], check=True)
+    subprocess.run(["git", "-C", repo_dir, "merge", "-q", "--no-ff", "FETCH_HEAD", "-m", "Merge PR #88"], check=True)
     subprocess.run(["git", "-C", repo_dir, "push", "-q", "origin", "main"], check=True)
     sys.exit(0)
 if args[:2] == ["release", "view"]:
@@ -1731,10 +1738,16 @@ if args[:2] == ["pr", "view"]:
     sys.exit(0)
 if args[:2] == ["pr", "merge"]:
     repo_dir = {str(repo)!r}
-    subprocess.run(["git", "-C", repo_dir, "fetch", "-q", "origin", "feat/recover-91"], check=True)
-    subprocess.run(["git", "-C", repo_dir, "checkout", "-q", "main"], check=True)
-    subprocess.run(["git", "-C", repo_dir, "merge", "-q", "--no-ff", "feat/recover-91", "-m", "Merge PR #91"], check=True)
-    subprocess.run(["git", "-C", repo_dir, "push", "-q", "origin", "main"], check=True)
+    from pathlib import Path
+    merge_dir = Path({str(base)!r}) / ".gh-merge-91"
+    if not merge_dir.exists():
+        subprocess.run(["git", "clone", "-q", {str(bare)!r}, str(merge_dir)], check=True)
+    subprocess.run(["git", "-C", str(merge_dir), "config", "user.email", "gh@example.com"], check=True)
+    subprocess.run(["git", "-C", str(merge_dir), "config", "user.name", "GitHub"], check=True)
+    subprocess.run(["git", "-C", str(merge_dir), "fetch", "-q", "origin", "feat/recover-91"], check=True)
+    subprocess.run(["git", "-C", str(merge_dir), "checkout", "-q", "main"], check=True)
+    subprocess.run(["git", "-C", str(merge_dir), "merge", "-q", "--no-ff", "FETCH_HEAD", "-m", "Merge PR #91"], check=True)
+    subprocess.run(["git", "-C", str(merge_dir), "push", "-q", "origin", "main"], check=True)
     sys.exit(0)
 if args[:2] == ["release", "view"]:
     print("v0.2.1")
@@ -1779,15 +1792,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
             }
             with _LiveMonitorHarness(repo, env, github_slug="zunsxl/e2e-recover") as h:
-                # 1. Dirty uncommitted edit blocks PR grab cleanly (400) without clobbering user's changes
+                # 1. Dirty uncommitted edit on a stale local branch must NOT block remote PR activation or clobber user's local work
                 (repo / "app.txt").write_text("dirty-local-edit\n", encoding="utf-8")
-                c_dirty, dirty_resp = h.post_json("/api/persistence/pr-watch/activate", {"project": h.project_id, "pr_number": 91})
-                self.assertEqual(c_dirty, 400)
-                self.assertIn("uncommitted changes", dirty_resp["error"])
-                self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "stale-old-branch")
-
-                # 2. Clean working tree -> manual activate switches off stale-old-branch onto feat/recover-91 and completes
-                _git(repo, "checkout", "--", "app.txt")
                 c_ok, ok_resp = h.post_json("/api/persistence/pr-watch/activate", {"project": h.project_id, "pr_number": 91})
                 self.assertEqual(c_ok, 200)
                 self.assertEqual(ok_resp["activated_pr"]["number"], 91)
@@ -1798,8 +1804,12 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                     timeout=15.0,
                 )
                 self.assertTrue(st_done["stages"]["release"]["pr_merged"])
-                self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "main")
-                self.assertIn("recovered-change", (repo / "app.txt").read_text(encoding="utf-8"))
+                ws_done = Path(st_done["project"]["workspace_path"])
+                self.assertEqual(_git(ws_done, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "main")
+                self.assertIn("recovered-change", (ws_done / "app.txt").read_text(encoding="utf-8"))
+                # User's local checkout remains completely untouched on stale-old-branch with its dirty edit intact
+                self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "stale-old-branch")
+                self.assertEqual((repo / "app.txt").read_text(encoding="utf-8"), "dirty-local-edit\n")
 
                 # 3. Unknown PR number returns 404 cleanly
                 c_404, _ = h.post_json("/api/persistence/pr-watch/activate", {"project": h.project_id, "pr_number": 9999})
@@ -2051,7 +2061,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                 self.assertEqual(c, 200)
                 self.assertEqual(resp["poll"]["activated_pr"]["number"], 30)
                 self.assertEqual(resp["poll"]["activated_pr"]["head_branch"], "v0.2.6")
-                self.assertEqual(resp["poll"]["activated_pr"]["local_branch"], "persistence/pr-30")
+                # Isolated remote clone checks out v0.2.6 cleanly with zero worktree conflict!
+                self.assertEqual(resp["poll"]["activated_pr"]["local_branch"], "v0.2.6")
 
                 final = h.wait_until(
                     lambda s: s["stages"]["orchestrator"]["status"] in ("completed", "failed", "stopped")
@@ -2071,12 +2082,11 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                 bare_v026_sha = _git(bare, "rev-parse", "refs/heads/v0.2.6").stdout.strip()
                 self.assertNotEqual(bare_v026_sha, pr_sha, "Remediation commit must advance origin/v0.2.6")
 
-                # Local repo is back on main with both PR + remediation files merged, and temporary branch cleaned up
-                self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "main")
-                self.assertIn("from-worktree-v026", (repo / "app.txt").read_text(encoding="utf-8"))
-                self.assertTrue((repo / "wt_fix.txt").is_file())
-                local_branches = _git(repo, "branch", "--list", "persistence/pr-30").stdout.strip()
-                self.assertEqual(local_branches, "")
+                # Isolated workspace is back on main with both PR + remediation files merged
+                ws_wt = Path(final["project"]["workspace_path"])
+                self.assertEqual(_git(ws_wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "main")
+                self.assertIn("from-worktree-v026", (ws_wt / "app.txt").read_text(encoding="utf-8"))
+                self.assertTrue((ws_wt / "wt_fix.txt").is_file())
 
     def test_e2e_16_remediation_push_failure_fails_closed_and_blocks_release(self) -> None:
         """When remote rejects remediation `git push` (non-fast-forward), remediation fails closed

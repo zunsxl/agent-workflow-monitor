@@ -777,8 +777,6 @@ def _dispatch_persistence_post(
     path: str,
     body: dict[str, Any],
     proj: dict[str, Any],
-    project_dir: Path,
-    orch_dir: Path,
 ) -> bool:
     return persistence_routes.handle_post(handler, path, body, proj)
 
@@ -862,12 +860,12 @@ POST_ROUTES: dict[str, tuple[str, Callable[..., bool]]] = {
     "/api/pm-chat/send": ("project", _dispatch_pm_chat_post),
     "/api/pm-chat/stop": ("project", _dispatch_pm_chat_post),
     "/api/pm-chat/reset": ("project", _dispatch_pm_chat_post),
-    "/api/persistence/pr-watch/poll": ("project", _dispatch_persistence_post),
-    "/api/persistence/pr-watch/activate": ("project", _dispatch_persistence_post),
-    "/api/persistence/stage/override": ("project", _dispatch_persistence_post),
-    "/api/persistence/stage/action": ("project", _dispatch_persistence_post),
-    "/api/persistence/remediate": ("project", _dispatch_persistence_post),
-    "/api/persistence/settings": ("project", _dispatch_persistence_post),
+    "/api/persistence/pr-watch/poll": ("persistence", _dispatch_persistence_post),
+    "/api/persistence/pr-watch/activate": ("persistence", _dispatch_persistence_post),
+    "/api/persistence/stage/override": ("persistence", _dispatch_persistence_post),
+    "/api/persistence/stage/action": ("persistence", _dispatch_persistence_post),
+    "/api/persistence/remediate": ("persistence", _dispatch_persistence_post),
+    "/api/persistence/settings": ("persistence", _dispatch_persistence_post),
     "/api/plan/upload": ("project", _dispatch_plan_post),
     "/api/plan/stop": ("project", _dispatch_plan_post),
     "/api/pipeline/start": ("project", _dispatch_pipeline_post),
@@ -1510,9 +1508,14 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         proj, _, err_status, _ = self._resolve_strict_project(project_id)
         if proj is None or err_status != HTTPStatus.OK:
             return None
-        if not proj.get("local_cloned", True) or not str(proj.get("orch_dir") or "").strip():
-            return None
-        orch_dir = Path(proj["orch_dir"]).resolve()
+        raw_orch = str(proj.get("orch_dir") or "").strip()
+        if raw_orch:
+            orch_dir = Path(raw_orch).resolve()
+        else:
+            fallback_orch = persistence_pipeline._resolve_orch_dir(proj)
+            if fallback_orch is None:
+                return None
+            orch_dir = fallback_orch.resolve()
         target = (orch_dir / rel).resolve()
         if target == orch_dir or not is_path_within(target, orch_dir) or not target.is_file():
             return None
@@ -1613,6 +1616,20 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if scope == "project_clone":
             route_fn(self, path, proj)
+            return
+
+        if scope == "persistence":
+            has_remote = bool(str(proj.get("github_slug") or "").strip() or str(proj.get("github_url") or "").strip())
+            has_local = bool(proj.get("local_cloned", True) and proj.get("path"))
+            if not has_remote and not has_local:
+                self.send_json(
+                    {"error": f"Project {proj.get('display_name') or proj['name']} has no remote repository or local checkout."},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            if route_fn(self, path, body, proj):
+                return
+            self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             return
 
         if not proj.get("local_cloned", True) or not proj.get("path"):

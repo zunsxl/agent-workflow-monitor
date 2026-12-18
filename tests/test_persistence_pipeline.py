@@ -273,6 +273,7 @@ exit 0
                     "CODEX_PERSISTENT_EXEC_SKILL_DIR",
                     "CODEX_PERSISTENT_EXEC_LOCK_DIR",
                     "PERSISTENCE_REVIEW_STAGGER_SEC",
+                    "WORKFLOW_PERSISTENCE_WORKSPACES_DIR",
                 )
             }
             os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
@@ -281,6 +282,7 @@ exit 0
             os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
             os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
             os.environ["PERSISTENCE_REVIEW_STAGGER_SEC"] = "0"
+            os.environ["WORKFLOW_PERSISTENCE_WORKSPACES_DIR"] = str(base_dir / "monitor-workspaces")
 
             prev_cfg = server.WorkflowHandler.config
             cfg = server.MonitorConfig([repo], [])
@@ -346,7 +348,13 @@ exit 0
                 self.assertEqual(final_state["stages"]["release"]["status"], "completed")
                 self.assertTrue(final_state["stages"]["release"]["pr_merged"])
                 self.assertEqual(final_state["stages"]["release"]["pr_url"], pr_url)
-                self.assertIn("from-pr", _git(repo, "show", "feat/auto-pers:app.txt").stdout)
+                self.assertEqual(final_state["project"]["workspace_mode"], "remote-isolated")
+                ws_path = Path(final_state["project"]["workspace_path"])
+                self.assertTrue(ws_path.is_dir())
+                self.assertNotEqual(ws_path.resolve(), repo.resolve())
+                self.assertIn("from-pr", _git(ws_path, "show", "feat/auto-pers:app.txt").stdout)
+                # User's local checkout must stay untouched on main
+                self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "main")
                 self.assertIn(f"pr merge {pr_url}", gh_log.read_text(encoding="utf-8"))
 
                 # 2. Polling again with the SAME head_sha does NOT re-trigger PR #42
@@ -364,19 +372,13 @@ exit 0
                 prs[2]["headRefOid"] = pr_sha_2
                 pr_fixture.write_text(json.dumps(prs), encoding="utf-8")
 
-                # Dirty working tree blocks checkout cleanly without marking pr_sha_2 as processed
+                # Dirty files in the user's local checkout must NOT block remote PR activation
                 (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
-                code_dirty, poll_dirty = post_json("/api/persistence/pr-watch/poll", {"project": proj_id})
-                self.assertEqual(code_dirty, 200)
-                self.assertIsNone(poll_dirty["poll"]["activated_pr"])
-                self.assertIn("uncommitted changes", poll_dirty["poll"]["error"])
-                (repo / "dirty.txt").unlink()
-
-                # Now clean -> poll grabs the new revision and activates immediately
                 code3, poll3 = post_json("/api/persistence/pr-watch/poll", {"project": proj_id})
                 self.assertEqual(code3, 200)
                 self.assertIsNotNone(poll3["poll"]["activated_pr"])
                 self.assertEqual(poll3["poll"]["activated_pr"]["head_sha"], pr_sha_2)
+                self.assertTrue((repo / "dirty.txt").is_file(), "User's local dirty file must remain untouched")
 
                 deadline = time.time() + 15.0
                 while time.time() < deadline:
@@ -386,7 +388,7 @@ exit 0
                         break
                     time.sleep(0.02)
                 self.assertEqual(st3["stages"]["orchestrator"]["status"], "completed")
-                self.assertIn("commit-2", _git(repo, "show", "feat/auto-pers:app.txt").stdout)
+                self.assertIn("commit-2", _git(ws_path, "show", "feat/auto-pers:app.txt").stdout)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -753,6 +755,110 @@ cat "$LAST_MSG"
                     os.environ.pop("WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE", None)
                 else:
                     os.environ["WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE"] = prev_pers
+
+    def test_remote_isolated_workspace_ignores_local_dirty_tree_and_supports_remote_only_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base_dir = Path(td)
+            bare = base_dir / "remote.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-q", "-b", "main")
+
+            seed = base_dir / "seed"
+            seed.mkdir()
+            _git(seed, "init", "-q", "-b", "main")
+            with (seed / ".git" / "config").open("a", encoding="utf-8", newline="\n") as cfg_fh:
+                cfg_fh.write("[user]\n\temail = dev@example.com\n\tname = Dev\n")
+            _git(seed, "remote", "add", "origin", str(bare))
+            (seed / "app.txt").write_text("base\n", encoding="utf-8")
+            _make_executable(
+                seed / "tools" / "verify-all.sh",
+                "#!/usr/bin/env bash\nset -euo pipefail\ngrep -q 'remote-pr' app.txt\n",
+            )
+            _git(seed, "add", ".")
+            _git(seed, "commit", "-q", "-m", "initial")
+            _git(seed, "push", "-q", "-u", "origin", "main")
+
+            # Local user checkout with dirty uncommitted edits and a different branch
+            local_repo = base_dir / "local-checkout"
+            _git(base_dir, "clone", "-q", str(bare), str(local_repo))
+            _git(local_repo, "checkout", "-q", "-b", "user/local-wip")
+            (local_repo / "app.txt").write_text("UNCOMMITTED LOCAL WIP\n", encoding="utf-8")
+            (local_repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+            (local_repo / ".orchestrator").mkdir()
+
+            # Push PR branch directly to remote
+            _git(seed, "checkout", "-q", "-b", "feat/remote-pr")
+            (seed / "app.txt").write_text("base\nremote-pr\n", encoding="utf-8")
+            _git(seed, "add", "app.txt")
+            _git(seed, "commit", "-q", "-m", "feat: remote PR change")
+            _git(seed, "push", "-q", "-u", "origin", "feat/remote-pr")
+            pr_sha = _git(seed, "rev-parse", "HEAD").stdout.strip()
+
+            prev_ws_env = os.environ.get("WORKFLOW_PERSISTENCE_WORKSPACES_DIR")
+            os.environ["WORKFLOW_PERSISTENCE_WORKSPACES_DIR"] = str(base_dir / "ws-cache")
+            try:
+                # 1. Local checkout exists with dirty tree & different branch -> isolated workspace clones remote cleanly
+                proj_with_local = {
+                    "id": "demo-local",
+                    "name": "demo-local",
+                    "display_name": "zunsxl/demo-remote",
+                    "path": str(local_repo),
+                    "orch_dir": str(local_repo / ".orchestrator"),
+                    "github_slug": "zunsxl/demo-remote",
+                    "github_url": str(bare),
+                    "local_cloned": True,
+                }
+                ok, exec_dir, is_iso, err = persistence_pipeline._ensure_monitor_workspace(proj_with_local)
+                self.assertTrue(ok, err)
+                self.assertTrue(is_iso)
+                assert exec_dir is not None
+                self.assertNotEqual(exec_dir.resolve(), local_repo.resolve())
+
+                co_ok, br, co_err = persistence_pipeline._checkout_pr_branch(
+                    exec_dir,
+                    {"number": 7, "head_branch": "feat/remote-pr", "base_branch": "main", "head_sha": pr_sha},
+                    clean_workspace=True,
+                )
+                self.assertTrue(co_ok, co_err)
+                self.assertEqual(br, "feat/remote-pr")
+                self.assertEqual(_git(exec_dir, "rev-parse", "HEAD").stdout.strip(), pr_sha)
+                # User's local checkout must remain untouched on user/local-wip with its dirty files intact!
+                self.assertEqual(_git(local_repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "user/local-wip")
+                self.assertEqual((local_repo / "app.txt").read_text(encoding="utf-8"), "UNCOMMITTED LOCAL WIP\n")
+                self.assertTrue((local_repo / "untracked.txt").is_file())
+
+                # 2. Remote-only project (local_cloned=False, path="", orch_dir="") works completely without a local clone
+                proj_remote_only = {
+                    "id": "demo-remote-only",
+                    "name": "demo-remote-only",
+                    "display_name": "zunsxl/demo-remote",
+                    "path": "",
+                    "orch_dir": "",
+                    "github_slug": "zunsxl/demo-remote",
+                    "github_url": str(bare),
+                    "local_cloned": False,
+                }
+                st = persistence_pipeline.get_persistence_state(proj_remote_only)
+                self.assertEqual(st["project"]["workspace_mode"], "remote-isolated")
+                self.assertTrue(st["project"]["has_remote"])
+                self.assertFalse(st["project"]["local_cloned"])
+
+                ok2, exec_dir2, is_iso2, err2 = persistence_pipeline._ensure_monitor_workspace(proj_remote_only)
+                self.assertTrue(ok2, err2)
+                self.assertTrue(is_iso2)
+                assert exec_dir2 is not None
+                co_ok2, _, co_err2 = persistence_pipeline._checkout_pr_branch(
+                    exec_dir2,
+                    {"number": 7, "head_branch": "feat/remote-pr", "base_branch": "main", "head_sha": pr_sha},
+                    clean_workspace=True,
+                )
+                self.assertTrue(co_ok2, co_err2)
+                self.assertEqual(_git(exec_dir2, "rev-parse", "HEAD").stdout.strip(), pr_sha)
+            finally:
+                if prev_ws_env is None:
+                    os.environ.pop("WORKFLOW_PERSISTENCE_WORKSPACES_DIR", None)
+                else:
+                    os.environ["WORKFLOW_PERSISTENCE_WORKSPACES_DIR"] = prev_ws_env
 
 
 if __name__ == "__main__":
