@@ -511,10 +511,41 @@ def _normalize_pipeline_mode(raw: str | None) -> str:
     return "standard"
 
 
+_AGY_EFFORT_SUFFIX_MAP: dict[str, str] = {
+    "off": "off",
+    "none": "off",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max",
+}
+_DEFAULT_AGY_THINKING_LEVELS: tuple[str, ...] = ("off", "low", "medium", "high", "xhigh", "max")
+
+
+def _split_agy_model_effort_suffix(model_id: str) -> tuple[str, str | None]:
+    """Split a trailing '-<effort>' suffix emitted by `agy models`.
+
+    Example: 'gemini-4-neon-high' -> ('gemini-4-neon', 'high').
+    Models without an effort suffix (e.g. 'gemini-pro-orchestrator-neon') are returned unchanged.
+    """
+    raw = str(model_id or "").strip()
+    if "-" not in raw:
+        return raw, None
+    base, suffix = raw.rsplit("-", 1)
+    if not base:
+        return raw, None
+    mapped = _AGY_EFFORT_SUFFIX_MAP.get(suffix.lower())
+    if mapped is not None:
+        return base, mapped
+    return raw, None
+
+
 def _compute_models_cache_sig(agent_dir: Path) -> tuple[Any, ...]:
     custom_file = Path(os.environ["WORKFLOW_MODELS_CATALOG_FILE"]).expanduser() if os.environ.get("WORKFLOW_MODELS_CATALOG_FILE") else None
     return (
-        "native-v1",
+        "native-v2",
         str(agent_runtime.resolve_runtime_binary("agy") or ""),
         str(agent_runtime.resolve_runtime_binary("codex") or ""),
         _file_mtime_ns(custom_file) if custom_file else 0,
@@ -522,7 +553,14 @@ def _compute_models_cache_sig(agent_dir: Path) -> tuple[Any, ...]:
 
 
 def _discover_agy_cli_models() -> list[dict[str, Any]]:
-    """Best-effort discovery of Antigravity models via `agy models`."""
+    """Best-effort discovery of Antigravity models via `agy models`.
+
+    `agy models` enumerates each model+effort variant as a separate slug
+    (e.g. `gemini-4-neon-low`, `gemini-4-neon-medium`, `gemini-4-neon-high`,
+    `gemini-4-neon-xhigh`). Collapse effort-suffixed slugs back into their base
+    model ID and aggregate the advertised thinking levels per base model so the
+    Model and Thinking selectors stay separate.
+    """
     agy_bin = agent_runtime.resolve_runtime_binary("agy")
     if not agy_bin:
         return []
@@ -530,8 +568,8 @@ def _discover_agy_cli_models() -> list[dict[str, Any]]:
         out = srv_attr("run_cmd", run_cmd)([agy_bin, "models"], timeout=6.0, env=_clean_pi_child_env())
     except Exception:
         return []
-    found: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    grouped: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
     for raw_line in (out or "").splitlines():
         line = raw_line.strip()
         if not line or line.lower().startswith(("fetching", "error:", "please sign in", "available", "model ", "---")):
@@ -541,16 +579,34 @@ def _discover_agy_cli_models() -> list[dict[str, Any]]:
             continue
         if tok.lower() in ("name", "id", "provider", "description", "status"):
             continue
-        if tok.lower() not in seen:
-            seen.add(tok.lower())
-            found.append(
-                {
-                    "provider": "antigravity",
-                    "model": tok,
-                    "thinking": True,
-                    "thinking_levels": ["off", "low", "medium", "high", "xhigh", "max"],
-                }
-            )
+        base_model, effort = _split_agy_model_effort_suffix(tok)
+        if not base_model or not valid_cli_value(base_model):
+            continue
+        key = base_model.lower()
+        if key not in grouped:
+            grouped[key] = {"model": base_model, "levels": set()}
+            order.append(key)
+        if effort is not None:
+            grouped[key]["levels"].add(effort)
+
+    found: list[dict[str, Any]] = []
+    for key in order:
+        info = grouped[key]
+        raw_levels: set[str] = info["levels"]
+        if raw_levels:
+            t_levels = [lvl for lvl in VALID_THINKING_LEVELS if lvl in raw_levels]
+        else:
+            t_levels = list(_DEFAULT_AGY_THINKING_LEVELS)
+        if not t_levels:
+            t_levels = list(_DEFAULT_AGY_THINKING_LEVELS)
+        found.append(
+            {
+                "provider": "antigravity",
+                "model": info["model"],
+                "thinking": t_levels != ["off"],
+                "thinking_levels": t_levels,
+            }
+        )
     return found
 
 

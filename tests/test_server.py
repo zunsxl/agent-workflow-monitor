@@ -4273,6 +4273,73 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 finally:
                     server._MODELS_CACHE = prev_cache
 
+    def test_list_available_models_collapses_agy_effort_suffixed_slugs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            agy_output = "\n".join(
+                [
+                    "Fetching available models...",
+                    "gemini-4-neon-high",
+                    "gemini-4-neon-xhigh",
+                    "gemini-4-neon-medium",
+                    "gemini-4-neon-low",
+                    "gemini-4-carbon-medium",
+                    "gemini-4-carbon-high",
+                    "gemini-4-carbon-low",
+                    "gemini-pro-orchestrator-neon",
+                    "gemini-pro-orchestrator",
+                    "claude-opus-5-5-low",
+                    "claude-opus-5-5-medium",
+                    "claude-opus-5-5-high",
+                ]
+            )
+            prev_cache = server._MODELS_CACHE
+            server._MODELS_CACHE = None
+            env_patch = {k: v for k, v in os.environ.items() if k != "WORKFLOW_MODELS_CATALOG_FILE"}
+            with mock.patch.dict(os.environ, env_patch, clear=True), \
+                 mock.patch("orchestrator.agent_runtime.resolve_runtime_binary", side_effect=lambda rt: "/usr/bin/agy" if rt == "agy" else "/usr/bin/codex"), \
+                 mock.patch.object(server, "run_cmd", return_value=agy_output):
+                try:
+                    res = server.list_available_models(repo)
+                    agy_models = res["providers"]["antigravity"]
+                    self.assertEqual(
+                        agy_models,
+                        [
+                            "gemini-4-neon",
+                            "gemini-4-carbon",
+                            "gemini-pro-orchestrator-neon",
+                            "gemini-pro-orchestrator",
+                            "claude-opus-5-5",
+                            "gemini-4-hydrogen",
+                        ],
+                    )
+                    for suffixed in (
+                        "gemini-4-neon-high",
+                        "gemini-4-neon-xhigh",
+                        "gemini-4-carbon-medium",
+                        "claude-opus-5-5-low",
+                    ):
+                        self.assertNotIn(suffixed, agy_models)
+                    self.assertEqual(
+                        res["model_thinking_levels"]["antigravity/gemini-4-neon"],
+                        ["low", "medium", "high", "xhigh"],
+                    )
+                    self.assertEqual(
+                        res["model_thinking_levels"]["antigravity/gemini-4-carbon"],
+                        ["low", "medium", "high"],
+                    )
+                    self.assertEqual(
+                        res["model_thinking_levels"]["antigravity/claude-opus-5-5"],
+                        ["low", "medium", "high"],
+                    )
+                    self.assertEqual(
+                        res["model_thinking_levels"]["antigravity/gemini-pro-orchestrator-neon"],
+                        ["off", "low", "medium", "high", "xhigh", "max"],
+                    )
+                finally:
+                    server._MODELS_CACHE = prev_cache
+
     def test_overseer_lifecycle_wake_on_pm_grab_stay_awake_on_failure_and_sleep_only_on_release_and_merge(self):
         """Overseer agent is permanently retired under the Hard-Strict Baseline (replaced by deterministic watchdog)."""
         self.assertNotIn("/api/overseer", server.GET_ROUTES)
