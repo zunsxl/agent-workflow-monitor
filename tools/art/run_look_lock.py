@@ -274,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
                 proc = subprocess.run(
                     cmd,
                     cwd=str(repo_root),
-                    input=prompt,
+                    input=agent_runtime.format_stdin_prompt(resolved_rt, prompt),
                     text=True,
                     encoding="utf-8",
                     stdout=fh,

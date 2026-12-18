@@ -265,7 +265,9 @@ def build_headless_command(
     """Build a native headless CLI command (``agy`` or ``codex``) for the requested provider.
 
     When ``prompt_arg`` is None, the command reads the prompt from stdin (``-`` for codex,
-    stdin for ``agy -p``).
+    NDJSON ``--input-format stream-json`` for ``agy`` — use :func:`format_stdin_prompt`).
+    When ``prompt_arg`` is provided, ``agy`` receives ``-p=<prompt_arg>`` after all flags so
+    ``-p`` never consumes ``--output-format`` as its prompt value.
     """
     rt = normalize_runtime(provider, runtime)
     prefix = resolve_runtime_command_prefix(rt) if use_resolved_binary else [rt]
@@ -297,10 +299,33 @@ def build_headless_command(
         return rt, cmd
 
     # Default: Google Antigravity CLI (`agy`)
+    # When reading from stdin (prompt_arg is None), `agy` requires `--input-format stream-json`
+    # paired with `--output-format stream-json` (without `-p`, which takes a required string arg).
+    # When an explicit prompt_arg is given, attach it via `-p=<prompt>` after all flags so `-p`
+    # can never consume `--output-format` as its prompt value.
+    if prompt_arg is None:
+        cmd = [
+            *prefix,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+            "--effort",
+            agy_effort_for_thinking(thinking),
+            "--mode",
+            "plan" if read_only else "auto",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+        ]
+        if conversation_id:
+            cmd.extend(["--conversation", conversation_id])
+        return rt, cmd
+
     agy_fmt = output_format if output_format in ("text", "json", "stream-json") else "stream-json"
     cmd = [
         *prefix,
-        "-p",
         "--output-format",
         agy_fmt,
         "--model",
@@ -314,9 +339,22 @@ def build_headless_command(
     ]
     if conversation_id:
         cmd.extend(["--conversation", conversation_id])
-    if prompt_arg is not None:
-        cmd.append(prompt_arg)
+    cmd.append(f"-p={prompt_arg}")
     return rt, cmd
+
+
+def format_stdin_prompt(runtime: str, prompt_text: str) -> str:
+    """Encode ``prompt_text`` for the native CLI's stdin protocol.
+
+    - ``agy`` (``--input-format stream-json``): one NDJSON ``user`` event line.
+    - ``codex`` (``codex exec ... -``): raw UTF-8 prompt text.
+    """
+    if (runtime or "").strip().lower() == "agy":
+        return json.dumps(
+            {"event": "user", "message": {"content": prompt_text}},
+            ensure_ascii=False,
+        ) + "\n"
+    return prompt_text
 
 
 def build_runtime_env(
@@ -366,13 +404,19 @@ def extract_assistant_text_from_jsonl(raw_text: str) -> tuple[str, bool]:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):
+        if not isinstance(obj, dict):
+            continue
+        ev_type = obj.get("type") if isinstance(obj.get("type"), str) else obj.get("event")
+        if not isinstance(ev_type, str):
             continue
         saw_json = True
-        ev_type = obj["type"]
-        # agy / stream-json result event
+        # agy / stream-json result event (`{"event":"result","result":{"response":"..."}}` or `{"type":"result","result":"..."}`)
         if ev_type == "result":
-            res_txt = str(obj.get("result") or obj.get("text") or "").strip()
+            res_val = obj.get("result")
+            if isinstance(res_val, dict):
+                res_txt = str(res_val.get("response") or res_val.get("text") or "").strip()
+            else:
+                res_txt = str(res_val or obj.get("text") or "").strip()
             if res_txt:
                 last_text = res_txt
         # agy / stream-json assistant message event

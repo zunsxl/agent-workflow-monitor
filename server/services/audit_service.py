@@ -363,7 +363,14 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
         if audit_prompt_text:
             audit_prompt_path = audits_dir / f"{kind}-{ts}.prompt.md"
             audit_prompt_path.write_text(audit_prompt_text, encoding="utf-8")
-            prompt_fh = audit_prompt_path.open("r", encoding="utf-8")
+            resolved_rt = agent_runtime.normalize_runtime(eff_provider) if eff_provider else ""
+            formatted_prompt = agent_runtime.format_stdin_prompt(resolved_rt, audit_prompt_text)
+            if formatted_prompt != audit_prompt_text:
+                stdin_path = audits_dir / f"{kind}-{ts}.stdin.jsonl"
+                stdin_path.write_text(formatted_prompt, encoding="utf-8")
+                prompt_fh = stdin_path.open("r", encoding="utf-8")
+            else:
+                prompt_fh = audit_prompt_path.open("r", encoding="utf-8")
         try:
             with log_path.open("w", encoding="utf-8", buffering=1) as lf:
                 lf.write(f"=== AUDIT RUN START kind={kind} utc={ts}Z ===\n")

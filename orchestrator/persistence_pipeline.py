@@ -266,6 +266,16 @@ def _native_agent_command(
     )
 
 
+def _stdin_prompt_file(runtime: str, prompt_path: Path, prompt_text: str) -> Path:
+    """Return the path to pipe to child stdin (NDJSON for ``agy``, raw markdown for ``codex``)."""
+    formatted = agent_runtime.format_stdin_prompt(runtime, prompt_text)
+    if formatted == prompt_text:
+        return prompt_path
+    stdin_path = prompt_path.with_suffix(".stdin.jsonl")
+    stdin_path.write_text(formatted, encoding="utf-8")
+    return stdin_path
+
+
 def _clean_agent_env(*, role: str = "") -> dict[str, str]:
     return agent_runtime.build_runtime_env(role=role)
 
@@ -1220,9 +1230,13 @@ def detect_quality_gate_command(project_dir: Path, base_branch: str = "") -> tup
 
 
 def _extract_text_from_pi_event(ev: dict[str, Any]) -> str | None:
-    ev_type = ev.get("type")
+    ev_type = ev.get("type") if isinstance(ev.get("type"), str) else ev.get("event")
     if ev_type == "result":
-        res_txt = str(ev.get("result") or ev.get("text") or "").strip()
+        res_val = ev.get("result")
+        if isinstance(res_val, dict):
+            res_txt = str(res_val.get("response") or res_val.get("text") or "").strip()
+        else:
+            res_txt = str(res_val or ev.get("text") or "").strip()
         if res_txt:
             return res_txt
     elif ev_type == "assistant":
@@ -1290,7 +1304,7 @@ def extract_pi_assistant_text(raw_output: str) -> str:
         s = line.strip()
         if not s.startswith("{"):
             continue
-        looks_jsonl = '"type"' in s and s.endswith("}")
+        looks_jsonl = ('"type"' in s or '"event"' in s) and s.endswith("}")
         if looks_jsonl:
             json_lines += 1
         if not any(m in s for m in _JSONL_TEXT_MARKERS):
@@ -1327,7 +1341,7 @@ def extract_pi_assistant_text_from_file(log_path: Path | None) -> str:
                 s = line.strip()
                 if not s.startswith("{"):
                     continue
-                looks_jsonl = '"type"' in s and s.endswith("}")
+                looks_jsonl = ('"type"' in s or '"event"' in s) and s.endswith("}")
                 if looks_jsonl:
                     json_lines += 1
                 if not any(m in s for m in _JSONL_TEXT_MARKERS):
@@ -1383,7 +1397,7 @@ def _extract_usage_from_pi_log(log_path: Path) -> dict[str, Any]:
                     continue
                 if not isinstance(ev, dict):
                     continue
-                et = ev.get("type")
+                et = ev.get("type") if isinstance(ev.get("type"), str) else ev.get("event")
                 if et in ("turn_start", "turn.started"):
                     rec["turns"] += 1
                 elif et == "turn.completed":
@@ -1416,18 +1430,24 @@ def _extract_usage_from_pi_log(log_path: Path) -> dict[str, Any]:
                         if msg.get("model"):
                             rec["model"] = str(msg["model"])
                 elif et == "result":
-                    u = ev.get("usage")
+                    res_val = ev.get("result")
+                    u = res_val.get("usage") if isinstance(res_val, dict) else ev.get("usage")
                     if isinstance(u, dict) and rec["calls"] == 0:
                         inp = int(u.get("input_tokens") or u.get("input") or 0)
                         out = int(u.get("output_tokens") or u.get("output") or 0)
-                        cr = int(u.get("cache_read_input_tokens") or u.get("cacheRead") or 0)
+                        cr = int(u.get("cache_read_input_tokens") or u.get("cache_read_tokens") or u.get("cacheRead") or 0)
                         cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                        reas = int(u.get("thinking_tokens") or u.get("reasoning") or 0)
+                        tot = int(u.get("total_tokens") or (inp + out + cr + cw))
                         rec["input"] += inp
                         rec["output"] += out
                         rec["cache_read"] += cr
                         rec["cache_write"] += cw
-                        rec["total_tokens"] += inp + out + cr + cw
+                        rec["reasoning"] += reas
+                        rec["total_tokens"] += tot
                         rec["calls"] += 1
+                        if isinstance(res_val, dict) and res_val.get("num_turns"):
+                            rec["turns"] = max(rec["turns"], int(res_val["num_turns"]))
                     if ev.get("total_cost_usd") is not None:
                         try:
                             rec["cost_usd"] = round(float(ev["total_cost_usd"]), 6)
@@ -3108,6 +3128,7 @@ def _execute_review_stage_sync(
         read_only=True,
         cwd=project_dir,
     )
+    stdin_path = _stdin_prompt_file(resolved_rt, prompt_path, prompt_text)
     log_path.write_text(
         f"Stage: {spec['name']} ({stage_id})\n"
         f"Role:  {role_key} via {resolved_rt} ({routing['provider']}/{routing['model']} thinking={routing['thinking']})\n"
@@ -3120,7 +3141,7 @@ def _execute_review_stage_sync(
     proc: subprocess.Popen[str] | None = None
     try:
         if not active_ctx.get("stop_requested"):
-            with prompt_path.open("r", encoding="utf-8") as pfh, log_path.open("a", encoding="utf-8", buffering=1) as fh:
+            with stdin_path.open("r", encoding="utf-8") as pfh, log_path.open("a", encoding="utf-8", buffering=1) as fh:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(project_dir),
@@ -3399,6 +3420,7 @@ def _execute_remediation_sync(
             read_only=False,
             cwd=project_dir,
         )
+        rem_stdin_path = _stdin_prompt_file(rem_rt, prompt_path, prompt_text)
         pi_log.write_text(
             f"Remediation {rem_id} ({source_stage} pass #{pass_number})\n"
             f"Runtime: {rem_rt} implementer ({rem_provider}/{rem_model} thinking={thinking})\n\n",
@@ -3406,7 +3428,7 @@ def _execute_remediation_sync(
         )
         try:
             if not active_ctx.get("stop_requested"):
-                with prompt_path.open("r", encoding="utf-8") as pfh, pi_log.open("a", encoding="utf-8", buffering=1) as fh:
+                with rem_stdin_path.open("r", encoding="utf-8") as pfh, pi_log.open("a", encoding="utf-8", buffering=1) as fh:
                     proc = subprocess.Popen(
                         cmd,
                         cwd=str(project_dir),
@@ -4105,19 +4127,20 @@ def _execute_release_stage_sync(
     prompt_path = run_dir / "release.prompt.md"
     prompt_path.write_text(prompt_text, encoding="utf-8")
     # Use native CLI (`agy` or `codex`) with dynamically hydrated `implementer` profile
-    _, cmd = _native_agent_command(
+    rel_rt, cmd = _native_agent_command(
         provider=routing["provider"],
         model=routing["model"],
         thinking=routing["thinking"],
         read_only=False,
         cwd=project_dir,
     )
+    rel_stdin_path = _stdin_prompt_file(rel_rt, prompt_path, prompt_text)
 
     rc = 1
     proc: subprocess.Popen[str] | None = None
     try:
         if not active_ctx.get("stop_requested"):
-            with prompt_path.open("r", encoding="utf-8") as pfh, log_path.open("a", encoding="utf-8", buffering=1) as fh:
+            with rel_stdin_path.open("r", encoding="utf-8") as pfh, log_path.open("a", encoding="utf-8", buffering=1) as fh:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(project_dir),

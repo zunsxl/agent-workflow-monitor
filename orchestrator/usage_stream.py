@@ -195,8 +195,14 @@ def run_streaming_agent(
         if prompt_stdin_text is not None and use_pipe:
             import tempfile
 
+            stdin_payload = prompt_stdin_text
+            if "--input-format" in cmd and "stream-json" in cmd:
+                stdin_payload = json.dumps(
+                    {"event": "user", "message": {"content": prompt_stdin_text}},
+                    ensure_ascii=False,
+                ) + "\n"
             stdin_fh = tempfile.TemporaryFile(mode="w+b")
-            stdin_fh.write(prompt_stdin_text.encode("utf-8"))
+            stdin_fh.write(stdin_payload.encode("utf-8"))
             stdin_fh.seek(0)
         with log_path.open("a", encoding="utf-8", buffering=1) as log_fh:
             proc = popen_fn(
@@ -225,7 +231,9 @@ def run_streaming_agent(
                         if line_str.startswith("{") and line_str.endswith("}"):
                             try:
                                 obj = json.loads(line_str)
-                                if isinstance(obj, dict) and isinstance(obj.get("type"), str):
+                                if isinstance(obj, dict) and (
+                                    isinstance(obj.get("type"), str) or isinstance(obj.get("event"), str)
+                                ):
                                     parsed = obj
                             except json.JSONDecodeError:
                                 parsed = None
@@ -241,7 +249,7 @@ def run_streaming_agent(
                             continue
 
                         saw_json_events = True
-                        ev_type = parsed["type"]
+                        ev_type = parsed.get("type") if isinstance(parsed.get("type"), str) else str(parsed.get("event") or "")
 
                         if ev_type == "turn_start":
                             usage_rec["turns"] += 1
@@ -369,18 +377,31 @@ def run_streaming_agent(
                                         detected_error_reason = "executor_error"
                             _flush_usage(force=False)
                         elif ev_type == "result":
-                            u = parsed.get("usage")
+                            res_val = parsed.get("result")
+                            u = res_val.get("usage") if isinstance(res_val, dict) else parsed.get("usage")
                             if isinstance(u, dict) and usage_rec["calls"] == 0:
                                 inp = int(u.get("input_tokens") or u.get("input") or 0)
                                 out = int(u.get("output_tokens") or u.get("output") or 0)
-                                cr = int(u.get("cache_read_input_tokens") or u.get("cacheRead") or 0)
+                                cr = int(u.get("cache_read_input_tokens") or u.get("cache_read_tokens") or u.get("cacheRead") or 0)
                                 cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                                reas = int(u.get("thinking_tokens") or u.get("reasoning") or 0)
+                                tot = int(u.get("total_tokens") or (inp + out + cr + cw))
                                 usage_rec["input"] += inp
                                 usage_rec["output"] += out
                                 usage_rec["cache_read"] += cr
                                 usage_rec["cache_write"] += cw
-                                usage_rec["total_tokens"] += inp + out + cr + cw
+                                usage_rec["reasoning"] += reas
+                                usage_rec["total_tokens"] += tot
                                 usage_rec["calls"] += 1
+                                if isinstance(res_val, dict) and res_val.get("num_turns"):
+                                    usage_rec["turns"] = max(usage_rec["turns"], int(res_val["num_turns"]))
+                                _flush_usage(force=True)
+                            if isinstance(res_val, dict):
+                                res_txt = str(res_val.get("response") or res_val.get("text") or "").strip()
+                                if res_txt:
+                                    last_assistant_text = res_txt
+                                if str(res_val.get("status") or "").upper() == "ERROR" and not detected_error_reason:
+                                    detected_error_reason = "executor_error"
                             if parsed.get("total_cost_usd") is not None:
                                 try:
                                     usage_rec["cost_usd"] = round(float(parsed["total_cost_usd"]), 6)

@@ -808,7 +808,13 @@ def start_plan_to_tech_spec(
                         final_status = "stopped"
                         return
                 prompt_input_path.write_text(full_prompt, encoding="utf-8")
-                with prompt_input_path.open("r", encoding="utf-8") as pfh:
+                formatted_prompt = agent_runtime.format_stdin_prompt(resolved_rt, full_prompt)
+                if formatted_prompt != full_prompt:
+                    stdin_input_path = pdir / f"{run_id}.stdin.jsonl"
+                    stdin_input_path.write_text(formatted_prompt, encoding="utf-8")
+                else:
+                    stdin_input_path = prompt_input_path
+                with stdin_input_path.open("r", encoding="utf-8") as pfh:
                     proc = subprocess.Popen(
                         cmd,
                         cwd=str(wt_path),

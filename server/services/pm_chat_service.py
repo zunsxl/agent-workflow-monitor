@@ -300,7 +300,13 @@ def send_pm_chat_message(
                     return
             prompt_file.parent.mkdir(parents=True, exist_ok=True)
             prompt_file.write_text(full_prompt, encoding="utf-8")
-            with prompt_file.open("r", encoding="utf-8") as pfh, turn_log.open("w", encoding="utf-8", buffering=1) as fh:
+            formatted_prompt = agent_runtime.format_stdin_prompt(resolved_rt, full_prompt)
+            if formatted_prompt != full_prompt:
+                stdin_file = _pm_chat_dir(orch_dir) / f"turn-{turn_token}.stdin.jsonl"
+                stdin_file.write_text(formatted_prompt, encoding="utf-8")
+            else:
+                stdin_file = prompt_file
+            with stdin_file.open("r", encoding="utf-8") as pfh, turn_log.open("w", encoding="utf-8", buffering=1) as fh:
                 with _PM_CHAT_LOCK:
                     if _is_turn_cancelled():
                         active_rec["busy"] = False
@@ -357,7 +363,9 @@ def send_pm_chat_message(
 
         reply_text = ""
         if turn_log.is_file():
-            reply_text = turn_log.read_text(encoding="utf-8", errors="replace").strip()
+            raw_turn = turn_log.read_text(encoding="utf-8", errors="replace").strip()
+            extracted_reply, saw_json = agent_runtime.extract_assistant_text_from_jsonl(raw_turn)
+            reply_text = extracted_reply.strip() if (saw_json and extracted_reply.strip()) else raw_turn
         if not reply_text and err_note:
             reply_text = f"Error invoking Product Manager: {err_note}"
         elif not reply_text:
