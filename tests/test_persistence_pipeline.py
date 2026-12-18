@@ -847,13 +847,17 @@ cat "$LAST_MSG"
                 self.assertTrue(ok2, err2)
                 self.assertTrue(is_iso2)
                 assert exec_dir2 is not None
-                co_ok2, _, co_err2 = persistence_pipeline._checkout_pr_branch(
+                # Even though `git clone --no-checkout` has a valid HEAD on main, _ensure_workspace_has_head
+                # must check out the active PR branch and populate the working tree!
+                head_ok, head_err = persistence_pipeline._ensure_workspace_has_head(
                     exec_dir2,
                     {"number": 7, "head_branch": "feat/remote-pr", "base_branch": "main", "head_sha": pr_sha},
-                    clean_workspace=True,
+                    is_isolated=True,
                 )
-                self.assertTrue(co_ok2, co_err2)
+                self.assertTrue(head_ok, head_err)
                 self.assertEqual(_git(exec_dir2, "rev-parse", "HEAD").stdout.strip(), pr_sha)
+                self.assertEqual(_git(exec_dir2, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "feat/remote-pr")
+                self.assertIn("remote-pr", (exec_dir2 / "app.txt").read_text(encoding="utf-8"))
             finally:
                 if prev_ws_env is None:
                     os.environ.pop("WORKFLOW_PERSISTENCE_WORKSPACES_DIR", None)

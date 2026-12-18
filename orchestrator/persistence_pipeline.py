@@ -814,19 +814,37 @@ def _ensure_monitor_workspace(project: dict[str, Any]) -> tuple[bool, Path | Non
 
 
 def _ensure_workspace_has_head(exec_dir: Path, active_pr: dict[str, Any] | None = None, *, is_isolated: bool = False) -> tuple[bool, str]:
-    """Ensure a freshly cloned `--no-checkout` isolated workspace has a checked-out HEAD before running a stage."""
+    """Ensure an isolated remote workspace has a populated working tree on the expected PR commit
+    (or default branch if no active PR is recorded) before running a stage."""
     if not is_isolated:
         return True, ""
-    head_p = _run_cmd(["git", "-C", str(exec_dir), "rev-parse", "--verify", "HEAD"], cwd=exec_dir, timeout=15)
-    if head_p.returncode == 0:
-        return True, ""
+
+    head_sha = _git_head_sha(exec_dir).lower()
+    # A fresh `git clone --no-checkout` has a valid HEAD commit but no working-tree files checked out.
+    has_worktree_files = any(p.name != ".git" for p in exec_dir.iterdir()) if exec_dir.is_dir() else False
+
     if isinstance(active_pr, dict) and int(active_pr.get("number") or 0) > 0:
+        expected_sha = str(active_pr.get("head_sha") or "").strip().lower()
+        expected_branch = str(active_pr.get("head_branch") or "").strip()
+        cur_branch_p = _run_cmd(["git", "-C", str(exec_dir), "rev-parse", "--abbrev-ref", "HEAD"], cwd=exec_dir, timeout=10)
+        cur_branch = (cur_branch_p.stdout or "").strip() if cur_branch_p.returncode == 0 else ""
+        sha_ok = bool(head_sha and (not expected_sha or head_sha == expected_sha or head_sha.startswith(expected_sha)))
+        branch_ok = bool(not expected_branch or cur_branch == expected_branch or cur_branch.startswith("persistence/pr-"))
+        if has_worktree_files and sha_ok and branch_ok:
+            return True, ""
         co_ok, _, co_err = _checkout_pr_branch(exec_dir, active_pr, clean_workspace=True)
         return co_ok, co_err
+
+    if head_sha and has_worktree_files:
+        return True, ""
+    if head_sha:
+        co = _run_cmd(["git", "-C", str(exec_dir), "checkout", "-f", "HEAD"], cwd=exec_dir, timeout=60)
+        if co.returncode == 0:
+            return True, ""
     for ref in ("origin/HEAD", "origin/main", "origin/master"):
         ver = _run_cmd(["git", "-C", str(exec_dir), "rev-parse", "--verify", ref], cwd=exec_dir, timeout=10)
         if ver.returncode == 0:
-            co = _run_cmd(["git", "-C", str(exec_dir), "checkout", "--detach", ref], cwd=exec_dir, timeout=60)
+            co = _run_cmd(["git", "-C", str(exec_dir), "checkout", "--detach", "-f", ref], cwd=exec_dir, timeout=60)
             if co.returncode == 0:
                 return True, ""
     return False, "Isolated workspace has no checked-out commit and no active PR."
