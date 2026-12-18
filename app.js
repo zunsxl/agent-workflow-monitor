@@ -24,20 +24,19 @@
     return "standard";
   }
 
+  const NON_LLM_MODEL_ROLES = new Set(["orchestrator", "overseer", "overseer-remediator"]);
+
   const ALL_PIPELINE_ROLES = [
     { key: "product-manager", label: "Product Manager" },
     { key: "pm-cold-review", label: "Cold Review (PM)" },
     { key: "software-architect", label: "Software Architect" },
     { key: "architect-cold-review", label: "Cold Review (Architect)" },
-    { key: "orchestrator", label: "Orchestrator" },
     { key: "implementer", label: "Implementer" },
     { key: "technical-artist", label: "Technical Artist" },
     { key: "character-artist", label: "Character Artist" },
     { key: "designer", label: "Designer" },
     { key: "art-reviewer", label: "Art Reviewer" },
     { key: "code-reviewer", label: "Code Reviewer" },
-    { key: "overseer", label: "Overseer" },
-    { key: "overseer-remediator", label: "Overseer Remediator (Escalation)" },
   ];
 
   const PERSISTENCE_PIPELINE_ROLES = [
@@ -1079,7 +1078,7 @@
   const DEFAULT_MODEL_GROUPS = [
     {
       title: "Pre-Execution Pipeline",
-      roles: ["product-manager", "pm-cold-review", "software-architect", "architect-cold-review", "orchestrator"],
+      roles: ["product-manager", "pm-cold-review", "software-architect", "architect-cold-review"],
     },
     {
       title: "Execution Agents",
@@ -1088,10 +1087,6 @@
     {
       title: "Review Gates",
       roles: ["art-reviewer", "code-reviewer"],
-    },
-    {
-      title: "External Observer",
-      roles: ["overseer", "overseer-remediator"],
     },
   ];
 
@@ -2284,8 +2279,6 @@
     const retryWaitSec = ov.retry_after_ts ? Math.max(0, Math.ceil(Number(ov.retry_after_ts) - Date.now() / 1000)) : 0;
     const disabledAttr = state.overseerBusy ? "disabled" : "";
     const matchPr = (state.githubPrs || []).find((p) => p.version === ver) || null;
-    const ovSel = resolveRoleSelection(matchPr, "overseer");
-    const remSel = resolveRoleSelection(matchPr, "overseer-remediator");
     const journal = Array.isArray(ov.journal) ? ov.journal : [];
     const drawerKey = [
       proj.id || "",
@@ -2314,8 +2307,6 @@
       ov.live_output ? `${ov.live_output.length}:${ov.live_output.slice(-24)}` : "",
       ov.token_usage ? `${ov.token_usage.total_tokens}:${ov.token_usage.cost_usd}:${ov.token_usage.calls}` : "",
       journal.length ? `${journal.length}:${journal[0].utc || ""}:${journal[journal.length - 1].utc || ""}` : "0",
-      `${ovSel.provider}/${ovSel.model}/${ovSel.thinking}/${ovSel.source}`,
-      `${remSel.provider}/${remSel.model}/${remSel.thinking}/${remSel.source}`,
       state._catalogRev,
     ].join("|");
     if (state._renderKeys.overseerDrawer === drawerKey) return;
@@ -2348,9 +2339,6 @@
           })
           .join("")
       : `<div class="empty-state">No Overseer observations recorded yet for ${esc(ver || "this version")}.</div>`;
-
-    const ovRolePicker = buildRolePickerHtml(matchPr, { key: "overseer", label: "Overseer (Control-Plane)" });
-    const remRolePicker = buildRolePickerHtml(matchPr, { key: "overseer-remediator", label: "Escalation Remediator" });
 
     els.overseerDrawerBody.innerHTML = `
       <div class="overseer-card">
@@ -2399,12 +2387,6 @@
         ${state.overseerFeedback ? `<div class="defaults-status ${esc(state.overseerFeedbackType || "")}">${esc(state.overseerFeedback)}</div>` : ""}
       </div>
 
-      <div class="overseer-card" id="overseer-model-pickers">
-        <div class="overseer-card-title">Model Routing (Per-Run Override)</div>
-        ${ovRolePicker}
-        ${remRolePicker}
-      </div>
-
       ${
         ov.live_output
           ? `<div class="overseer-card">
@@ -2428,10 +2410,6 @@
       </div>
     `;
 
-    const modelBox = els.overseerDrawerBody.querySelector("#overseer-model-pickers");
-    if (modelBox && ver) {
-      bindModelSelectContainer(modelBox, ver);
-    }
     els.overseerDrawerBody.querySelectorAll("[data-overseer-drawer-act]").forEach((btn) => {
       btn.addEventListener("click", () => {
         triggerOverseerAction(btn.dataset.overseerDrawerAct, {
@@ -4345,7 +4323,8 @@
           const lr = n.runs && n.runs.length ? n.runs[n.runs.length - 1] : null;
           const lv = n.live;
           const gt = n.git || {};
-          const roleSel = n.role_key ? resolveRoleSelection(activePr, n.role_key) : null;
+          const hasModelPicker = Boolean(n.role_key && !NON_LLM_MODEL_ROLES.has(n.role_key));
+    const roleSel = hasModelPicker ? resolveRoleSelection(activePr, n.role_key) : null;
           const cr = n.cold_review_stage;
           const crSel = cr ? resolveRoleSelection(activePr, cr.role_key || "architect-cold-review") : null;
           return [
@@ -4523,7 +4502,7 @@
   }
 
   function renderNodeModelPicker(n) {
-    if (!n.role_key) return "";
+    if (!n.role_key || NON_LLM_MODEL_ROLES.has(n.role_key)) return "";
     const activePr = (state.githubPrs || []).find((p) => p.version === (state.data && state.data.project && state.data.project.version)) || null;
     const sel = resolveRoleSelection(activePr, n.role_key);
     const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
@@ -5252,7 +5231,8 @@
     const git = n.git || {};
     const ver = (d.project && d.project.version) || "";
     const activePr = (state.githubPrs || []).find((p) => p.version === ver) || null;
-    const roleSel = n.role_key ? resolveRoleSelection(activePr, n.role_key) : null;
+    const hasModelPicker = Boolean(n.role_key && !NON_LLM_MODEL_ROLES.has(n.role_key));
+    const roleSel = hasModelPicker ? resolveRoleSelection(activePr, n.role_key) : null;
     const crStage = n.cold_review_stage;
     const crSel = crStage ? resolveRoleSelection(activePr, crStage.role_key || "architect-cold-review") : null;
     const hasRuns = Boolean(n.runs && n.runs.length);
@@ -5560,15 +5540,21 @@
 
     if (n.role_key) {
       const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;
-      sections += `
-        <div class="insp-section">
-          <h3>Stage Model &amp; Controls</h3>
-          ${buildRolePickerHtml(activePr, { key: n.role_key, label: n.owner })}
-          ${renderStageAutoStartHtml(n, "stage-auto-start-row")}
-          ${renderStageRemediationPassesHtml(n, "stage-remediation-row")}
-          ${renderStageActionsHtml(n, "insp-stage-actions")}
-        </div>
-      `;
+      const pickerHtml = hasModelPicker ? buildRolePickerHtml(activePr, { key: n.role_key, label: n.owner }) : "";
+      const autoStartHtml = renderStageAutoStartHtml(n, "stage-auto-start-row");
+      const remPassesHtml = renderStageRemediationPassesHtml(n, "stage-remediation-row");
+      const actionsHtml = renderStageActionsHtml(n, "insp-stage-actions");
+      if (pickerHtml || autoStartHtml || remPassesHtml || actionsHtml) {
+        sections += `
+          <div class="insp-section">
+            <h3>${hasModelPicker ? "Stage Model &amp; Controls" : "Stage Controls"}</h3>
+            ${pickerHtml}
+            ${autoStartHtml}
+            ${remPassesHtml}
+            ${actionsHtml}
+          </div>
+        `;
+      }
     }
 
     if (live) {

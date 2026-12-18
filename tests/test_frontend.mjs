@@ -1520,9 +1520,10 @@ test("Default Models drawer opens, updates provider/model options, persists defa
   assert.ok(!drawer.classList.contains("collapsed"), "Default Models drawer should open on button click");
 
   const body = doc.getElementById("defaults-drawer-body");
-  assert.equal(body.querySelectorAll(".defaults-role-row").length, 13, "Expected all 13 roles (11 pipeline + 2 Overseer external observer) in Default Models drawer");
-  assert.ok(body.querySelector('.defaults-role-row[data-default-role="overseer"]'), "Expected overseer row in Default Models drawer");
-  assert.ok(body.querySelector('.defaults-role-row[data-default-role="overseer-remediator"]'), "Expected overseer-remediator row in Default Models drawer");
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 10, "Expected 10 active LLM roles in Default Models drawer (no deterministic orchestrator or retired overseer)");
+  assert.equal(body.querySelector('.defaults-role-row[data-default-role="orchestrator"]'), null, "Orchestrator must not have a model selector in Default Models drawer");
+  assert.equal(body.querySelector('.defaults-role-row[data-default-role="overseer"]'), null, "Retired overseer must not appear in Default Models drawer");
+  assert.equal(body.querySelector('.defaults-role-row[data-default-role="overseer-remediator"]'), null, "Retired overseer-remediator must not appear in Default Models drawer");
 
   // Switch pm-cold-review default provider to openai-codex and verify model select updates
   const pmColdRow = body.querySelector('.defaults-role-row[data-default-role="pm-cold-review"]');
@@ -2610,8 +2611,7 @@ test("Every provider/model/thinking selector is strictly limited to /models cata
       "product-manager": { provider: "unlisted-prov", model: "unlisted-model", thinking: "off" },
       "software-architect": { provider: "antigravity", model: "gemini-4-hydrogen", thinking: "minimal" },
       "architect-cold-review": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
-      orchestrator: { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "medium" },
-      implementer: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      implementer: { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "medium" },
     },
     builtin_defaults: {},
     saved_defaults: {},
@@ -2675,10 +2675,14 @@ test("Every provider/model/thinking selector is strictly limited to /models cata
   assert.deepEqual(optVals(pmRow.querySelector(".def-sel-model")), ["gemini-4-neon"]);
   assert.deepEqual(optVals(pmRow.querySelector(".def-sel-thinking")), ["low", "medium", "high", "xhigh"]);
 
-  const orchRow = drawer.querySelector('.defaults-role-row[data-default-role="orchestrator"]');
-  assert.ok(orchRow, "Expected orchestrator row in Default Models drawer");
-  assert.deepEqual(optVals(orchRow.querySelector(".def-sel-thinking")), ["low", "high", "max"]);
-  assert.equal(orchRow.querySelector(".def-sel-thinking").value, "high", "medium must clamp to 'high' for deepseek-v4.1-flash");
+  const implRow = drawer.querySelector('.defaults-role-row[data-default-role="implementer"]');
+  assert.ok(implRow, "Expected implementer row in Default Models drawer");
+  assert.deepEqual(optVals(implRow.querySelector(".def-sel-thinking")), ["low", "high", "max"]);
+  assert.equal(implRow.querySelector(".def-sel-thinking").value, "high", "medium must clamp to 'high' for deepseek-v4.1-flash");
+  assert.equal(drawer.querySelector('.defaults-role-row[data-default-role="orchestrator"]'), null, "Deterministic orchestrator must not appear in Default Models drawer");
+  const orchCard = doc.getElementById("dag-columns").querySelector('.node-card[data-id="ORCHESTRATOR"]');
+  assert.ok(orchCard, "Expected ORCHESTRATOR DAG card");
+  assert.equal(orchCard.querySelector('.node-model-picker'), null, "Deterministic ORCHESTRATOR card must not render a model picker");
 
   // 4. PM Chat selectors must also clamp unlisted defaults strictly to catalog
   assert.deepEqual(optVals(doc.getElementById("pm-sel-provider")), ["antigravity", "opencode-go"]);
@@ -2783,8 +2787,8 @@ test("Overseer sits outside the pipeline DAG, renders wake/sleep gates and model
   const drawerBody = doc.getElementById("overseer-drawer-body");
   assert.match(drawerBody.innerHTML, /product_manager_pr_grab/);
   assert.match(drawerBody.innerHTML, /Control-Plane Only/);
-  assert.ok(drawerBody.querySelector('.pr-sel-model[data-role="overseer"]'), "Expected overseer model picker in drawer");
-  assert.ok(drawerBody.querySelector('.pr-sel-model[data-role="overseer-remediator"]'), "Expected escalation remediator model picker in drawer");
+  assert.equal(drawerBody.querySelector('.pr-sel-model[data-role="overseer"]'), null, "Retired overseer model picker must not render in drawer");
+  assert.equal(drawerBody.querySelector('.pr-sel-model[data-role="overseer-remediator"]'), null, "Retired escalation remediator model picker must not render in drawer");
 
   // 4. Clicking Check Now posts to /api/overseer/action with CSRF token
   const checkBtn = strip.querySelector('[data-overseer-action="check"]');
@@ -3747,12 +3751,15 @@ test("Default Models drawer isolates Standard and Persistence roles, fetches, an
   );
   await flush();
 
-  // Open Default Models in Standard mode -> shows 13 Standard roles and saves with pipeline="standard"
+  // Open Default Models in Standard mode -> shows 10 Standard LLM roles and saves with pipeline="standard"
   doc.getElementById("btn-default-models").click();
   await flush();
   const body = doc.getElementById("defaults-drawer-body");
-  assert.equal(body.querySelectorAll(".defaults-role-row").length, 13);
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 10);
   assert.ok(body.querySelector('[data-default-role="product-manager"]'));
+  assert.equal(body.querySelector('[data-default-role="orchestrator"]'), null);
+  assert.equal(body.querySelector('[data-default-role="overseer"]'), null);
+  assert.equal(body.querySelector('[data-default-role="overseer-remediator"]'), null);
   assert.equal(body.querySelector('[data-default-role="codex-persistent-exec"]'), null);
 
   doc.getElementById("btn-defaults-save").click();
