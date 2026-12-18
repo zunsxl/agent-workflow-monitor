@@ -24,13 +24,19 @@
     return "standard";
   }
 
-  const NON_LLM_MODEL_ROLES = new Set(["orchestrator", "overseer", "overseer-remediator"]);
+  const NON_LLM_MODEL_ROLES = new Set(["overseer", "overseer-remediator"]);
+  const DETERMINISTIC_STAGE_IDS = new Set(["STAGE1-GATES"]);
+
+  function nodeHasModelPicker(n) {
+    return Boolean(n && n.role_key && !NON_LLM_MODEL_ROLES.has(n.role_key) && !DETERMINISTIC_STAGE_IDS.has(n.id));
+  }
 
   const ALL_PIPELINE_ROLES = [
     { key: "product-manager", label: "Product Manager" },
     { key: "pm-cold-review", label: "Cold Review (PM)" },
     { key: "software-architect", label: "Software Architect" },
     { key: "architect-cold-review", label: "Cold Review (Architect)" },
+    { key: "orchestrator", label: "Orchestrator (Bounded Escalation)" },
     { key: "implementer", label: "Implementer" },
     { key: "technical-artist", label: "Technical Artist" },
     { key: "character-artist", label: "Character Artist" },
@@ -1078,7 +1084,7 @@
   const DEFAULT_MODEL_GROUPS = [
     {
       title: "Pre-Execution Pipeline",
-      roles: ["product-manager", "pm-cold-review", "software-architect", "architect-cold-review"],
+      roles: ["product-manager", "pm-cold-review", "software-architect", "architect-cold-review", "orchestrator"],
     },
     {
       title: "Execution Agents",
@@ -4323,7 +4329,7 @@
           const lr = n.runs && n.runs.length ? n.runs[n.runs.length - 1] : null;
           const lv = n.live;
           const gt = n.git || {};
-          const hasModelPicker = Boolean(n.role_key && !NON_LLM_MODEL_ROLES.has(n.role_key));
+          const hasModelPicker = nodeHasModelPicker(n);
     const roleSel = hasModelPicker ? resolveRoleSelection(activePr, n.role_key) : null;
           const cr = n.cold_review_stage;
           const crSel = cr ? resolveRoleSelection(activePr, cr.role_key || "architect-cold-review") : null;
@@ -4502,7 +4508,7 @@
   }
 
   function renderNodeModelPicker(n) {
-    if (!n.role_key || NON_LLM_MODEL_ROLES.has(n.role_key)) return "";
+    if (!nodeHasModelPicker(n)) return "";
     const activePr = (state.githubPrs || []).find((p) => p.version === (state.data && state.data.project && state.data.project.version)) || null;
     const sel = resolveRoleSelection(activePr, n.role_key);
     const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
@@ -4510,11 +4516,12 @@
     const srcClass = `src-${sel.source}`;
     const locked = n.status === "running";
     const disAttr = locked ? "disabled" : "";
+    const pickerTitle = n.id === "ORCHESTRATOR" ? "Escalation Model (orchestrator)" : `Model (${n.role_key})`;
 
     return `
       <div class="node-model-picker" data-role="${esc(n.role_key)}">
         <div class="node-model-picker-head">
-          <span>Model (${esc(n.role_key)})</span>
+          <span>${esc(pickerTitle)}</span>
           <span class="src-badge ${srcClass}">${esc(srcLabel)}</span>
         </div>
         <div class="node-select-row">
@@ -5231,7 +5238,7 @@
     const git = n.git || {};
     const ver = (d.project && d.project.version) || "";
     const activePr = (state.githubPrs || []).find((p) => p.version === ver) || null;
-    const hasModelPicker = Boolean(n.role_key && !NON_LLM_MODEL_ROLES.has(n.role_key));
+    const hasModelPicker = nodeHasModelPicker(n);
     const roleSel = hasModelPicker ? resolveRoleSelection(activePr, n.role_key) : null;
     const crStage = n.cold_review_stage;
     const crSel = crStage ? resolveRoleSelection(activePr, crStage.role_key || "architect-cold-review") : null;
@@ -5540,7 +5547,8 @@
 
     if (n.role_key) {
       const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;
-      const pickerHtml = hasModelPicker ? buildRolePickerHtml(activePr, { key: n.role_key, label: n.owner }) : "";
+      const pickerLabel = n.id === "ORCHESTRATOR" ? "Orchestrator (Bounded Escalation)" : n.owner;
+      const pickerHtml = hasModelPicker ? buildRolePickerHtml(activePr, { key: n.role_key, label: pickerLabel }) : "";
       const autoStartHtml = renderStageAutoStartHtml(n, "stage-auto-start-row");
       const remPassesHtml = renderStageRemediationPassesHtml(n, "stage-remediation-row");
       const actionsHtml = renderStageActionsHtml(n, "insp-stage-actions");

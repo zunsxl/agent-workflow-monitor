@@ -2767,6 +2767,290 @@ class TestAntiTruncationAndRecovery(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("Dry-run wave plan", msg)
 
+    def test_wave_escalation_result_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_ok = Path(td) / "esc-ok.log"
+            log_ok.write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "===================================\n"
+                + json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "response": (
+                                "Resolved conflict on shared header and verified tests.\n"
+                                'ORCHESTRATOR_ESCALATION_RESULT: {"action":"merged","ticket_id":"ARCH-001","summary":"Resolved merge conflict and merged ARCH-001","extra_instructions":"","resolved_tickets":["ARCH-001"]}\n'
+                            ),
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res = orch_pipeline._parse_wave_escalation_result(0, log_ok)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["action"], "merged")
+            self.assertEqual(res["ticket_id"], "ARCH-001")
+            self.assertEqual(res["resolved_tickets"], ["ARCH-001"])
+
+            res_bad_rc = orch_pipeline._parse_wave_escalation_result(1, log_ok)
+            self.assertFalse(res_bad_rc["ok"])
+            self.assertEqual(res_bad_rc["action"], "halt")
+
+            log_missing = Path(td) / "esc-missing.log"
+            log_missing.write_text("No structured directive here\n", encoding="utf-8")
+            res_missing = orch_pipeline._parse_wave_escalation_result(0, log_missing)
+            self.assertFalse(res_missing["ok"])
+            self.assertEqual(res_missing["action"], "halt")
+
+    def test_wave_controller_escalates_on_merge_conflict_and_verifies_git(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            git_env = {"user.name": "Test", "user.email": "test@example.com"}
+
+            def _git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(root), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            def _commit(msg: str) -> None:
+                subprocess.run(
+                    ["git", "-C", str(root), "-c", f"user.name={git_env['user.name']}", "-c", f"user.email={git_env['user.email']}", "commit", "-q", "-m", msg],
+                    check=True,
+                )
+
+            _git("init", "-q", "-b", "v0.1.6-impl")
+            (root / ".gitignore").write_text("Saved/\n", encoding="utf-8")
+            spec_dir = root / "docs" / "specs"
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            spec = spec_dir / "v0.1.6-technical-spec.md"
+            spec.write_text(
+                "# Technical Spec v0.1.6\n\n"
+                "## Implementation Tickets\n\n"
+                "| ID | Title | Owner | Scope and contract | Depends on | ACs | Checks |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| ARCH-001 | Core Fix | Implementer | Fix core module. **Owns:** `src/core.py`. **Shared edits:** None. | None | F-01 | T-01 |\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "core.py").write_text("VALUE = 1\n", encoding="utf-8")
+            _git("add", "-A")
+            _commit("init")
+
+            # Create conflicting ticket branch + worktree
+            wt_path = (root.parent / f"{orch_pipeline.project_worktree_prefix(root)}-ARCH-001").resolve()
+            _git("worktree", "add", "-b", "v0.1.6-impl-ARCH-001", str(wt_path), "v0.1.6-impl")
+            (wt_path / "src" / "core.py").write_text("VALUE = 2  # ticket change\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt_path), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(wt_path), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "ARCH-001 change"],
+                check=True,
+            )
+
+            # Advance integration branch with conflicting edit
+            (root / "src" / "core.py").write_text("VALUE = 3  # integration change\n", encoding="utf-8")
+            _git("add", "-A")
+            _commit("conflicting integration change")
+
+            active_dir = orch_pipeline.orchestrator_runtime_dir(root) / "active"
+            active_dir.mkdir(parents=True, exist_ok=True)
+
+            def _fake_dispatch_main(argv: list[str]) -> int:
+                if argv and argv[0] == "launch":
+                    (active_dir / "ARCH-001.exit.json").write_text(
+                        json.dumps({"exit_code": 0, "log_file": ""}),
+                        encoding="utf-8",
+                    )
+                return 0
+
+            escalations_seen: list[dict[str, object]] = []
+
+            def _fake_escalate(**kwargs: object) -> dict[str, object]:
+                escalations_seen.append(dict(kwargs))
+                # Executive LLM resolves conflict cleanly onto v0.1.6-impl
+                (root / "src" / "core.py").write_text("VALUE = 23  # merged both\n", encoding="utf-8")
+                _git("add", "-A")
+                _commit("Merge ARCH-001 (v0.1.6-impl-ARCH-001) into v0.1.6-impl (executive resolution)")
+                return {
+                    "ok": True,
+                    "action": "merged",
+                    "ticket_id": "ARCH-001",
+                    "summary": "Resolved conflict in src/core.py and committed to v0.1.6-impl.",
+                    "extra_instructions": "",
+                    "resolved_tickets": ["ARCH-001"],
+                }
+
+            with mock.patch.object(orch_pipeline, "_ensure_watchdog"), \
+                 mock.patch.object(orch_pipeline.orch_dispatch, "main", side_effect=_fake_dispatch_main), \
+                 mock.patch.object(orch_pipeline.orch_audit, "main", return_value=0), \
+                 mock.patch.object(orch_pipeline, "_invoke_wave_escalation", side_effect=_fake_escalate):
+                rc, msg = orch_pipeline.run_deterministic_wave_controller(
+                    repo_root=root,
+                    version="v0.1.6",
+                    spec_path=spec,
+                    prod_spec_path=None,
+                    impl_branch="v0.1.6-impl",
+                    effective_roles={"orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"}},
+                    max_escalations=2,
+                )
+            self.assertEqual(rc, 0, msg)
+            self.assertEqual(len(escalations_seen), 1)
+            self.assertEqual(escalations_seen[0]["reason"], "merge_conflict")
+            self.assertEqual(escalations_seen[0]["ticket_id"], "ARCH-001")
+            self.assertIn("CONFLICT", str(escalations_seen[0]["diagnostic_output"]))
+            self.assertIn("1 bounded executive LLM escalation", msg)
+
+    def test_wave_controller_escalates_on_max_retries_with_retry_guidance_and_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init", "-q", "-b", "v0.1.6-impl"], check=True)
+            spec_dir = root / "docs" / "specs"
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            spec = spec_dir / "v0.1.6-technical-spec.md"
+            spec.write_text(
+                "# Technical Spec v0.1.6\n\n"
+                "## Implementation Tickets\n\n"
+                "| ID | Title | Owner | Scope and contract | Depends on | ACs | Checks |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| ARCH-001 | Core Fix | Implementer | Fix core module. **Owns:** `src/core.py`. **Shared edits:** None. | None | F-01 | T-01 |\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "core.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"],
+                check=True,
+            )
+
+            wt_path = (root.parent / f"{orch_pipeline.project_worktree_prefix(root)}-ARCH-001").resolve()
+            wt_path.mkdir(parents=True, exist_ok=True)
+            active_dir = orch_pipeline.orchestrator_runtime_dir(root) / "active"
+            active_dir.mkdir(parents=True, exist_ok=True)
+
+            launch_extra_seen: list[str] = []
+            audit_calls = {"n": 0}
+
+            def _fake_dispatch_main(argv: list[str]) -> int:
+                if argv and argv[0] == "launch":
+                    extra = argv[argv.index("--extra-instructions") + 1] if "--extra-instructions" in argv else ""
+                    launch_extra_seen.append(extra)
+                    (active_dir / "ARCH-001.exit.json").write_text(
+                        json.dumps({"exit_code": 0, "log_file": ""}),
+                        encoding="utf-8",
+                    )
+                return 0
+
+            def _fake_audit_main(argv: list[str]) -> int:
+                audit_calls["n"] += 1
+                if audit_calls["n"] <= 2:
+                    print("AUDIT_FAIL: missing unit test for edge case")
+                    return 1
+                return 0
+
+            escalation_reasons: list[str] = []
+
+            def _fake_escalate(**kwargs: object) -> dict[str, object]:
+                escalation_reasons.append(str(kwargs["reason"]))
+                return {
+                    "ok": True,
+                    "action": "retry_ticket",
+                    "ticket_id": "ARCH-001",
+                    "summary": "Diagnosed missing edge-case test; retry with explicit guidance.",
+                    "extra_instructions": "Add test_edge_case in tests/test_core.py before committing.",
+                    "resolved_tickets": [],
+                }
+
+            with mock.patch.object(orch_pipeline, "_ensure_watchdog"), \
+                 mock.patch.object(orch_pipeline.orch_dispatch, "main", side_effect=_fake_dispatch_main), \
+                 mock.patch.object(orch_pipeline.orch_dispatch, "checkpoint_wip_worktree"), \
+                 mock.patch.object(orch_pipeline.orch_audit, "main", side_effect=_fake_audit_main), \
+                 mock.patch.object(orch_pipeline.orch_audit, "cmd_merge", return_value=0), \
+                 mock.patch.object(orch_pipeline, "_invoke_wave_escalation", side_effect=_fake_escalate):
+                rc, msg = orch_pipeline.run_deterministic_wave_controller(
+                    repo_root=root,
+                    version="v0.1.6",
+                    spec_path=spec,
+                    prod_spec_path=None,
+                    impl_branch="v0.1.6-impl",
+                    effective_roles={},
+                    max_retries=1,
+                    max_escalations=2,
+                )
+            self.assertEqual(rc, 0, msg)
+            self.assertEqual(escalation_reasons, ["max_retries_exceeded"])
+            # Attempt 2 got audit failure context; Attempt 3 got executive escalation guidance
+            self.assertEqual(len(launch_extra_seen), 3)
+            self.assertEqual(launch_extra_seen[0], "")
+            self.assertIn("AUDIT_FAIL: missing unit test for edge case", launch_extra_seen[1])
+            self.assertIn("EXECUTIVE ORCHESTRATOR ESCALATION GUIDANCE", launch_extra_seen[2])
+            self.assertIn("Add test_edge_case", launch_extra_seen[2])
+
+    def test_wave_controller_halts_when_escalation_budget_exhausted_or_skip_ticket(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init", "-q", "-b", "v0.1.6-impl"], check=True)
+            spec_dir = root / "docs" / "specs"
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            spec = spec_dir / "v0.1.6-technical-spec.md"
+            spec.write_text(
+                "# Technical Spec v0.1.6\n\n"
+                "## Implementation Tickets\n\n"
+                "| ID | Title | Owner | Scope and contract | Depends on | ACs | Checks |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| ARCH-001 | Core Fix | Implementer | Fix core module. **Owns:** `src/core.py`. **Shared edits:** None. | None | F-01 | T-01 |\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"],
+                check=True,
+            )
+
+            # 1. With max_escalations=0, launch failure halts immediately without summoning LLM
+            with mock.patch.object(orch_pipeline, "_ensure_watchdog"), \
+                 mock.patch.object(orch_pipeline.orch_dispatch, "main", return_value=2), \
+                 mock.patch.object(orch_pipeline, "_invoke_wave_escalation") as mock_esc:
+                rc, msg = orch_pipeline.run_deterministic_wave_controller(
+                    repo_root=root,
+                    version="v0.1.6",
+                    spec_path=spec,
+                    prod_spec_path=None,
+                    impl_branch="v0.1.6-impl",
+                    effective_roles={},
+                    max_escalations=0,
+                )
+            self.assertEqual(rc, 1)
+            mock_esc.assert_not_called()
+
+            # 2. Executive LLM can make an executive skip_ticket decision to unblock completion
+            def _skip_escalate(**kwargs: object) -> dict[str, object]:
+                return {
+                    "ok": True,
+                    "action": "skip_ticket",
+                    "ticket_id": "ARCH-001",
+                    "summary": "Already superseded by prior commit.",
+                    "extra_instructions": "",
+                    "resolved_tickets": ["ARCH-001"],
+                }
+
+            with mock.patch.object(orch_pipeline, "_ensure_watchdog"), \
+                 mock.patch.object(orch_pipeline.orch_dispatch, "main", return_value=2), \
+                 mock.patch.object(orch_pipeline, "_invoke_wave_escalation", side_effect=_skip_escalate):
+                rc2, msg2 = orch_pipeline.run_deterministic_wave_controller(
+                    repo_root=root,
+                    version="v0.1.6",
+                    spec_path=spec,
+                    prod_spec_path=None,
+                    impl_branch="v0.1.6-impl",
+                    effective_roles={},
+                    max_escalations=1,
+                )
+            self.assertEqual(rc2, 0, msg2)
+            self.assertIn("executive skipped: ARCH-001", msg2)
+
 
 if __name__ == "__main__":
     unittest.main()

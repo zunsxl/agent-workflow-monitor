@@ -1520,8 +1520,10 @@ test("Default Models drawer opens, updates provider/model options, persists defa
   assert.ok(!drawer.classList.contains("collapsed"), "Default Models drawer should open on button click");
 
   const body = doc.getElementById("defaults-drawer-body");
-  assert.equal(body.querySelectorAll(".defaults-role-row").length, 10, "Expected 10 active LLM roles in Default Models drawer (no deterministic orchestrator or retired overseer)");
-  assert.equal(body.querySelector('.defaults-role-row[data-default-role="orchestrator"]'), null, "Orchestrator must not have a model selector in Default Models drawer");
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 11, "Expected 11 active LLM roles in Default Models drawer (including Orchestrator bounded escalation, excluding retired overseer)");
+  const orchRow = body.querySelector('.defaults-role-row[data-default-role="orchestrator"]');
+  assert.ok(orchRow, "Orchestrator (Bounded Escalation) must appear in Default Models drawer");
+  assert.match(orchRow.innerHTML, /Orchestrator \(Bounded Escalation\)/);
   assert.equal(body.querySelector('.defaults-role-row[data-default-role="overseer"]'), null, "Retired overseer must not appear in Default Models drawer");
   assert.equal(body.querySelector('.defaults-role-row[data-default-role="overseer-remediator"]'), null, "Retired overseer-remediator must not appear in Default Models drawer");
 
@@ -2679,10 +2681,11 @@ test("Every provider/model/thinking selector is strictly limited to /models cata
   assert.ok(implRow, "Expected implementer row in Default Models drawer");
   assert.deepEqual(optVals(implRow.querySelector(".def-sel-thinking")), ["low", "high", "max"]);
   assert.equal(implRow.querySelector(".def-sel-thinking").value, "high", "medium must clamp to 'high' for deepseek-v4.1-flash");
-  assert.equal(drawer.querySelector('.defaults-role-row[data-default-role="orchestrator"]'), null, "Deterministic orchestrator must not appear in Default Models drawer");
   const orchCard = doc.getElementById("dag-columns").querySelector('.node-card[data-id="ORCHESTRATOR"]');
   assert.ok(orchCard, "Expected ORCHESTRATOR DAG card");
-  assert.equal(orchCard.querySelector('.node-model-picker'), null, "Deterministic ORCHESTRATOR card must not render a model picker");
+  const orchPicker = orchCard.querySelector('.node-model-picker[data-role="orchestrator"]');
+  assert.ok(orchPicker, "ORCHESTRATOR card must render its bounded escalation model picker");
+  assert.match(orchPicker.innerHTML, /Escalation Model \(orchestrator\)/);
 
   // 4. PM Chat selectors must also clamp unlisted defaults strictly to catalog
   assert.deepEqual(optVals(doc.getElementById("pm-sel-provider")), ["antigravity", "opencode-go"]);
@@ -3751,13 +3754,13 @@ test("Default Models drawer isolates Standard and Persistence roles, fetches, an
   );
   await flush();
 
-  // Open Default Models in Standard mode -> shows 10 Standard LLM roles and saves with pipeline="standard"
+  // Open Default Models in Standard mode -> shows 11 Standard LLM roles (incl. Orchestrator Bounded Escalation) and saves with pipeline="standard"
   doc.getElementById("btn-default-models").click();
   await flush();
   const body = doc.getElementById("defaults-drawer-body");
-  assert.equal(body.querySelectorAll(".defaults-role-row").length, 10);
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 11);
   assert.ok(body.querySelector('[data-default-role="product-manager"]'));
-  assert.equal(body.querySelector('[data-default-role="orchestrator"]'), null);
+  assert.ok(body.querySelector('[data-default-role="orchestrator"]'));
   assert.equal(body.querySelector('[data-default-role="overseer"]'), null);
   assert.equal(body.querySelector('[data-default-role="overseer-remediator"]'), null);
   assert.equal(body.querySelector('[data-default-role="codex-persistent-exec"]'), null);

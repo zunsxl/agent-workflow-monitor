@@ -817,6 +817,8 @@ def _run_stage_agent(
     prompt_text: str,
     allow_subagent: bool,
     state_cb: Any = None,
+    *,
+    is_escalation: bool = False,
 ) -> tuple[int, Path]:
     """Run one headless native CLI (`agy` / `codex`) stage registered with watchdog and logged in standard format."""
     import agent_runtime
@@ -879,7 +881,7 @@ def _run_stage_agent(
         },
     )
 
-    is_supervisor = stage_id == "ORCHESTRATOR"
+    is_supervisor = stage_id == "ORCHESTRATOR" and not is_escalation
     prof = WATCHDOG_PROFILES["ORCHESTRATOR" if is_supervisor else "PIPELINE_STAGE"]
     stage_owns = ["docs/specs/", "docs/decisions.md"] if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT") else []
 
@@ -1884,6 +1886,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 prod_spec_path=repo_root / "docs" / "specs" / f"{version}.md",
                 impl_branch=f"{version}-impl",
                 effective_roles=effective_roles,
+                max_escalations=getattr(args, "max_escalations", None),
+                state_cb=_on_orch_start,
                 dry_run=bool(args.dry_run),
             )
             state["stages"]["ORCHESTRATOR"].update(exit_code=wave_rc, status="completed" if wave_rc == 0 else "failed", handoff_note=wave_summary)
@@ -2947,6 +2951,293 @@ def _discover_merged_tickets(repo_root: Path, impl_branch: str) -> set[str]:
     return merged
 
 
+DEFAULT_WAVE_MAX_ESCALATIONS = 3
+MAX_WAVE_ESCALATIONS_LIMIT = 10
+WAVE_ESCALATION_RESULT_PREFIX = "ORCHESTRATOR_ESCALATION_RESULT:"
+VALID_WAVE_ESCALATION_ACTIONS = frozenset({"merged", "retry_ticket", "resume_loop", "skip_ticket", "halt"})
+
+
+def _resolve_wave_max_escalations(explicit: int | None = None) -> int:
+    raw = explicit
+    if raw is None:
+        env_val = (os.environ.get("WORKFLOW_ORCHESTRATOR_MAX_ESCALATIONS") or "").strip()
+        if env_val:
+            try:
+                raw = int(env_val)
+            except ValueError:
+                raw = DEFAULT_WAVE_MAX_ESCALATIONS
+        else:
+            raw = DEFAULT_WAVE_MAX_ESCALATIONS
+    return max(0, min(int(raw), MAX_WAVE_ESCALATIONS_LIMIT))
+
+
+def _tail_text(text: str, max_chars: int = 4000) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return "...(truncated)...\n" + cleaned[-max_chars:]
+
+
+def _extract_escalation_text(log_path: Path) -> str:
+    """Extract readable assistant output from a dispatch log (unpacking native agy/codex JSONL when present)."""
+    import agent_runtime
+
+    raw_body = _extract_agent_output_body(log_path)
+    if not raw_body:
+        return ""
+    extracted, saw_jsonl = agent_runtime.extract_assistant_text_from_jsonl(raw_body)
+    if saw_jsonl and extracted:
+        return extracted
+    return raw_body
+
+
+def _read_log_tail_safe(log_file_str: str, max_chars: int = 4000) -> str:
+    if not log_file_str:
+        return ""
+    p = Path(log_file_str)
+    if not p.is_file():
+        return ""
+    try:
+        body = _extract_escalation_text(p)
+        if not body:
+            body = p.read_text(encoding="utf-8", errors="replace")
+        return _tail_text(body, max_chars=max_chars)
+    except OSError:
+        return ""
+
+
+def _build_wave_escalation_prompt(
+    *,
+    repo_root: Path,
+    version: str,
+    spec_path: Path,
+    impl_branch: str,
+    reason: str,
+    detail: str,
+    escalation_index: int,
+    max_escalations: int,
+    merged_ids: set[str],
+    remaining_ids: list[str],
+    ticket_id: str = "",
+    ticket_branch: str = "",
+    worktree: Path | None = None,
+    diagnostic_output: str = "",
+    log_tail: str = "",
+) -> str:
+    """Build a focused executive-authority prompt for one bounded Orchestrator LLM escalation turn."""
+    instructions = _load_profile_instructions(repo_root, "orchestrator")
+    lines = [
+        f"BOUNDED ORCHESTRATOR EXECUTIVE ESCALATION ({escalation_index}/{max_escalations})",
+        f"- Trigger Reason: {reason}",
+        f"- Summary: {detail}",
+        f"- Repository Root: `{repo_root}`",
+        f"- Version: `{version}`",
+        f"- Integration Branch: `{impl_branch}`",
+        f"- Technical Spec: `{spec_path}`",
+        f"- Merged Tickets ({len(merged_ids)}): {', '.join(sorted(merged_ids)) or 'none'}",
+        f"- Remaining Tickets ({len(remaining_ids)}): {', '.join(remaining_ids) or 'none'}",
+    ]
+    if ticket_id:
+        lines.append(f"- Failing / Blocked Ticket: `{ticket_id}`")
+    if ticket_branch:
+        lines.append(f"- Ticket Branch: `{ticket_branch}`")
+    if worktree is not None:
+        lines.append(f"- Ticket Worktree: `{worktree}` (exists={worktree.is_dir()})")
+
+    if diagnostic_output:
+        lines.extend(["", "DIAGNOSTIC / AUDIT / MERGE OUTPUT:", "```", _tail_text(diagnostic_output, 4000), "```"])
+    if log_tail:
+        lines.extend(["", "LATEST TICKET LOG TAIL:", "```", _tail_text(log_tail, 3500), "```"])
+
+    lines.extend(
+        [
+            "",
+            "EXECUTIVE MANDATE:",
+            "The deterministic Python wave controller encountered a tricky blocker that would otherwise force it to exit.",
+            "You have full executive decision-making authority for this SINGLE bounded turn to inspect the repository, branches, worktrees, specs, and logs and resolve the blocker:",
+            "1. For merge conflicts or integration issues: inspect both branches, resolve conflicts cleanly while preserving all valid work, run relevant verification/tests, commit cleanly onto the integration branch (or fix the ticket branch so a clean merge succeeds), and ensure `repo_root` has a clean working tree with no leftover `MERGE_HEAD`.",
+            "2. For repeated ticket failures / audit rejections: diagnose the root cause (code bug, ownership/boundary issue, bad test, worktree state, or spec mismatch). Either resolve and integrate the ticket directly (`merged`), or fix the environmental/spec blocker and return concrete instructions for a fresh retry (`retry_ticket`).",
+            "3. For launch failures, missing branches, stale locks, or stalled DAG frontiers: repair git/worktree/active-lock/spec state directly and instruct the wave controller to continue (`resume_loop`).",
+            "4. If a ticket is already satisfied, duplicated, or obsolete, you may make the executive call to mark it resolved (`skip_ticket`) with a clear justification.",
+            "5. If the blocker genuinely requires human intervention (e.g., missing secrets, contradictory product requirements, hardware outage), stop cleanly (`halt`) with an exact actionable diagnosis.",
+            "6. NEVER enter a polling loop or run `dispatch.py wait` — resolve the issue and return control immediately to the Python wave controller.",
+            "",
+            "REQUIRED FINAL OUTPUT LINE:",
+            "Emit this exact single-line JSON directive as the final non-empty line of your response:",
+            f'{WAVE_ESCALATION_RESULT_PREFIX} {{"action":"merged|retry_ticket|resume_loop|skip_ticket|halt","ticket_id":"{ticket_id}","summary":"Concise summary of root cause and executive action taken","extra_instructions":"Optional concrete guidance for retry_ticket","resolved_tickets":[]}}',
+        ]
+    )
+    body = "\n".join(lines)
+    if instructions:
+        return f"## Role Profile Instructions (orchestrator)\n\n{instructions}\n\n---\n\n{body}"
+    return body
+
+
+def _parse_wave_escalation_result(rc: int, log_path: Path) -> dict[str, Any]:
+    """Parse structured ORCHESTRATOR_ESCALATION_RESULT JSON from a bounded escalation turn log."""
+    if rc != 0:
+        return {
+            "ok": False,
+            "action": "halt",
+            "ticket_id": "",
+            "summary": f"Bounded LLM escalation exited with code {rc}.",
+            "extra_instructions": "",
+            "resolved_tickets": [],
+        }
+    body = _extract_escalation_text(log_path)
+    lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
+    prefix_low = WAVE_ESCALATION_RESULT_PREFIX.lower()
+    for raw_ln in reversed(lines[-40:]):
+        cleaned = raw_ln.strip("`*-• \t")
+        idx = cleaned.lower().find(prefix_low)
+        if idx == -1:
+            continue
+        json_part = cleaned[idx + len(WAVE_ESCALATION_RESULT_PREFIX):].strip().strip("`")
+        try:
+            obj = json.loads(json_part)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        action = str(obj.get("action") or "").strip().lower()
+        if action not in VALID_WAVE_ESCALATION_ACTIONS:
+            continue
+        tid = str(obj.get("ticket_id") or "").strip()
+        summary = str(obj.get("summary") or "").strip() or f"Executive escalation selected action={action}."
+        extra = str(obj.get("extra_instructions") or "").strip()
+        raw_resolved = obj.get("resolved_tickets")
+        resolved: list[str] = []
+        if isinstance(raw_resolved, list):
+            resolved = [str(x).strip() for x in raw_resolved if isinstance(x, str) and str(x).strip()]
+        return {
+            "ok": True,
+            "action": action,
+            "ticket_id": tid,
+            "summary": summary,
+            "extra_instructions": extra,
+            "resolved_tickets": resolved,
+        }
+    return {
+        "ok": False,
+        "action": "halt",
+        "ticket_id": "",
+        "summary": "Bounded LLM escalation finished without a valid ORCHESTRATOR_ESCALATION_RESULT directive.",
+        "extra_instructions": "",
+        "resolved_tickets": [],
+    }
+
+
+def _repo_has_clean_integration_state(repo_root: Path) -> tuple[bool, str]:
+    """Verify repo_root has no dangling merge/rebase state and no uncommitted tracked changes."""
+    mh = run_git(repo_root, ["rev-parse", "-q", "--verify", "MERGE_HEAD"], timeout=10)
+    if mh.returncode == 0 and mh.stdout.strip():
+        return False, "Repository still has an unresolved MERGE_HEAD."
+    st = run_git(repo_root, ["status", "--porcelain", "--untracked-files=no"], timeout=10)
+    if st.returncode != 0:
+        return False, f"git status failed: {st.stderr.strip()}"
+    if st.stdout.strip():
+        return False, f"Integration working tree has uncommitted tracked changes: {st.stdout.strip()[:240]}"
+    return True, ""
+
+
+def _verify_ticket_integrated(
+    repo_root: Path,
+    impl_branch: str,
+    ticket_id: str,
+    ticket_branch: str,
+    *,
+    impl_head_before: str = "",
+) -> bool:
+    """Mechanically verify that ticket_id was integrated into impl_branch."""
+    if not valid_git_ref(impl_branch):
+        return False
+    if ticket_id in _discover_merged_tickets(repo_root, impl_branch):
+        return True
+    if ticket_branch and valid_git_ref(ticket_branch):
+        chk_ref = run_git(repo_root, ["rev-parse", "-q", "--verify", f"refs/heads/{ticket_branch}"], timeout=10)
+        if chk_ref.returncode == 0 and chk_ref.stdout.strip():
+            anc = run_git(repo_root, ["merge-base", "--is-ancestor", ticket_branch, impl_branch], timeout=10)
+            if anc.returncode == 0:
+                return True
+    cur_head = run_git(repo_root, ["rev-parse", "--verify", impl_branch], timeout=10).stdout.strip()
+    if cur_head and impl_head_before and cur_head != impl_head_before:
+        rng = f"{impl_head_before}..{cur_head}"
+        log_res = run_git(repo_root, ["log", "--format=%s", rng], timeout=15)
+        if log_res.returncode == 0 and re.search(rf"\b{re.escape(ticket_id)}\b", log_res.stdout):
+            return True
+    return False
+
+
+def _invoke_wave_escalation(
+    *,
+    repo_root: Path,
+    version: str,
+    spec_path: Path,
+    impl_branch: str,
+    effective_roles: dict[str, dict[str, Any]],
+    reason: str,
+    detail: str,
+    escalation_index: int,
+    max_escalations: int,
+    merged_ids: set[str],
+    remaining_ids: list[str],
+    ticket_id: str = "",
+    ticket_branch: str = "",
+    worktree: Path | None = None,
+    diagnostic_output: str = "",
+    log_tail: str = "",
+    state_cb: Any = None,
+) -> dict[str, Any]:
+    """Summon one bounded executive LLM turn under the orchestrator role to resolve a wave blocker."""
+    default_route = ROLE_ROUTES["orchestrator"]
+    orch_cfg = effective_roles.get("orchestrator") or {}
+    provider = str(orch_cfg.get("provider") or default_route.pi_provider or "antigravity").strip()
+    model = str(orch_cfg.get("model") or default_route.pi_model or "gemini-4-neon").strip()
+    thinking = str(orch_cfg.get("thinking") or default_route.pi_thinking or "high").strip()
+
+    base_sha = run_git(repo_root, ["rev-parse", "--verify", impl_branch], timeout=15).stdout.strip()
+    if not base_sha:
+        base_sha = run_git(repo_root, ["rev-parse", "HEAD"], timeout=15).stdout.strip()
+
+    prompt = _build_wave_escalation_prompt(
+        repo_root=repo_root,
+        version=version,
+        spec_path=spec_path,
+        impl_branch=impl_branch,
+        reason=reason,
+        detail=detail,
+        escalation_index=escalation_index,
+        max_escalations=max_escalations,
+        merged_ids=merged_ids,
+        remaining_ids=remaining_ids,
+        ticket_id=ticket_id,
+        ticket_branch=ticket_branch,
+        worktree=worktree,
+        diagnostic_output=diagnostic_output,
+        log_tail=log_tail,
+    )
+    rc, log_path = _run_stage_agent(
+        repo_root=repo_root,
+        version=version,
+        stage_id="ORCHESTRATOR",
+        role_key="orchestrator",
+        cwd=repo_root,
+        branch=impl_branch,
+        base_sha=base_sha,
+        provider=provider,
+        model=model,
+        thinking=thinking,
+        prompt_text=prompt,
+        allow_subagent=False,
+        state_cb=state_cb,
+        is_escalation=True,
+    )
+    parsed = _parse_wave_escalation_result(rc, log_path)
+    parsed["exit_code"] = rc
+    parsed["log_path"] = str(log_path)
+    return parsed
+
+
 def run_deterministic_wave_controller(
     repo_root: Path,
     version: str,
@@ -2956,13 +3247,17 @@ def run_deterministic_wave_controller(
     effective_roles: dict[str, dict[str, Any]],
     *,
     max_retries: int = 2,
+    max_escalations: int | None = None,
+    state_cb: Any = None,
     dry_run: bool = False,
 ) -> tuple[int, str]:
-    """Zero-token deterministic Python DAG wave controller (Antigravity ToS Section 6 compliant).
+    """Zero-token deterministic Python DAG wave controller with bounded executive LLM escalation.
 
     Handles DAG planning, conflict-free wave dispatch, waiting, deterministic audit.py checks,
-    and clean `--no-ff` merges without keeping a 16h polling LLM session alive. Invokes bounded
-    unmodified `pi-profile orchestrator` triage turns only on failures or merge conflicts.
+    and clean `--no-ff` merges in pure Python. Whenever a tricky situation or exit condition
+    occurs (merge conflict, max retries exceeded, launch failure, stalled DAG frontier, missing
+    branch, or unexpected wave error), summons a bounded executive Orchestrator LLM turn to
+    diagnose and resolve the blocker before resuming the deterministic loop.
     """
     if not valid_git_ref(impl_branch):
         return 1, f"Invalid implementation branch ref: {impl_branch!r}"
@@ -2976,6 +3271,12 @@ def run_deterministic_wave_controller(
     merged_ids = _discover_merged_tickets(repo_root, impl_branch) & all_ids
     attempts: dict[str, int] = {tid: 0 for tid in all_ids}
     launched_base_shas: dict[str, str] = {}
+    retry_instructions: dict[str, str] = {}
+    last_failure_context: dict[str, str] = {}
+    skipped_tickets: dict[str, str] = {}
+    escalation_budget = _resolve_wave_max_escalations(max_escalations)
+    escalation_count = 0
+    escalation_notes: list[str] = []
 
     if dry_run:
         plan = orch_dispatch.compute_dag_plan(
@@ -2998,143 +3299,393 @@ def run_deterministic_wave_controller(
         else ""
     )
 
-    while merged_ids != all_ids:
-        active_metas = orch_dispatch._load_active_metas(repo_root)
-        active_ids = {str(m["ticket_id"]) for m in active_metas if str(m.get("ticket_id")) in all_ids}
-        active_bounds = {
-            str(m["ticket_id"]): list(m.get("owns", [])) + list(m.get("shared_edits", []))
-            for m in active_metas
-        }
-        active_hw_busy = any(
-            m.get("hardware_flag") == "GRANTED" or m.get("win_worker_scope") == "ue" for m in active_metas
-        )
-        plan = orch_dispatch.compute_dag_plan(
-            tickets,
+    def _escalate(
+        reason: str,
+        detail: str,
+        *,
+        ticket_id: str = "",
+        ticket_branch: str = "",
+        worktree: Path | None = None,
+        diagnostic_output: str = "",
+        log_file_str: str = "",
+    ) -> tuple[bool, str]:
+        nonlocal escalation_count, tickets, ticket_map, all_ids, merged_ids
+        if escalation_count >= escalation_budget:
+            suffix = (
+                f" (bounded LLM escalation budget exhausted: {escalation_count}/{escalation_budget})"
+                if escalation_budget > 0
+                else ""
+            )
+            return False, f"{detail}{suffix}"
+
+        escalation_count += 1
+        impl_head_before = run_git(repo_root, ["rev-parse", "--verify", impl_branch], timeout=10).stdout.strip()
+        remaining = sorted(all_ids - merged_ids)
+        decision = _invoke_wave_escalation(
+            repo_root=repo_root,
+            version=version,
+            spec_path=spec_path,
+            impl_branch=impl_branch,
+            effective_roles=effective_roles,
+            reason=reason,
+            detail=detail,
+            escalation_index=escalation_count,
+            max_escalations=escalation_budget,
             merged_ids=merged_ids,
-            active_ids=active_ids,
-            active_boundaries=active_bounds,
-            active_hw_busy=active_hw_busy,
+            remaining_ids=remaining,
+            ticket_id=ticket_id,
+            ticket_branch=ticket_branch,
+            worktree=worktree,
+            diagnostic_output=diagnostic_output,
+            log_tail=_read_log_tail_safe(log_file_str),
+            state_cb=state_cb,
         )
-        wave_items = list(plan.get("next_wave") or [])
-        base_sha = run_git(repo_root, ["rev-parse", "--verify", impl_branch], timeout=15).stdout.strip()
-        if not base_sha:
-            return 1, f"Unable to resolve base SHA for implementation branch {impl_branch!r}."
+        action = str(decision.get("action") or "halt")
+        summary = str(decision.get("summary") or detail)
+        escalation_notes.append(f"#{escalation_count}[{reason}->{action}]: {summary}")
 
-        launched_any = False
-        wait_tickets: set[str] = set(active_ids)
-        for item in wave_items:
-            tid = str(item["ticket_id"])
-            attempts[tid] = attempts.get(tid, 0) + 1
-            if attempts[tid] > (max_retries + 1):
-                return 1, f"Ticket {tid} exceeded max retries ({max_retries}). Halting wave controller for owner triage."
-            hw_flag = str(item.get("recommended_hardware_flag") or "DEFERRED")
-            launch_argv = [
-                "launch",
-                "--repo-root", str(repo_root),
-                "--spec", spec_rel,
-                "--version", version,
-                "--ticket", tid,
-                "--base-sha", base_sha,
-                "--branch", f"{version}-impl-{tid}",
-                "--attempt", str(attempts[tid]),
-                "--hardware", hw_flag,
-            ]
-            if prod_rel:
-                launch_argv.extend(["--product-spec", prod_rel])
-            l_buf = io.StringIO()
-            try:
-                with contextlib.redirect_stdout(l_buf):
-                    lrc = orch_dispatch.main(launch_argv)
-            except Exception as exc:
-                return 1, f"Failed to launch {tid}: {exc}"
-            if lrc != 0:
-                return 1, f"Failed to launch {tid}: {l_buf.getvalue().strip()[:300]}"
-            launched_base_shas[tid] = base_sha
-            wait_tickets.add(tid)
-            launched_any = True
+        # Always refresh mechanically discovered merges from git after executive action
+        merged_ids |= (_discover_merged_tickets(repo_root, impl_branch) & all_ids)
 
-        if not active_ids and not launched_any:
-            remaining = sorted(all_ids - merged_ids)
-            return 1, f"Wave controller stalled with unmerged tickets and no ready frontier: {remaining}"
+        if not decision.get("ok") or action == "halt":
+            return False, f"Escalation #{escalation_count} ({reason}) halted: {summary}"
 
-        # Deterministic zero-token wait for first active ticket to finish
-        if wait_tickets:
-            w_buf = io.StringIO()
-            with contextlib.redirect_stdout(w_buf):
-                orch_dispatch.main(
-                    [
-                        "wait",
-                        "--repo-root", str(repo_root),
-                        "--tickets", ",".join(sorted(wait_tickets)),
-                        "--any",
-                        "--timeout", "7200",
-                    ]
+        if action == "merged":
+            clean_ok, clean_err = _repo_has_clean_integration_state(repo_root)
+            if not clean_ok:
+                return False, f"Escalation #{escalation_count} ({reason}) reported 'merged' but {clean_err}"
+            targets = [t for t in (decision.get("resolved_tickets") or []) if t in all_ids]
+            if not targets:
+                cand_tid = str(decision.get("ticket_id") or ticket_id).strip()
+                if cand_tid and cand_tid in all_ids:
+                    targets = [cand_tid]
+            verified: list[str] = []
+            for tid in targets:
+                t_br = f"{version}-impl-{tid}"
+                if _verify_ticket_integrated(
+                    repo_root, impl_branch, tid, t_br, impl_head_before=impl_head_before
+                ):
+                    merged_ids.add(tid)
+                    verified.append(tid)
+                    (active_dir / f"{tid}.exit.json").unlink(missing_ok=True)
+                    retry_instructions.pop(tid, None)
+                    last_failure_context.pop(tid, None)
+                    continue
+                # If the executive LLM resolved conflicts on the ticket branch without merging yet,
+                # attempt the deterministic merge automatically now.
+                t_wt = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{tid}").resolve()
+                m_args = argparse.Namespace(
+                    repo_root=repo_root,
+                    integration_branch=impl_branch,
+                    ticket_branch=t_br,
+                    worktree=t_wt if t_wt.is_dir() else None,
+                    ticket=tid,
+                    message=f"Merge {tid} ({t_br}) into {impl_branch}",
+                    no_prune=False,
                 )
+                m_buf = io.StringIO()
+                with contextlib.redirect_stdout(m_buf):
+                    mrc = orch_audit.cmd_merge(m_args)
+                if mrc == 0:
+                    merged_ids.add(tid)
+                    verified.append(tid)
+                    (active_dir / f"{tid}.exit.json").unlink(missing_ok=True)
+                    retry_instructions.pop(tid, None)
+                    last_failure_context.pop(tid, None)
+            if verified or merged_ids == all_ids:
+                return True, summary
+            return (
+                False,
+                f"Escalation #{escalation_count} ({reason}) reported 'merged' for {targets or [ticket_id]}, "
+                f"but git verification did not confirm integration into {impl_branch}: {summary}",
+            )
 
-        # Process newly completed exit markers
-        for ef in sorted(active_dir.glob("ARCH-*.exit.json")) if active_dir.is_dir() else []:
-            tid = ef.name.removesuffix(".exit.json")
-            if tid not in all_ids or tid in merged_ids:
-                continue
-            em = _safe_read_json(ef) or {}
-            rc = em.get("exit_code")
-            wt_path = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{tid}").resolve()
-            br_name = f"{version}-impl-{tid}"
-            log_file_str = str(em.get("log_file") or "")
-            ticket_base = launched_base_shas.get(tid, "")
-            if not ticket_base and log_file_str and Path(log_file_str).is_file():
-                ticket_base = dispatch_header(Path(log_file_str)).get("Base SHA", "")
-            if not ticket_base:
-                ticket_base = base_sha
+        if action == "retry_ticket":
+            tid = str(decision.get("ticket_id") or ticket_id).strip()
+            if tid and tid in all_ids:
+                attempts[tid] = min(attempts.get(tid, 0), max_retries)
+                guidance = str(decision.get("extra_instructions") or summary).strip()
+                if guidance:
+                    retry_instructions[tid] = f"EXECUTIVE ORCHESTRATOR ESCALATION GUIDANCE:\n{guidance}"
+                (active_dir / f"{tid}.exit.json").unlink(missing_ok=True)
+                return True, summary
+            return False, f"Escalation #{escalation_count} ({reason}) requested retry_ticket without a valid ticket ID: {summary}"
 
-            if rc == 0 and wt_path.is_dir():
-                audit_argv = [
-                    "audit",
+        if action == "skip_ticket":
+            targets = [t for t in (decision.get("resolved_tickets") or []) if t in all_ids]
+            if not targets:
+                cand_tid = str(decision.get("ticket_id") or ticket_id).strip()
+                if cand_tid and cand_tid in all_ids:
+                    targets = [cand_tid]
+            if not targets:
+                return False, f"Escalation #{escalation_count} ({reason}) requested skip_ticket without a valid ticket ID: {summary}"
+            for tid in targets:
+                merged_ids.add(tid)
+                skipped_tickets[tid] = summary
+                (active_dir / f"{tid}.exit.json").unlink(missing_ok=True)
+                retry_instructions.pop(tid, None)
+                last_failure_context.pop(tid, None)
+            return True, summary
+
+        if action == "resume_loop":
+            if spec_path.is_file():
+                refreshed = parse_technical_spec_tickets(spec_path)
+                if refreshed:
+                    tickets = refreshed
+                    ticket_map = {t.ticket_id: t for t in tickets}
+                    all_ids = set(ticket_map)
+                    for tid in all_ids:
+                        attempts.setdefault(tid, 0)
+                    merged_ids = (merged_ids | _discover_merged_tickets(repo_root, impl_branch)) & all_ids
+            cand_tid = str(decision.get("ticket_id") or ticket_id).strip()
+            if cand_tid and cand_tid in all_ids:
+                if attempts.get(cand_tid, 0) > max_retries:
+                    attempts[cand_tid] = max_retries
+                extra = str(decision.get("extra_instructions") or "").strip()
+                if extra:
+                    retry_instructions[cand_tid] = f"EXECUTIVE ORCHESTRATOR ESCALATION GUIDANCE:\n{extra}"
+                (active_dir / f"{cand_tid}.exit.json").unlink(missing_ok=True)
+            return True, summary
+
+        return False, f"Escalation #{escalation_count} ({reason}) returned unsupported action {action!r}: {summary}"
+
+    while merged_ids != all_ids:
+        try:
+            active_metas = orch_dispatch._load_active_metas(repo_root)
+            active_ids = {str(m["ticket_id"]) for m in active_metas if str(m.get("ticket_id")) in all_ids}
+            active_bounds = {
+                str(m["ticket_id"]): list(m.get("owns", [])) + list(m.get("shared_edits", []))
+                for m in active_metas
+            }
+            active_hw_busy = any(
+                m.get("hardware_flag") == "GRANTED" or m.get("win_worker_scope") == "ue" for m in active_metas
+            )
+            plan = orch_dispatch.compute_dag_plan(
+                tickets,
+                merged_ids=merged_ids,
+                active_ids=active_ids,
+                active_boundaries=active_bounds,
+                active_hw_busy=active_hw_busy,
+            )
+            wave_items = list(plan.get("next_wave") or [])
+            base_sha = run_git(repo_root, ["rev-parse", "--verify", impl_branch], timeout=15).stdout.strip()
+            if not base_sha:
+                ok, emsg = _escalate(
+                    "base_sha_error",
+                    f"Unable to resolve base SHA for implementation branch {impl_branch!r}.",
+                )
+                if ok:
+                    continue
+                return 1, emsg
+
+            launched_any = False
+            reenter_loop = False
+            wait_tickets: set[str] = set(active_ids)
+            for item in wave_items:
+                tid = str(item["ticket_id"])
+                attempts[tid] = attempts.get(tid, 0) + 1
+                if attempts[tid] > (max_retries + 1):
+                    wt_path = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{tid}").resolve()
+                    ok, emsg = _escalate(
+                        "max_retries_exceeded",
+                        f"Ticket {tid} exceeded max retries ({max_retries}).",
+                        ticket_id=tid,
+                        ticket_branch=f"{version}-impl-{tid}",
+                        worktree=wt_path,
+                        diagnostic_output=last_failure_context.get(tid, ""),
+                    )
+                    if ok:
+                        reenter_loop = True
+                        break
+                    return 1, emsg
+
+                hw_flag = str(item.get("recommended_hardware_flag") or "DEFERRED")
+                launch_argv = [
+                    "launch",
                     "--repo-root", str(repo_root),
                     "--spec", spec_rel,
+                    "--version", version,
                     "--ticket", tid,
-                    "--worktree", str(wt_path),
-                    "--base-sha", ticket_base,
-                    "--run-gates",
+                    "--base-sha", base_sha,
+                    "--branch", f"{version}-impl-{tid}",
+                    "--attempt", str(attempts[tid]),
+                    "--hardware", hw_flag,
                 ]
-                if os.environ.get("WORKFLOW_STRICT_SCHEMA", "1").strip().lower() not in ("0", "false", "no", "off"):
-                    audit_argv.append("--strict-schema")
-                if log_file_str:
-                    audit_argv.extend(["--log-file", log_file_str])
-                a_buf = io.StringIO()
-                with contextlib.redirect_stdout(a_buf):
-                    arc = orch_audit.main(audit_argv)
-                if arc == 0:
-                    merge_args = argparse.Namespace(
-                        repo_root=repo_root,
-                        integration_branch=impl_branch,
-                        ticket_branch=br_name,
+                if prod_rel:
+                    launch_argv.extend(["--product-spec", prod_rel])
+                extra_instr = retry_instructions.pop(tid, "") or last_failure_context.get(tid, "")
+                if extra_instr:
+                    launch_argv.extend(["--extra-instructions", extra_instr])
+                l_buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(l_buf):
+                        lrc = orch_dispatch.main(launch_argv)
+                except Exception as exc:
+                    wt_path = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{tid}").resolve()
+                    ok, emsg = _escalate(
+                        "launch_failure",
+                        f"Failed to launch {tid}: {exc}",
+                        ticket_id=tid,
+                        ticket_branch=f"{version}-impl-{tid}",
                         worktree=wt_path,
-                        ticket=tid,
-                        message=f"Merge {tid} ({br_name}) into {impl_branch}",
-                        no_prune=False,
+                        diagnostic_output=f"{exc}\n{l_buf.getvalue().strip()}",
                     )
-                    m_buf = io.StringIO()
-                    with contextlib.redirect_stdout(m_buf):
-                        mrc = orch_audit.cmd_merge(merge_args)
-                    if mrc == 0:
-                        merged_ids.add(tid)
-                        ef.unlink(missing_ok=True)
-                        continue
-                    return 1, f"Merge conflict integrating {tid} ({br_name}) into {impl_branch}; escalate to bounded Orchestrator/Remediator triage."
+                    if ok:
+                        reenter_loop = True
+                        break
+                    return 1, emsg
+                if lrc != 0:
+                    wt_path = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{tid}").resolve()
+                    l_out = l_buf.getvalue().strip()
+                    ok, emsg = _escalate(
+                        "launch_failure",
+                        f"Failed to launch {tid}: {l_out[:300]}",
+                        ticket_id=tid,
+                        ticket_branch=f"{version}-impl-{tid}",
+                        worktree=wt_path,
+                        diagnostic_output=l_out,
+                    )
+                    if ok:
+                        reenter_loop = True
+                        break
+                    return 1, emsg
+                launched_base_shas[tid] = base_sha
+                wait_tickets.add(tid)
+                launched_any = True
 
-            # Failure or audit rejection: checkpoint valid WIP and allow next loop iteration to retry
-            if wt_path.is_dir():
-                t_spec = ticket_map[tid]
-                orch_dispatch.checkpoint_wip_worktree(
-                    wt_path,
-                    tid,
-                    owns=t_spec.owns,
-                    shared_edits=t_spec.shared_edits,
+            if reenter_loop:
+                continue
+
+            if not active_ids and not launched_any:
+                remaining = sorted(all_ids - merged_ids)
+                ok, emsg = _escalate(
+                    "stalled_frontier",
+                    f"Wave controller stalled with unmerged tickets and no ready frontier: {remaining}",
+                    diagnostic_output=json.dumps(plan, indent=2),
                 )
-            ef.unlink(missing_ok=True)
+                if ok:
+                    continue
+                return 1, emsg
 
-    return 0, f"Deterministic wave controller merged all {len(merged_ids)}/{len(all_ids)} tickets cleanly into {impl_branch}."
+            # Deterministic zero-token wait for first active ticket to finish
+            if wait_tickets:
+                w_buf = io.StringIO()
+                with contextlib.redirect_stdout(w_buf):
+                    orch_dispatch.main(
+                        [
+                            "wait",
+                            "--repo-root", str(repo_root),
+                            "--tickets", ",".join(sorted(wait_tickets)),
+                            "--any",
+                            "--timeout", "7200",
+                        ]
+                    )
+
+            # Process newly completed exit markers
+            for ef in sorted(active_dir.glob("ARCH-*.exit.json")) if active_dir.is_dir() else []:
+                tid = ef.name.removesuffix(".exit.json")
+                if tid not in all_ids or tid in merged_ids:
+                    continue
+                em = _safe_read_json(ef) or {}
+                rc = em.get("exit_code")
+                wt_path = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{tid}").resolve()
+                br_name = f"{version}-impl-{tid}"
+                log_file_str = str(em.get("log_file") or "")
+                ticket_base = launched_base_shas.get(tid, "")
+                if not ticket_base and log_file_str and Path(log_file_str).is_file():
+                    ticket_base = dispatch_header(Path(log_file_str)).get("Base SHA", "")
+                if not ticket_base:
+                    ticket_base = base_sha
+
+                if rc == 0 and wt_path.is_dir():
+                    audit_argv = [
+                        "audit",
+                        "--repo-root", str(repo_root),
+                        "--spec", spec_rel,
+                        "--ticket", tid,
+                        "--worktree", str(wt_path),
+                        "--base-sha", ticket_base,
+                        "--run-gates",
+                    ]
+                    if os.environ.get("WORKFLOW_STRICT_SCHEMA", "1").strip().lower() not in ("0", "false", "no", "off"):
+                        audit_argv.append("--strict-schema")
+                    if log_file_str:
+                        audit_argv.extend(["--log-file", log_file_str])
+                    a_buf = io.StringIO()
+                    with contextlib.redirect_stdout(a_buf):
+                        arc = orch_audit.main(audit_argv)
+                    if arc == 0:
+                        merge_args = argparse.Namespace(
+                            repo_root=repo_root,
+                            integration_branch=impl_branch,
+                            ticket_branch=br_name,
+                            worktree=wt_path,
+                            ticket=tid,
+                            message=f"Merge {tid} ({br_name}) into {impl_branch}",
+                            no_prune=False,
+                        )
+                        m_buf = io.StringIO()
+                        with contextlib.redirect_stdout(m_buf):
+                            mrc = orch_audit.cmd_merge(merge_args)
+                        if mrc == 0:
+                            merged_ids.add(tid)
+                            last_failure_context.pop(tid, None)
+                            ef.unlink(missing_ok=True)
+                            continue
+                        ok, emsg = _escalate(
+                            "merge_conflict",
+                            f"Merge conflict integrating {tid} ({br_name}) into {impl_branch}.",
+                            ticket_id=tid,
+                            ticket_branch=br_name,
+                            worktree=wt_path,
+                            diagnostic_output=m_buf.getvalue().strip(),
+                            log_file_str=log_file_str,
+                        )
+                        if ok:
+                            base_sha = run_git(repo_root, ["rev-parse", "--verify", impl_branch], timeout=15).stdout.strip() or base_sha
+                            if merged_ids == all_ids:
+                                break
+                            continue
+                        return 1, emsg
+                    last_failure_context[tid] = (
+                        f"Previous attempt for {tid} exited 0 but FAILED deterministic audit.py checks (rc={arc}):\n"
+                        f"{_tail_text(a_buf.getvalue(), 2000)}"
+                    )
+                else:
+                    last_failure_context[tid] = (
+                        f"Previous attempt for {tid} failed (exit_code={rc}, worktree_exists={wt_path.is_dir()}).\n"
+                        f"{_read_log_tail_safe(log_file_str, 1500)}"
+                    )
+
+                # Failure or audit rejection: checkpoint valid WIP and allow next loop iteration to retry
+                if wt_path.is_dir():
+                    t_spec = ticket_map[tid]
+                    orch_dispatch.checkpoint_wip_worktree(
+                        wt_path,
+                        tid,
+                        owns=t_spec.owns,
+                        shared_edits=t_spec.shared_edits,
+                    )
+                ef.unlink(missing_ok=True)
+        except Exception as exc:
+            ok, emsg = _escalate(
+                "wave_error",
+                f"Unexpected wave controller error: {exc}",
+                diagnostic_output=repr(exc),
+            )
+            if ok:
+                continue
+            return 1, emsg
+
+    extra_summary = ""
+    if escalation_count:
+        extra_summary += f" ({escalation_count} bounded executive LLM escalation{'s' if escalation_count != 1 else ''})"
+    if skipped_tickets:
+        extra_summary += f" [executive skipped: {', '.join(sorted(skipped_tickets))}]"
+    return (
+        0,
+        f"Deterministic wave controller merged all {len(merged_ids)}/{len(all_ids)} tickets cleanly into {impl_branch}{extra_summary}.",
+    )
 
 
 def cmd_run_waves(args: argparse.Namespace) -> int:
@@ -3157,6 +3708,7 @@ def cmd_run_waves(args: argparse.Namespace) -> int:
         impl_branch=impl_branch,
         effective_roles=effective_roles,
         max_retries=int(args.max_retries),
+        max_escalations=getattr(args, "max_escalations", None),
         dry_run=bool(args.dry_run),
     )
     print(json.dumps({"ok": rc == 0, "version": version, "branch": impl_branch, "summary": msg}))
@@ -3179,7 +3731,8 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--skip-architect", action="store_true", help="Jump directly to Orchestrator handoff")
     pr.add_argument("--resume-architect", action="store_true", help="Preserve existing spec worktree and resume Software Architect")
     pr.add_argument("--resume-orchestrator", action="store_true", help="Resume Orchestrator from existing vX.Y.Z-impl progress")
-    pr.add_argument("--wave-controller", action="store_true", help="Execute ticket waves via deterministic zero-token Python wave controller instead of long-lived LLM polling")
+    pr.add_argument("--wave-controller", action="store_true", help="Execute ticket waves via deterministic zero-token Python wave controller with bounded executive LLM escalation")
+    pr.add_argument("--max-escalations", type=int, default=None, help="Max bounded executive LLM escalations for the wave controller (default: 3 or WORKFLOW_ORCHESTRATOR_MAX_ESCALATIONS)")
     pr.add_argument("--dry-run", action="store_true")
 
     prw = sub.add_parser("run-waves", help="Run deterministic zero-token Python DAG wave controller for ARCH-NNN tickets")
@@ -3188,6 +3741,7 @@ def main(argv: list[str] | None = None) -> int:
     prw.add_argument("--spec", type=Path, default=None)
     prw.add_argument("--branch", default=None)
     prw.add_argument("--max-retries", type=int, default=2)
+    prw.add_argument("--max-escalations", type=int, default=None)
     prw.add_argument("--dry-run", action="store_true")
 
     ps = sub.add_parser("status", help="Inspect pipeline-state.json for a version")
