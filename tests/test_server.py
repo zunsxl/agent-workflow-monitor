@@ -4220,148 +4220,56 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             )
             self.assertEqual(inferred, "ARCH-004")
 
-    def test_list_available_models_limits_to_pi_enabled_models_and_per_model_thinking(self) -> None:
+    def test_list_available_models_discovers_native_catalog_and_custom_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = root / "repo"
             repo.mkdir()
-            agent_dir = root / "pi-agent"
-            agent_dir.mkdir()
-
-            (agent_dir / "settings.json").write_text(
+            custom_catalog = root / "models-catalog.json"
+            custom_catalog.write_text(
                 json.dumps(
                     {
-                        "enabledModels": [
-                            "antigravity/gemini-4-neon",
-                            "openai-codex/gpt-6.3-astra:high",
-                            "opencode-go/deepseek-*",
+                        "models": [
+                            {
+                                "provider": "antigravity",
+                                "model": "gemini-4-neon",
+                                "thinking_levels": ["low", "medium", "high", "xhigh"],
+                            },
+                            {
+                                "provider": "openai-codex",
+                                "model": "gpt-6.3-astra",
+                                "thinking_levels": ["low", "medium", "high", "xhigh"],
+                            },
                         ]
                     }
                 ),
                 encoding="utf-8",
             )
-            (agent_dir / "models-store.json").write_text(
-                json.dumps(
-                    {
-                        "antigravity": {
-                            "models": [
-                                {
-                                    "id": "gemini-4-neon",
-                                    "provider": "antigravity",
-                                    "reasoning": True,
-                                    "thinkingLevelMap": {
-                                        "off": None,
-                                        "minimal": None,
-                                        "low": "low",
-                                        "medium": "medium",
-                                        "high": "high",
-                                        "xhigh": "xhigh",
-                                        "max": None,
-                                    },
-                                },
-                                {
-                                    "id": "claude-opus-5-5",
-                                    "provider": "antigravity",
-                                    "reasoning": True,
-                                },
-                            ]
-                        },
-                        "openai-codex": {
-                            "models": [
-                                {
-                                    "id": "gpt-6.3-astra",
-                                    "provider": "openai-codex",
-                                    "reasoning": True,
-                                    "thinkingLevelMap": {
-                                        "off": None,
-                                        "minimal": "low",
-                                        "low": "low",
-                                        "medium": "medium",
-                                        "high": "high",
-                                        "xhigh": "xhigh",
-                                        "max": "max",
-                                    },
-                                }
-                            ]
-                        },
-                        "opencode-go": {
-                            "models": [
-                                {
-                                    "id": "deepseek-v4.1-flash",
-                                    "provider": "opencode-go",
-                                    "reasoning": True,
-                                    "thinkingLevelMap": {
-                                        "off": None,
-                                        "minimal": None,
-                                        "low": "low",
-                                        "medium": None,
-                                        "high": "high",
-                                        "xhigh": None,
-                                        "max": "max",
-                                    },
-                                },
-                                {
-                                    "id": "grok-4.7",
-                                    "provider": "opencode-go",
-                                    "reasoning": False,
-                                },
-                            ]
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            cli_output = "\n".join(
-                [
-                    "provider         model                 context  max-out  thinking  images",
-                    "antigravity      claude-opus-5-5       250K     128K     yes       yes",
-                    "antigravity      gemini-4-neon         1.0M     65.5K    yes       yes",
-                    "antigravity      gemini-4-hydrogen     1.0M     262.1K   yes       yes",
-                    "openai-codex     gpt-6.3-astra         1M       128K     yes       yes",
-                    "openai-codex     gpt-5.6-luna          272K     128K     yes       yes",
-                    "opencode-go      deepseek-v4.1-flash   1.0M     384K     yes       yes",
-                    "opencode-go      grok-4.7              500K     500K     no        yes",
-                ]
-            )
 
             prev_cache = server._MODELS_CACHE
             server._MODELS_CACHE = None
-            with mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(agent_dir)}), \
-                 mock.patch.object(server.shutil, "which", return_value="/usr/bin/pi"), \
-                 mock.patch.object(server, "run_cmd", return_value=cli_output):
+            with mock.patch.dict(os.environ, {"WORKFLOW_MODELS_CATALOG_FILE": str(custom_catalog)}), \
+                 mock.patch.object(server, "run_cmd", return_value="gemini-4-custom\n"):
                 try:
                     res = server.list_available_models(repo)
-                    self.assertTrue(res["scoped"])
-                    # Strictly limited to enabledModels (defaults like gemini-4-hydrogen must NOT be re-injected)
-                    self.assertEqual(
-                        res["providers"],
-                        {
-                            "antigravity": ["gemini-4-neon"],
-                            "openai-codex": ["gpt-6.3-astra"],
-                            "opencode-go": ["deepseek-v4.1-flash"],
-                        },
-                    )
+                    self.assertFalse(res["scoped"])
+                    self.assertIn("antigravity", res["providers"])
+                    self.assertIn("openai-codex", res["providers"])
+                    self.assertIn("gemini-4-neon", res["providers"]["antigravity"])
+                    self.assertIn("gpt-6.3-astra", res["providers"]["openai-codex"])
                     self.assertEqual(
                         res["model_thinking_levels"]["antigravity/gemini-4-neon"],
                         ["low", "medium", "high", "xhigh"],
                     )
                     self.assertEqual(
                         res["model_thinking_levels"]["openai-codex/gpt-6.3-astra"],
-                        ["minimal", "low", "medium", "high", "xhigh", "max"],
-                    )
-                    self.assertEqual(
-                        res["model_thinking_levels"]["opencode-go/deepseek-v4.1-flash"],
-                        ["low", "high", "max"],
+                        ["low", "medium", "high", "xhigh"],
                     )
 
-                    # Updating settings.json to empty enabledModels invalidates cache and exposes full pi --list-models
-                    time.sleep(0.01)
-                    (agent_dir / "settings.json").write_text(json.dumps({"enabledModels": []}), encoding="utf-8")
-                    res_all = server.list_available_models(repo)
-                    self.assertFalse(res_all["scoped"])
-                    self.assertIn("claude-opus-5-5", res_all["providers"]["antigravity"])
-                    self.assertEqual(res_all["model_thinking_levels"]["opencode-go/grok-4.7"], ["off"])
+                    # Persistence mode adds "persistent" thinking level for openai-codex models
+                    res_pers = server.list_available_models(repo, pipeline="persistence")
+                    self.assertIn("persistent", res_pers["thinking_levels"])
+                    self.assertIn("persistent", res_pers["model_thinking_levels"]["openai-codex/gpt-6.3-astra"])
                 finally:
                     server._MODELS_CACHE = prev_cache
 
@@ -4774,14 +4682,11 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (repo / "agents").mkdir(parents=True)
             (repo / "agents" / "product-manager.md").write_text("# PM\n", encoding="utf-8")
             captured_cmds: list[list[str]] = []
+            captured_prompts: list[str] = []
 
-            def fake_popen(cmd, *args, stdout, **kwargs):
+            def fake_popen(cmd, *args, stdout, stdin=None, **kwargs):
                 captured_cmds.append(list(cmd))
-                # create session file on disk so turn 2 detects it
-                if "--session" in cmd:
-                    sp = Path(cmd[cmd.index("--session") + 1])
-                    sp.parent.mkdir(parents=True, exist_ok=True)
-                    sp.write_text('{"type":"session"}\n', encoding="utf-8")
+                captured_prompts.append(stdin.read() if stdin is not None and hasattr(stdin, "read") else "")
                 stdout.write("PM reply ok\n")
                 return mock.Mock(pid=999991, wait=mock.Mock(return_value=0))
 
@@ -4798,20 +4703,15 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                         time.sleep(0.01)
 
             self.assertEqual(len(captured_cmds), 3)
-            # Every turn passes --no-skills and identical --append-system-prompt (fixes Turn 2 cache bust & Look-Lock drop)
+            # Every turn invokes native `agy` with --disable-slash-commands and identical hydrated prompt header
             for cmd in captured_cmds:
-                self.assertIn("--no-skills", cmd)
-                self.assertIn("--append-system-prompt", cmd)
-            sys0 = captured_cmds[0][captured_cmds[0].index("--append-system-prompt") + 1]
-            sys1 = captured_cmds[1][captured_cmds[1].index("--append-system-prompt") + 1]
-            self.assertEqual(sys0, sys1)
-            # Turn 3 rotated to a new session after hitting PM_CHAT_SESSION_MAX_TURNS=2
-            sess0 = captured_cmds[0][captured_cmds[0].index("--session") + 1]
-            sess1 = captured_cmds[1][captured_cmds[1].index("--session") + 1]
-            sess2 = captured_cmds[2][captured_cmds[2].index("--session") + 1]
-            self.assertEqual(sess0, sess1)
-            self.assertNotEqual(sess1, sess2)
-            self.assertIn("Prior conversation recap", captured_cmds[2][-1])
+                self.assertIn("--disable-slash-commands", cmd)
+                self.assertNotIn("pi-profile", cmd)
+            hdr0 = captured_prompts[0].rsplit("\n\n---\n\n", 1)[0]
+            hdr1 = captured_prompts[1].rsplit("\n\n---\n\n", 1)[0]
+            self.assertEqual(hdr0, hdr1)
+            # Turn 3 rotated to a new session after hitting PM_CHAT_SESSION_MAX_TURNS=2 and includes recap
+            self.assertIn("Prior conversation recap", captured_prompts[2])
 
     def test_audit_run_concurrency_guard_blocks_duplicate_launch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4890,7 +4790,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             real_popen = subprocess.Popen
 
             def fake_popen(cmd, cwd=None, stdout=None, **kwargs):
-                if not cmd or cmd[0] not in ("pi-profile", "pi"):
+                is_agent_cmd = bool(cmd) and any("codex" in str(tok).lower() or "agy" in str(tok).lower() for tok in cmd[:3])
+                if not is_agent_cmd:
                     return real_popen(cmd, cwd=cwd, stdout=stdout, **kwargs)
                 captured_cmd.extend(cmd)
                 captured_cwd.append(str(cwd or ""))
@@ -4962,11 +4863,11 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 self.assertEqual(final_status["run"]["pr_number"], 77)
                 self.assertEqual(final_status["run"]["pr_url"], "https://github.com/org/demo-repo/pull/77")
 
-                # Verify canonical pi-profile planner invoked with selected provider/model/thinking
-                self.assertEqual(captured_cmd[:2], ["pi-profile", "planner"])
-                self.assertEqual(captured_cmd[captured_cmd.index("--provider") + 1], "openai-codex")
+                # Verify native codex CLI invoked with selected provider/model/thinking
+                self.assertIn("exec", captured_cmd)
                 self.assertEqual(captured_cmd[captured_cmd.index("--model") + 1], "gpt-6.3-astra")
-                self.assertEqual(captured_cmd[captured_cmd.index("--thinking") + 1], "medium")
+                self.assertIn("model_reasoning_effort=medium", captured_cmd)
+                self.assertNotIn("pi-profile", captured_cmd)
                 # Verify isolated worktree was used and cleaned up afterwards
                 self.assertTrue(captured_cwd and captured_cwd[0] != str(repo))
                 self.assertFalse(Path(captured_cwd[0]).exists())

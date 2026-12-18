@@ -695,28 +695,30 @@ class TestPipelineAndSpecModelOverrides(unittest.TestCase):
                 "# v0.9.0 Technical Spec\n\n## Implementation Tickets\n", encoding="utf-8"
             )
 
-            # Create an executable fake `pi-profile` shim that logs exact executed argv & ACP env vars
+            # Create executable fake `agy` and `codex` shims that log exact executed argv & stdin
             shim_dir = root / "fake-bin"
             shim_dir.mkdir()
-            exec_log = root / "pi-profile-execs.jsonl"
-            shim = shim_dir / "pi-profile"
-            shim.write_text(
-                f"#!{sys.executable}\n"
-                "import json, os, sys\n"
-                "from pathlib import Path\n"
-                f"log_p = Path({str(exec_log)!r})\n"
-                "rec = {\n"
-                "    'argv': sys.argv[1:],\n"
-                "    'acp_auto': os.environ.get('ANTIGRAVITY_ACP_AUTO_APPROVE'),\n"
-                "    'acp_mode': os.environ.get('ANTIGRAVITY_ACP_MODE'),\n"
-                "    'ticket_env': os.environ.get('TWOM_WATCHDOG_TICKET'),\n"
-                "}\n"
-                "with log_p.open('a', encoding='utf-8') as fh:\n"
-                "    fh.write(json.dumps(rec) + '\\n')\n"
-                "print('[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=PASS findings=0 summary=clean')\n",
-                encoding="utf-8",
-            )
-            shim.chmod(0o755)
+            exec_log = root / "native-cli-execs.jsonl"
+            for bin_name in ("agy", "codex"):
+                shim = shim_dir / bin_name
+                shim.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, os, sys\n"
+                    "from pathlib import Path\n"
+                    f"log_p = Path({str(exec_log)!r})\n"
+                    "stdin_txt = sys.stdin.read()\n"
+                    "rec = {\n"
+                    f"    'bin': {bin_name!r},\n"
+                    "    'argv': sys.argv[1:],\n"
+                    "    'stdin_len': len(stdin_txt),\n"
+                    "    'ticket_env': os.environ.get('TWOM_WATCHDOG_TICKET'),\n"
+                    "}\n"
+                    "with log_p.open('a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps(rec) + '\\n')\n"
+                    "print('[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=PASS findings=0 summary=clean')\n",
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
 
             # Default check: architect-cold-review defaults to antigravity / gemini-4-neon / high & read_only=True
             cr_route = orch_common.ROLE_ROUTES["architect-cold-review"]
@@ -809,44 +811,38 @@ class TestPipelineAndSpecModelOverrides(unittest.TestCase):
             execs = [json.loads(ln) for ln in exec_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(execs), 4)
 
-            # Assert execution #1 (cold review on antigravity/gemini-4-neon/high, strictly read-only, canonical planner profile)
+            # Assert execution #1 (cold review on antigravity/gemini-4-neon/high -> native `agy`, strictly read-only `--mode plan`)
             a1 = execs[0]["argv"]
-            self.assertEqual(a1[0], "planner")
-            self.assertEqual(a1[a1.index("--provider") + 1], "antigravity")
+            self.assertEqual(execs[0]["bin"], "agy")
             self.assertEqual(a1[a1.index("--model") + 1], "gemini-4-neon")
-            self.assertEqual(a1[a1.index("--thinking") + 1], "high")
-            self.assertEqual(a1[a1.index("--tools") + 1], "read,grep,find,ls")
-            self.assertEqual(execs[0]["acp_auto"], "1")
+            self.assertEqual(a1[a1.index("--effort") + 1], "high")
+            self.assertEqual(a1[a1.index("--mode") + 1], "plan")
             self.assertEqual(execs[0]["ticket_env"], "ARCHITECT-COLD-REVIEW")
+            self.assertGreater(execs[0]["stdin_len"], 0)
 
-            # Assert execution #2 (cold review switched to openai-codex/gpt-6.3-astra/low, NO ACP env leak)
+            # Assert execution #2 (cold review switched to openai-codex/gpt-6.3-astra/low -> native `codex exec -s read-only`)
             a2 = execs[1]["argv"]
-            self.assertEqual(a2[a2.index("--provider") + 1], "openai-codex")
+            self.assertEqual(execs[1]["bin"], "codex")
+            self.assertEqual(a2[0], "exec")
             self.assertEqual(a2[a2.index("--model") + 1], "gpt-6.3-astra")
-            self.assertEqual(a2[a2.index("--thinking") + 1], "low")
-            self.assertEqual(a2[a2.index("--tools") + 1], "read,grep,find,ls")
-            self.assertIsNone(execs[1]["acp_auto"])
+            self.assertIn("model_reasoning_effort=low", a2)
+            self.assertEqual(a2[a2.index("-s") + 1], "read-only")
 
-            # Assert execution #3 (SOFTWARE-ARCHITECT routed onto canonical planner profile)
+            # Assert execution #3 (SOFTWARE-ARCHITECT routed onto openai-codex -> native `codex exec -s danger-full-access`)
             a3 = execs[2]["argv"]
-            self.assertEqual(a3[0], "planner")
-            self.assertEqual(a3[a3.index("--provider") + 1], "openai-codex")
+            self.assertEqual(execs[2]["bin"], "codex")
+            self.assertEqual(a3[0], "exec")
             self.assertEqual(a3[a3.index("--model") + 1], "gpt-6.3-astra")
-            self.assertEqual(a3[a3.index("--thinking") + 1], "medium")
-            self.assertNotIn("--tools", a3)
+            self.assertIn("model_reasoning_effort=medium", a3)
+            self.assertEqual(a3[a3.index("-s") + 1], "danger-full-access")
 
-            # Assert execution #4 (ORCHESTRATOR routed onto canonical planner profile, subagent + openwiki excluded)
+            # Assert execution #4 (ORCHESTRATOR routed onto google-ai-ultra -> native `agy --mode auto`)
             a4 = execs[3]["argv"]
-            self.assertEqual(a4[0], "planner")
-            self.assertEqual(a4[a4.index("--provider") + 1], "google-ai-ultra")
+            self.assertEqual(execs[3]["bin"], "agy")
             self.assertEqual(a4[a4.index("--model") + 1], "gemini-2.5-pro")
-            self.assertEqual(a4[a4.index("--thinking") + 1], "low")
-            excl = set(a4[a4.index("--exclude-tools") + 1].split(","))
-            self.assertIn("subagent", excl)
-            self.assertIn("openwiki_*", excl)
-            self.assertIn("--mode", a4)
-            self.assertEqual(a4[a4.index("--mode") + 1], "json")
-            self.assertIn("--no-skills", a4)
+            self.assertEqual(a4[a4.index("--effort") + 1], "low")
+            self.assertEqual(a4[a4.index("--mode") + 1], "auto")
+            self.assertEqual(a4[a4.index("--output-format") + 1], "stream-json")
 
             # 4. Verify dispatch.py resolves and builds exact pi-profile commands for every ticket & review role
             loaded_after = orch_common.load_run_overrides(root, "v0.9.0")
@@ -882,7 +878,7 @@ class TestPipelineAndSpecModelOverrides(unittest.TestCase):
                     log_path=root / "run.log",
                     verify_cmd="",
                     gate_cmd="",
-                    runtime="pi-profile",
+                    runtime="auto",
                     provider=prov,
                     model=mod,
                     thinking=think,
@@ -894,13 +890,15 @@ class TestPipelineAndSpecModelOverrides(unittest.TestCase):
                     extra_instructions="",
                 )
                 cmd = orch_dispatch.build_dispatch_command(ctx, root / "prompt.txt")
-                self.assertEqual(cmd[0], "pi-profile")
-                self.assertEqual(cmd[1], role_obj.profile_name)
-                self.assertEqual(cmd[cmd.index("--provider") + 1], expected["provider"])
+                expected_rt = "codex" if expected["provider"] == "openai-codex" else "agy"
+                self.assertEqual(cmd[0], expected_rt)
                 self.assertEqual(cmd[cmd.index("--model") + 1], expected["model"])
-                self.assertEqual(cmd[cmd.index("--thinking") + 1], expected["thinking"])
-                if role_obj.read_only:
-                    self.assertEqual(cmd[cmd.index("--tools") + 1], "read,grep,find,ls")
+                if expected_rt == "codex":
+                    self.assertIn(f"model_reasoning_effort={expected['thinking']}", cmd)
+                    self.assertEqual(cmd[cmd.index("-s") + 1], "read-only" if role_obj.read_only else "danger-full-access")
+                else:
+                    self.assertEqual(cmd[cmd.index("--effort") + 1], expected["thinking"])
+                    self.assertEqual(cmd[cmd.index("--mode") + 1], "plan" if role_obj.read_only else "auto")
 
     def test_worktree_resolves_primary_repo_runtime_dir_for_overrides(self) -> None:
         """Linked git worktrees must resolve Saved/Logs/orchestrator to the primary repo root."""

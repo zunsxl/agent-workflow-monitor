@@ -1,10 +1,10 @@
-"""Streaming Pi `--mode json` runner with live token telemetry and silent-error detection.
+"""Streaming native CLI (`agy` / `codex`) JSONL runner with live token telemetry and silent-error detection.
 
-Consumes strict LF-delimited JSONL from `pi --mode json`, writes compact progress +
-authoritative assistant text to the dispatch log (preserving `audit.py` and monitor
-compatibility), atomically updates `<orch>/<ver>/usage/<run_id>.usage.json` after every
-`message_end`, and converts silent `rc=0` executor/media/truncation failures into
-structured non-zero exits.
+Consumes LF-delimited JSONL from `agy --output-format stream-json`, `codex exec --json`,
+or legacy JSONL streams, writes compact progress + authoritative assistant text to the
+dispatch log (preserving `audit.py` and monitor compatibility), atomically updates
+`<orch>/<ver>/usage/<run_id>.usage.json`, and converts silent `rc=0` executor/media/
+truncation failures into structured non-zero exits.
 """
 
 from __future__ import annotations
@@ -321,6 +321,130 @@ def run_streaming_agent(
                         elif ev_type == "agent_settled" and parsed.get("aborted"):
                             if not detected_error_reason:
                                 detected_error_reason = "aborted"
+                        # Native `agy --output-format stream-json` events
+                        elif ev_type == "assistant":
+                            usage_rec["turns"] = max(usage_rec["turns"], usage_rec["calls"] + 1)
+                            msg = parsed.get("message")
+                            if isinstance(msg, dict):
+                                u = msg.get("usage")
+                                if isinstance(u, dict):
+                                    inp = int(u.get("input_tokens") or u.get("input") or 0)
+                                    out = int(u.get("output_tokens") or u.get("output") or 0)
+                                    cr = int(u.get("cache_read_input_tokens") or u.get("cacheRead") or 0)
+                                    cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                                    tot = inp + out + cr + cw
+                                    usage_rec["input"] += inp
+                                    usage_rec["output"] += out
+                                    usage_rec["cache_read"] += cr
+                                    usage_rec["cache_write"] += cw
+                                    usage_rec["total_tokens"] += tot
+                                    usage_rec["calls"] += 1
+                                    if (inp + cr + cw) > usage_rec["max_context_tokens"]:
+                                        usage_rec["max_context_tokens"] = inp + cr + cw
+                                if msg.get("model"):
+                                    usage_rec["model"] = str(msg["model"])
+                                sr = str(msg.get("stop_reason") or msg.get("stopReason") or "")
+                                if sr:
+                                    usage_rec["stop_reason"] = sr
+                                    if sr in ("length", "max_tokens"):
+                                        detected_truncated = True
+                                content = msg.get("content")
+                                if isinstance(content, list):
+                                    for blk in content:
+                                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                                            usage_rec["tool_calls"] += 1
+                                            tname = str(blk.get("name") or "tool")
+                                            brief_arg = _summarize_tool_args(tname, blk.get("input"))
+                                            log_fh.write(
+                                                f"[turn {usage_rec['turns']}] tool={tname}"
+                                                + (f" {brief_arg}" if brief_arg else "")
+                                                + "\n"
+                                            )
+                                txt = _extract_assistant_text(msg).strip()
+                                if txt:
+                                    last_assistant_text = txt
+                                    if MEDIA_BUDGET_RE.search(txt):
+                                        detected_error_reason = "media_budget_exceeded"
+                                    elif EXECUTOR_ERROR_RE.search(txt) and not detected_error_reason:
+                                        detected_error_reason = "executor_error"
+                            _flush_usage(force=False)
+                        elif ev_type == "result":
+                            u = parsed.get("usage")
+                            if isinstance(u, dict) and usage_rec["calls"] == 0:
+                                inp = int(u.get("input_tokens") or u.get("input") or 0)
+                                out = int(u.get("output_tokens") or u.get("output") or 0)
+                                cr = int(u.get("cache_read_input_tokens") or u.get("cacheRead") or 0)
+                                cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                                usage_rec["input"] += inp
+                                usage_rec["output"] += out
+                                usage_rec["cache_read"] += cr
+                                usage_rec["cache_write"] += cw
+                                usage_rec["total_tokens"] += inp + out + cr + cw
+                                usage_rec["calls"] += 1
+                            if parsed.get("total_cost_usd") is not None:
+                                try:
+                                    usage_rec["cost_usd"] = round(float(parsed["total_cost_usd"]), 6)
+                                except (TypeError, ValueError):
+                                    pass
+                            if parsed.get("is_error"):
+                                err_txt = str(parsed.get("result") or parsed.get("error") or "agent error")
+                                usage_rec["error_message"] = err_txt[:400]
+                                log_fh.write(f"[agent error] {err_txt}\n")
+                                if not detected_error_reason:
+                                    detected_error_reason = "executor_error"
+                            else:
+                                res_txt = str(parsed.get("result") or "").strip()
+                                if res_txt:
+                                    last_assistant_text = res_txt
+                            _flush_usage(force=True)
+                        # Native `codex exec --json` events
+                        elif ev_type == "turn.started":
+                            usage_rec["turns"] += 1
+                            _flush_usage(force=False)
+                        elif ev_type == "item.started":
+                            item = parsed.get("item")
+                            if isinstance(item, dict) and item.get("type") == "command_execution":
+                                usage_rec["tool_calls"] += 1
+                                cmd_txt = " ".join(str(item.get("command") or "").strip().split())
+                                log_fh.write(
+                                    f"[turn {usage_rec['turns']}] tool=bash"
+                                    + (f" command={cmd_txt[:110]}" if cmd_txt else "")
+                                    + "\n"
+                                )
+                                _flush_usage(force=False)
+                        elif ev_type == "item.completed":
+                            item = parsed.get("item")
+                            if isinstance(item, dict) and item.get("type") in ("agent_message", "message"):
+                                txt = str(item.get("text") or _extract_assistant_text(item) or "").strip()
+                                if txt:
+                                    last_assistant_text = txt
+                        elif ev_type == "turn.completed":
+                            u = parsed.get("usage")
+                            if isinstance(u, dict):
+                                inp = int(u.get("input_tokens") or 0)
+                                cr = int(u.get("cached_input_tokens") or 0)
+                                out = int(u.get("output_tokens") or 0)
+                                tot = inp + out
+                                usage_rec["input"] += inp
+                                usage_rec["cache_read"] += cr
+                                usage_rec["output"] += out
+                                usage_rec["total_tokens"] += tot
+                                usage_rec["calls"] += 1
+                                if inp > usage_rec["max_context_tokens"]:
+                                    usage_rec["max_context_tokens"] = inp
+                            _flush_usage(force=True)
+                        elif ev_type in ("turn.failed", "error"):
+                            err_obj = parsed.get("error")
+                            err_msg = (
+                                str(err_obj.get("message") or err_obj)
+                                if isinstance(err_obj, dict)
+                                else str(err_obj or parsed.get("message") or "codex error")
+                            )
+                            usage_rec["error_message"] = err_msg[:400]
+                            log_fh.write(f"[agent error] {err_msg}\n")
+                            if not detected_error_reason:
+                                detected_error_reason = "executor_error"
+                            _flush_usage(force=True)
 
             raw_rc = proc.wait()
 
@@ -385,8 +509,10 @@ def _cli_main(argv: list[str]) -> int:
     provider, model, thinking = argv[11], argv[12], argv[13]
     prompt = prompt_file.read_text(encoding="utf-8")
     raw_cmd = list(argv[14:])
-    use_stdin_prompt = "__PROMPT_STDIN__" in raw_cmd or (
-        os.name == "nt" and len(prompt.encode("utf-8")) > 20_000 and "__PROMPT_PLACEHOLDER__" in raw_cmd
+    use_stdin_prompt = (
+        "__PROMPT_STDIN__" in raw_cmd
+        or (raw_cmd and raw_cmd[-1] == "-" and "__PROMPT_PLACEHOLDER__" not in raw_cmd)
+        or (os.name == "nt" and len(prompt.encode("utf-8")) > 20_000 and "__PROMPT_PLACEHOLDER__" in raw_cmd)
     )
     if use_stdin_prompt:
         # Remove `-- __PROMPT_PLACEHOLDER__` / `__PROMPT_STDIN__` and pipe prompt cleanly over stdin

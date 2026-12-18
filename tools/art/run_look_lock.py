@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Headless Designer Look-Lock launcher invoked by Product Manager.
 
-Self-contained (Python stdlib only) and repo-agnostic: spawns `pi-profile designer`
+Self-contained (Python stdlib only) and repo-agnostic: spawns native CLI (`agy` / `codex`)
+with dynamically hydrated `zunsxl/agents` + `project-profile.json` instructions
 (default: provider=openai-codex, model=gpt-6.3-astra, thinking=medium) in the target
 repository to generate A/B/C look-lock mockups under `docs/references/<version>/`,
 write a structured JSON manifest under `Saved/Logs/look-lock/<version>/manifest.json`,
@@ -67,24 +68,10 @@ def _find_repo_root(explicit: Path | None) -> Path:
 
 
 def _load_designer_instructions(repo_root: Path) -> str:
-    rendered = agent_registry.render_role_profile("designer", repo_root).get("rendered") or ""
-    if rendered.strip():
-        return rendered.strip()
-    candidates = [
-        repo_root / ".pi" / "profiles" / "designer.json",
-        Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / "designer.json",
-    ]
-    for prof_path in candidates:
-        if not prof_path.is_file():
-            continue
-        try:
-            data = json.loads(prof_path.read_text(encoding="utf-8"))
-            instr = str(data.get("instructions") or "").strip()
-            if instr:
-                return instr
-        except (OSError, json.JSONDecodeError):
-            continue
-    return ""
+    import agent_runtime
+
+    rendered = agent_runtime.hydrate_role_profile("art-reviewer", repo_root).get("rendered") or ""
+    return rendered.strip()
 
 
 def _resolve_pdf_builder(repo_root: Path) -> Path:
@@ -225,27 +212,9 @@ def main(argv: list[str] | None = None) -> int:
         notes=args.notes,
     )
 
-    pi_profile_bin = shutil.which("pi-profile")
-    pi_bin = None if pi_profile_bin else shutil.which("pi")
-    common_pi_flags = [
-        "-p",
-        "--provider",
-        args.provider,
-        "--model",
-        args.model,
-        "--thinking",
-        args.thinking,
-        "--no-session",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--approve",
-        "--exclude-tools",
-        "subagent",
-        "--",
-        prompt,
-    ]
+    import agent_runtime
 
+    resolved_rt = agent_runtime.normalize_runtime(args.provider)
     if args.dry_run:
         print(
             json.dumps(
@@ -253,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
                     "dry_run": True,
                     "repo_root": str(repo_root),
                     "version": version,
+                    "runtime": resolved_rt,
                     "provider": args.provider,
                     "model": args.model,
                     "thinking": args.thinking,
@@ -266,29 +236,30 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if pi_profile_bin:
-        cmd = [pi_profile_bin, "designer", "--", *common_pi_flags]
-    elif pi_bin:
-        cmd = [pi_bin, *common_pi_flags]
-    else:
+    if not agent_runtime.runtime_available(args.provider):
         print(
-            "ERROR: Neither 'pi-profile' nor 'pi' executable was found on PATH. Install Pi CLI or check PATH.",
+            f"ERROR: Native CLI '{resolved_rt}' for provider '{args.provider}' was not found on PATH.",
             file=sys.stderr,
         )
         return 127
 
-    env = common.clean_pi_child_env()
-    if args.provider == "antigravity":
-        env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
-        env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-        env["ANTIGRAVITY_ACP_MODE"] = "auto"
+    _, cmd = agent_runtime.build_headless_command(
+        provider=args.provider,
+        model=args.model,
+        thinking=args.thinking,
+        read_only=False,
+        cwd=repo_root,
+        output_format="text",
+        use_resolved_binary=True,
+    )
+    env = agent_runtime.build_runtime_env(resolved_rt, read_only=False)
 
     header = (
         f"=== DESIGNER LOOK-LOCK DISPATCH ({_utc_now_iso()}) ===\n"
         f"Repo:     {repo_root}\n"
         f"Version:  {version}\n"
         f"Spec:     {spec_path}\n"
-        f"Route:    provider={args.provider}, model={args.model}, thinking={args.thinking}\n"
+        f"Route:    runtime={resolved_rt}, provider={args.provider}, model={args.model}, thinking={args.thinking}\n"
         f"Timeout:  {args.timeout}s\n"
         f"Manifest: {manifest_path}\n"
         f"=================================================\n\n"
@@ -303,7 +274,9 @@ def main(argv: list[str] | None = None) -> int:
                 proc = subprocess.run(
                     cmd,
                     cwd=str(repo_root),
-                    stdin=subprocess.DEVNULL,
+                    input=prompt,
+                    text=True,
+                    encoding="utf-8",
                     stdout=fh,
                     stderr=subprocess.STDOUT,
                     env=env,

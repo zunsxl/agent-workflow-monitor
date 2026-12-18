@@ -1,4 +1,4 @@
-"""Business logic for model discovery, Pi catalog scoping, and user/repo role defaults."""
+"""Business logic for native model discovery (`agy` / `codex`) and user/role defaults."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
+from orchestrator import agent_runtime
 from server import state
 from server.state import (
     FALLBACK_ROLE_DEFAULTS,
@@ -278,27 +279,6 @@ def get_builtin_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
                 "model": getattr(route, "pi_model", "gemini-4-neon"),
                 "thinking": getattr(route, "pi_thinking", "high"),
             }
-    profiles_dir = project_dir / ".pi" / "profiles"
-    try:
-        with os.scandir(profiles_dir) as it:
-            for entry in it:
-                name = entry.name
-                if not name.endswith(".json"):
-                    continue
-                rk = name[:-5]
-                if rk not in defaults:
-                    continue
-                try:
-                    if not entry.is_file():
-                        continue
-                    st = entry.stat()
-                except OSError:
-                    continue
-                prof_vals = _read_pi_profile_defaults(Path(entry.path), st.st_mtime_ns, st.st_size)
-                if prof_vals:
-                    defaults[rk].update(prof_vals)
-    except OSError:
-        pass
     return defaults
 
 
@@ -532,50 +512,100 @@ def _normalize_pipeline_mode(raw: str | None) -> str:
 
 
 def _compute_models_cache_sig(agent_dir: Path) -> tuple[Any, ...]:
+    custom_file = Path(os.environ["WORKFLOW_MODELS_CATALOG_FILE"]).expanduser() if os.environ.get("WORKFLOW_MODELS_CATALOG_FILE") else None
     return (
-        str(agent_dir),
-        _file_mtime_ns(agent_dir / "settings.json"),
-        _file_mtime_ns(agent_dir / "models-store.json"),
-        _file_mtime_ns(agent_dir / "models.json"),
+        "native-v1",
+        str(agent_runtime.resolve_runtime_binary("agy") or ""),
+        str(agent_runtime.resolve_runtime_binary("codex") or ""),
+        _file_mtime_ns(custom_file) if custom_file else 0,
     )
+
+
+def _discover_agy_cli_models() -> list[dict[str, Any]]:
+    """Best-effort discovery of Antigravity models via `agy models`."""
+    agy_bin = agent_runtime.resolve_runtime_binary("agy")
+    if not agy_bin:
+        return []
+    try:
+        out = srv_attr("run_cmd", run_cmd)([agy_bin, "models"], timeout=6.0, env=_clean_pi_child_env())
+    except Exception:
+        return []
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_line in (out or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith(("fetching", "error:", "please sign in", "available", "model ", "---")):
+            continue
+        tok = line.lstrip("*-• ").split()[0].strip("`,:")
+        if not tok or "/" in tok or not valid_cli_value(tok):
+            continue
+        if tok.lower() in ("name", "id", "provider", "description", "status"):
+            continue
+        if tok.lower() not in seen:
+            seen.add(tok.lower())
+            found.append(
+                {
+                    "provider": "antigravity",
+                    "model": tok,
+                    "thinking": True,
+                    "thinking_levels": ["off", "low", "medium", "high", "xhigh", "max"],
+                }
+            )
+    return found
 
 
 def _fetch_models_catalog(agent_dir: Path, cache_sig: tuple[Any, ...]) -> dict[str, Any]:
     global _MODELS_LAST_TTL_SEC
     now = time.time()
-    meta_map = _load_pi_model_metadata(agent_dir)
-    enabled_patterns = _load_pi_enabled_models(agent_dir)
     raw_models: list[dict[str, Any]] = []
-    pi_bin = shutil.which("pi")
-    cli_failed = False
-    if pi_bin:
-        out = srv_attr("run_cmd", run_cmd)([pi_bin, "--list-models"], timeout=8.0, env=_clean_pi_child_env())
-        for line in out.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.lower().startswith("provider "):
-                continue
-            parts = stripped.split()
-            if len(parts) >= 2:
-                prov, mod = parts[0], parts[1]
-                cli_thinking = (parts[4].lower() == "yes") if len(parts) >= 5 else True
-                meta = meta_map.get((prov.lower(), mod.lower()))
-                t_levels = _compute_model_thinking_levels(meta, fallback_thinking=cli_thinking)
-                raw_models.append(
-                    {
-                        "provider": prov,
-                        "model": mod,
-                        "thinking": t_levels != ["off"],
-                        "thinking_levels": t_levels,
-                    }
-                )
-        if not raw_models:
-            cli_failed = True
+    seen_keys: set[tuple[str, str]] = set()
 
-    filtered_models = _filter_models_by_pi_scope(raw_models, enabled_patterns, meta_map)
+    def _add_model(entry: dict[str, Any]) -> None:
+        prov = str(entry.get("provider") or "").strip()
+        mod = str(entry.get("model") or "").strip()
+        if not prov or not mod:
+            return
+        k = (prov.lower(), mod.lower())
+        if k in seen_keys:
+            return
+        seen_keys.add(k)
+        t_levels = [str(lvl).strip().lower() for lvl in (entry.get("thinking_levels") or []) if str(lvl).strip().lower() in VALID_THINKING_LEVELS]
+        if not t_levels:
+            t_levels = ["off", "low", "medium", "high", "xhigh"]
+        raw_models.append(
+            {
+                "provider": prov,
+                "model": mod,
+                "thinking": t_levels != ["off"],
+                "thinking_levels": t_levels,
+            }
+        )
+
+    # 1. Optional user-provided custom models catalog JSON
+    custom_raw = (os.environ.get("WORKFLOW_MODELS_CATALOG_FILE") or "").strip()
+    if custom_raw:
+        custom_data = safe_read_json(Path(custom_raw).expanduser())
+        if isinstance(custom_data, dict) and isinstance(custom_data.get("models"), list):
+            for item in custom_data["models"]:
+                if isinstance(item, dict):
+                    _add_model(item)
+        elif isinstance(custom_data, list):
+            for item in custom_data:
+                if isinstance(item, dict):
+                    _add_model(item)
+
+    # 2. Live `agy models` discovery when signed in
+    for item in _discover_agy_cli_models():
+        _add_model(item)
+
+    # 3. Built-in curated native models (`antigravity` + `openai-codex`)
+    for item in agent_runtime.BUILTIN_NATIVE_MODELS:
+        _add_model(item)
+
     providers: dict[str, list[str]] = {}
     model_thinking_levels: dict[str, list[str]] = {}
     union_thinking: set[str] = set()
-    for entry in filtered_models:
+    for entry in raw_models:
         prov, mod = entry["provider"], entry["model"]
         providers.setdefault(prov, [])
         if mod not in providers[prov]:
@@ -587,20 +617,14 @@ def _fetch_models_catalog(agent_dir: Path, cache_sig: tuple[Any, ...]) -> dict[s
     ordered_thinking = [lvl for lvl in VALID_THINKING_LEVELS if lvl in union_thinking] or list(VALID_THINKING_LEVELS)
     catalog = {
         "providers": providers,
-        "models": filtered_models,
+        "models": raw_models,
         "model_thinking_levels": model_thinking_levels,
         "thinking_levels": ordered_thinking,
-        "scoped": bool(enabled_patterns),
+        "scoped": False,
     }
 
     with _MODELS_CACHE_LOCK:
-        prev = srv_attr("_MODELS_CACHE", state._MODELS_CACHE)
-        if cli_failed and prev and prev[1] == cache_sig and prev[2].get("providers"):
-            # Retain last-good catalog for same config signature with short retry TTL
-            _MODELS_LAST_TTL_SEC = _MODELS_EMPTY_CACHE_TTL_SEC
-            set_srv_attr("_MODELS_CACHE", (now, cache_sig, prev[2]))
-            return prev[2]
-        _MODELS_LAST_TTL_SEC = _MODELS_EMPTY_CACHE_TTL_SEC if (cli_failed or not providers) else MODELS_CACHE_TTL_SEC
+        _MODELS_LAST_TTL_SEC = MODELS_CACHE_TTL_SEC if providers else _MODELS_EMPTY_CACHE_TTL_SEC
         set_srv_attr("_MODELS_CACHE", (now, cache_sig, catalog))
     return catalog
 

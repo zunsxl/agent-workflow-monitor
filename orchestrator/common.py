@@ -389,7 +389,7 @@ EPHEMERAL_PI_ENV_KEYS: tuple[str, ...] = tuple(
 
 
 def clean_pi_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Return a clean environment for child pi-profile runs without leaked ephemeral instance/ACP state."""
+    """Return a clean environment for child agent runs without leaked ephemeral instance/ACP state."""
     return platform_proc.clean_pi_child_env(base_env, strip_all_agent_dir=True)
 
 
@@ -441,7 +441,7 @@ def load_user_default_models() -> dict[str, dict[str, str]]:
 
 def resolve_role_routing(
     role_key: str,
-    runtime: str = "pi-profile",
+    runtime: str = "auto",
     cli_provider: str | None = None,
     cli_model: str | None = None,
     cli_thinking: str | None = None,

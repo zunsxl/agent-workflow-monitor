@@ -17,6 +17,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
+from orchestrator import agent_runtime
 from server import state
 from server.services.github_service import invalidate_pr_cache_for_project
 from server.services.models_service import load_user_default_models
@@ -101,57 +102,25 @@ def _write_plan_status_disk(orch_dir: Path, payload: dict[str, Any]) -> None:
     atomic_write_json(sp, payload, indent=2)
 
 
-def _find_architect_profile_json(project_dir: Path | None) -> Path | None:
-    for fname in ("planner.json", "software-architect.json"):
-        if project_dir and project_dir.is_dir():
-            proj_p = project_dir / ".pi" / "profiles" / fname
-            if proj_p.is_file():
-                return proj_p
-        global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / fname
-        if global_p.is_file():
-            return global_p
-    return None
-
-
 def _architect_plan_defaults(project_dir: Path | None) -> dict[str, str]:
     defaults = dict(
         FALLBACK_ROLE_DEFAULTS.get("software-architect")
         or {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"}
     )
-    pf = _find_architect_profile_json(project_dir)
-    if pf:
-        data = safe_read_json(pf)
-        if isinstance(data, dict):
-            if data.get("defaultProvider"):
-                defaults["provider"] = str(data["defaultProvider"])
-            if data.get("defaultModel"):
-                defaults["model"] = str(data["defaultModel"])
-            if data.get("defaultThinkingLevel"):
-                defaults["thinking"] = str(data["defaultThinkingLevel"])
-    saved_sa = load_user_default_models().get("software-architect")
+    saved_sa = load_user_default_models().get("software-architect") or load_user_default_models().get("planner")
     if isinstance(saved_sa, dict):
         defaults.update(saved_sa)
     return defaults
 
 
 def _load_architect_profile_instructions(project_dir: Path) -> str:
-    rendered = agent_registry.render_role_profile(
-        "software-architect",
+    rendered = agent_runtime.hydrate_role_profile(
+        "planner",
         project_dir,
         agents_dir=srv_attr("_ACTIVE_AGENTS_DIR", state._ACTIVE_AGENTS_DIR),
         scan_roots=srv_attr("_ACTIVE_SCAN_ROOTS", state._ACTIVE_SCAN_ROOTS) or None,
     ).get("rendered") or ""
-    if rendered.strip():
-        return rendered.strip()
-    pf = _find_architect_profile_json(project_dir)
-    if pf:
-        data = safe_read_json(pf)
-        if isinstance(data, dict) and data.get("instructions"):
-            return str(data["instructions"]).strip()
-    md = project_dir / "agents" / "software-architect.md"
-    if md.is_file():
-        return "You are operating as the Software Architect. Read `agents/software-architect.md` in full and follow it strictly."
-    return ""
+    return rendered.strip()
 
 
 def _resolve_default_base_branch(project_dir: Path) -> str:
@@ -600,7 +569,7 @@ def get_plan_upload_status(
     orch_dir: Path | None,
 ) -> dict[str, Any]:
     defaults = _architect_plan_defaults(project_dir)
-    available = bool(project_dir and project_dir.is_dir() and (shutil.which("pi-profile") or shutil.which("pi")))
+    available = bool(project_dir and project_dir.is_dir() and agent_runtime.runtime_available())
 
     with _PLAN_UPLOAD_LOCK:
         active = dict(_PLAN_UPLOAD_ACTIVE.get(project_id) or {})
@@ -706,11 +675,11 @@ def start_plan_to_tech_spec(
     if eff_thinking not in VALID_THINKING_LEVELS:
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid thinking level '{eff_thinking}'."}
 
-    pf = _find_architect_profile_json(project_dir)
-    use_pi_profile = bool(shutil.which("pi-profile") and pf is not None)
-    pi_bin = shutil.which("pi")
-    if not use_pi_profile and not pi_bin:
-        return HTTPStatus.BAD_REQUEST, {"error": "Neither `pi-profile` nor `pi` CLI was found in PATH."}
+    resolved_rt = agent_runtime.normalize_runtime(eff_provider)
+    if not agent_runtime.runtime_available(eff_provider):
+        return HTTPStatus.BAD_REQUEST, {
+            "error": f"Native CLI `{resolved_rt}` for provider '{eff_provider}' was not found in PATH."
+        }
 
     pdir = _plan_upload_dir(orch_dir)
     ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -786,55 +755,24 @@ def start_plan_to_tech_spec(
         doc_ref=doc_ref,
     )
 
-    if use_pi_profile:
-        cmd = [
-            "pi-profile",
-            "planner",
-            "--",
-            "-p",
-            "--provider",
-            eff_provider,
-            "--model",
-            eff_model,
-            "--thinking",
-            eff_thinking,
-            "--no-session",
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-themes",
-            "--exclude-tools",
-            "subagent,openwiki_*",
-            "--approve",
-        ]
-    else:
-        cmd = [
-            str(pi_bin),
-            "-p",
-            "--provider",
-            eff_provider,
-            "--model",
-            eff_model,
-            "--thinking",
-            eff_thinking,
-            "--no-session",
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-themes",
-            "--exclude-tools",
-            "subagent,openwiki_*",
-            "--approve",
-        ]
-    if instr:
-        cmd.extend(["--append-system-prompt", f"## Role Profile Instructions (planner)\n\n{instr}"])
-    cmd.extend(["--", prompt])
+    full_prompt = (
+        f"{agent_runtime.format_dynamic_profile_block('planner', instr)}\n\n---\n\n{prompt}"
+        if instr
+        else prompt
+    )
+    prompt_input_path = pdir / f"{run_id}.prompt.md"
+    _, cmd = agent_runtime.build_headless_command(
+        provider=eff_provider,
+        model=eff_model,
+        thinking=eff_thinking,
+        read_only=False,
+        output_format="text",
+        use_resolved_binary=True,
+    )
 
     def _worker() -> None:
         wt_path: Path | None = None
-        env = _clean_pi_child_env()
-        if eff_provider == "antigravity":
-            env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
-            env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-            env["ANTIGRAVITY_ACP_MODE"] = "auto"
+        env = agent_runtime.build_runtime_env(resolved_rt, read_only=False)
 
         final_status = "failed"
         err_msg = ""
@@ -869,15 +807,17 @@ def start_plan_to_tech_spec(
                     if active_rec.get("cancel_requested") or active_rec.get("status") == "stopped":
                         final_status = "stopped"
                         return
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(wt_path),
-                    stdin=subprocess.DEVNULL,
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    start_new_session=True,
-                )
+                prompt_input_path.write_text(full_prompt, encoding="utf-8")
+                with prompt_input_path.open("r", encoding="utf-8") as pfh:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(wt_path),
+                        stdin=pfh,
+                        stdout=lf,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        start_new_session=True,
+                    )
                 pgid = safe_getpgid(proc.pid)
                 with _PLAN_UPLOAD_LOCK:
                     active_rec["pid"] = proc.pid

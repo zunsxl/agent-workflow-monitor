@@ -8,8 +8,8 @@ Spec/Orchestrator pipeline):
     immediately activates the pipeline.
   Stage 1: Orchestrator (supervises Stages 2-5 and spawns Remediation on any issue)
   Stage 2: Deterministic Quality Gates (quality-gates/run_gates.py, verify-all.sh, or repo tests)
-  Stage 3: Art Reviewer (pi-profile art-reviewer)
-  Stage 4: Code Review (pi-profile code-reviewer)
+  Stage 3: Art Reviewer (dynamic profile: zunsxl/agents art-reviewer + project-profile.json)
+  Stage 4: Code Review (dynamic profile: zunsxl/agents code-reviewer + project-profile.json)
   Stage 5: Release (Merge PR, Build & GitHub Release)
   + Remediation tasks (REM-N) spawned automatically by Orchestrator or manually on failure.
 """
@@ -44,6 +44,7 @@ if str(SCRIPT_DIR) not in sys.path:
 BUNDLED_SKILL = SCRIPT_DIR.parent / "skills" / "codex-persistent-exec"
 sys.path.insert(0, str(BUNDLED_SKILL / "scripts"))
 import agent_registry  # noqa: E402
+import agent_runtime  # noqa: E402
 import codex_guard  # noqa: E402
 import platform_proc  # noqa: E402
 import strict_baseline  # noqa: E402
@@ -91,7 +92,7 @@ STAGE_SPECS: tuple[dict[str, Any], ...] = (
         "index": 3,
         "name": "Art Reviewer",
         "short_name": "Art Reviewer",
-        "skill": "pi-profile art-reviewer",
+        "skill": "Dynamic profile (agents/art-reviewer.md + project-profile.json)",
         "role_key": "art-reviewer",
         "kind": "review",
     },
@@ -100,7 +101,7 @@ STAGE_SPECS: tuple[dict[str, Any], ...] = (
         "index": 4,
         "name": "Code Review",
         "short_name": "Code Review",
-        "skill": "pi-profile code-reviewer",
+        "skill": "Dynamic profile (agents/code-reviewer.md + project-profile.json)",
         "role_key": "code-reviewer",
         "kind": "review",
     },
@@ -243,31 +244,30 @@ def get_skill_scripts() -> tuple[Path, Path]:
     return scripts_dir / "run-codex.sh", scripts_dir / "next-patch-version.sh"
 
 
-def _pi_profile_command() -> list[str]:
-    binary = (os.environ.get("PERSISTENCE_PI_PROFILE_BIN") or "").strip() or "pi-profile"
-    if os.name == "nt":
-        # Use the npm Bash shim rather than routing user-supplied argv via cmd.exe.
-        path = Path(shutil.which(binary) or binary)
-        suffix = path.suffix.lower()
-        if suffix == ".cmd" and path.with_suffix("").is_file():
-            return [_bash(), str(path.with_suffix(""))]
-        if suffix == ".sh":
-            return [_bash(), str(path)]
-        if path.is_file() and suffix not in (".exe", ".com", ".bat", ".cmd"):
-            try:
-                with path.open("rb") as fh:
-                    first_line = fh.readline(128)
-                if first_line.startswith(b"#!"):
-                    if b"python" in first_line.lower():
-                        return [sys.executable, str(path)]
-                    return [_bash(), str(path)]
-            except OSError:
-                pass
-    return [binary]
+def _native_agent_command(
+    *,
+    provider: str,
+    model: str,
+    thinking: str,
+    read_only: bool = False,
+    cwd: Path | None = None,
+    last_message_path: Path | None = None,
+) -> tuple[str, list[str]]:
+    """Build native CLI command (``agy`` or ``codex``) for Persistence pipeline stages."""
+    return agent_runtime.build_headless_command(
+        provider=provider,
+        model=model,
+        thinking=thinking,
+        read_only=read_only,
+        cwd=cwd,
+        output_format="stream-json",
+        last_message_path=last_message_path,
+        use_resolved_binary=True,
+    )
 
 
-def _clean_pi_env() -> dict[str, str]:
-    return platform_proc.clean_pi_child_env()
+def _clean_agent_env(*, role: str = "") -> dict[str, str]:
+    return agent_runtime.build_runtime_env(role=role)
 
 
 def persistence_default_models_config_path() -> Path:
@@ -747,8 +747,15 @@ def build_remediation_prompt(
     pass_number: int = 1,
     command_label: str = "",
     gate_command: str = "",
+    project_dir: Path | None = None,
 ) -> str:
     stage_label = STAGE_SPEC_BY_ID.get(source_stage, {}).get("name", source_stage)
+    role_block = ""
+    if project_dir is not None:
+        rem_role = "technical-artist" if source_stage == ART_REVIEWER_STAGE_ID else "implementer"
+        hydrated = (agent_runtime.hydrate_role_profile(rem_role, project_dir).get("rendered") or "").strip()
+        if hydrated:
+            role_block = f"{agent_runtime.format_dynamic_profile_block(rem_role, hydrated)}\n\n---\n\n"
     goal_block = f"Pull Request Context:\n{original_goal.strip()}\n\n" if original_goal.strip() else ""
     cmd_lines: list[str] = []
     if command_label.strip():
@@ -758,6 +765,7 @@ def build_remediation_prompt(
     cmd_block = ("\n".join(cmd_lines) + "\n\n") if cmd_lines else ""
     trimmed_findings = _truncate_findings_head_tail(findings_text, head_chars=4000, tail_chars=12000)
     return (
+        f"{role_block}"
         "<goal>\n"
         f"Remediation Pass #{pass_number} for Persistence Pipeline stage `{source_stage}` ({stage_label}).\n\n"
         f"{goal_block}"
@@ -1213,7 +1221,31 @@ def detect_quality_gate_command(project_dir: Path, base_branch: str = "") -> tup
 
 def _extract_text_from_pi_event(ev: dict[str, Any]) -> str | None:
     ev_type = ev.get("type")
-    if ev_type in ("message_end", "turn_end"):
+    if ev_type == "result":
+        res_txt = str(ev.get("result") or ev.get("text") or "").strip()
+        if res_txt:
+            return res_txt
+    elif ev_type == "assistant":
+        msg = ev.get("message") if isinstance(ev.get("message"), dict) else None
+        if msg:
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                return content
+            if isinstance(content, list):
+                joined = "\n".join(
+                    p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in ("text", "output_text")
+                ).strip()
+                if joined:
+                    return joined
+        elif isinstance(ev.get("text"), str) and ev["text"].strip():
+            return ev["text"].strip()
+    elif ev_type == "item.completed":
+        item = ev.get("item") if isinstance(ev.get("item"), dict) else None
+        if item and item.get("type") in ("agent_message", "message"):
+            txt = str(item.get("text") or "").strip()
+            if txt:
+                return txt
+    elif ev_type in ("message_end", "turn_end"):
         msg = ev.get("message") if isinstance(ev.get("message"), dict) else None
         if msg and msg.get("role") == "assistant":
             content = msg.get("content")
@@ -1240,8 +1272,18 @@ def _extract_text_from_pi_event(ev: dict[str, Any]) -> str | None:
     return None
 
 
+_JSONL_TEXT_MARKERS = (
+    '"result"',
+    '"assistant"',
+    '"item.completed"',
+    '"message_end"',
+    '"turn_end"',
+    '"agent_end"',
+)
+
+
 def extract_pi_assistant_text(raw_output: str) -> str:
-    """Extract clean assistant message text from pi --mode json or plain text output."""
+    """Extract clean assistant message text from agy stream-json, codex --json, legacy JSONL, or plain text."""
     last_text = ""
     json_lines = 0
     for line in raw_output.splitlines():
@@ -1251,7 +1293,7 @@ def extract_pi_assistant_text(raw_output: str) -> str:
         looks_jsonl = '"type"' in s and s.endswith("}")
         if looks_jsonl:
             json_lines += 1
-        if '"message_end"' not in s and '"turn_end"' not in s and '"agent_end"' not in s:
+        if not any(m in s for m in _JSONL_TEXT_MARKERS):
             continue
         try:
             ev = json.loads(s)
@@ -1272,7 +1314,7 @@ def extract_pi_assistant_text(raw_output: str) -> str:
 
 
 def extract_pi_assistant_text_from_file(log_path: Path | None) -> str:
-    """Stream a pi --mode json log file end-to-end without truncating away final verdicts."""
+    """Stream an agent JSONL log file end-to-end without truncating away final verdicts."""
     if log_path is None or not log_path.is_file():
         return ""
     last_text = ""
@@ -1288,7 +1330,7 @@ def extract_pi_assistant_text_from_file(log_path: Path | None) -> str:
                 looks_jsonl = '"type"' in s and s.endswith("}")
                 if looks_jsonl:
                     json_lines += 1
-                if '"message_end"' not in s and '"turn_end"' not in s and '"agent_end"' not in s:
+                if not any(m in s for m in _JSONL_TEXT_MARKERS):
                     continue
                 try:
                     ev = json.loads(s)
@@ -1312,7 +1354,7 @@ def extract_pi_assistant_text_from_file(log_path: Path | None) -> str:
 
 
 def _extract_usage_from_pi_log(log_path: Path) -> dict[str, Any]:
-    """Extract real token/cost telemetry from Pi JSONL logs so Persistence runs record usage.json."""
+    """Extract real token/cost telemetry from agy stream-json, codex --json, or legacy JSONL logs."""
     rec: dict[str, Any] = {
         "input": 0,
         "output": 0,
@@ -1326,13 +1368,14 @@ def _extract_usage_from_pi_log(log_path: Path) -> dict[str, Any]:
         "provider": "",
         "model": "",
     }
+    _usage_markers = ('"turn_start"', '"message_end"', '"assistant"', '"result"', '"turn.started"', '"turn.completed"')
     try:
         with log_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 s = line.strip()
                 if not (s.startswith("{") and s.endswith("}")):
                     continue
-                if '"turn_start"' not in s and '"message_end"' not in s:
+                if not any(m in s for m in _usage_markers):
                     continue
                 try:
                     ev = json.loads(s)
@@ -1341,8 +1384,55 @@ def _extract_usage_from_pi_log(log_path: Path) -> dict[str, Any]:
                 if not isinstance(ev, dict):
                     continue
                 et = ev.get("type")
-                if et == "turn_start":
+                if et in ("turn_start", "turn.started"):
                     rec["turns"] += 1
+                elif et == "turn.completed":
+                    u = ev.get("usage")
+                    if isinstance(u, dict):
+                        inp = int(u.get("input_tokens") or 0)
+                        cr = int(u.get("cached_input_tokens") or 0)
+                        out = int(u.get("output_tokens") or 0)
+                        rec["input"] += inp
+                        rec["cache_read"] += cr
+                        rec["output"] += out
+                        rec["total_tokens"] += inp + out
+                        rec["calls"] += 1
+                elif et == "assistant":
+                    msg = ev.get("message")
+                    if isinstance(msg, dict):
+                        u = msg.get("usage")
+                        if isinstance(u, dict):
+                            inp = int(u.get("input_tokens") or u.get("input") or 0)
+                            out = int(u.get("output_tokens") or u.get("output") or 0)
+                            cr = int(u.get("cache_read_input_tokens") or u.get("cacheRead") or 0)
+                            cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                            rec["input"] += inp
+                            rec["output"] += out
+                            rec["cache_read"] += cr
+                            rec["cache_write"] += cw
+                            rec["total_tokens"] += inp + out + cr + cw
+                            rec["calls"] += 1
+                            rec["turns"] = max(rec["turns"], rec["calls"])
+                        if msg.get("model"):
+                            rec["model"] = str(msg["model"])
+                elif et == "result":
+                    u = ev.get("usage")
+                    if isinstance(u, dict) and rec["calls"] == 0:
+                        inp = int(u.get("input_tokens") or u.get("input") or 0)
+                        out = int(u.get("output_tokens") or u.get("output") or 0)
+                        cr = int(u.get("cache_read_input_tokens") or u.get("cacheRead") or 0)
+                        cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                        rec["input"] += inp
+                        rec["output"] += out
+                        rec["cache_read"] += cr
+                        rec["cache_write"] += cw
+                        rec["total_tokens"] += inp + out + cr + cw
+                        rec["calls"] += 1
+                    if ev.get("total_cost_usd") is not None:
+                        try:
+                            rec["cost_usd"] = round(float(ev["total_cost_usd"]), 6)
+                        except (TypeError, ValueError):
+                            pass
                 elif et == "message_end":
                     msg = ev.get("message")
                     if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -2890,11 +2980,9 @@ def _build_reviewer_prompt(
         delta_section = "\n\n".join(delta_parts) + "\n"
 
     role_key = "art-reviewer" if stage_id == ART_REVIEWER_STAGE_ID else "code-reviewer"
-    hydrated = (agent_registry.render_role_profile(role_key, project_dir).get("rendered") or "").strip()
+    hydrated = (agent_runtime.hydrate_role_profile(role_key, project_dir).get("rendered") or "").strip()
     role_block = (
-        f"## Hydrated Role Profile Instructions ({role_key})\n"
-        "(Single-source hydrated instructions — do NOT re-read role markdown or project-profile.json from disk.)\n\n"
-        f"{hydrated}\n\n---\n\n"
+        f"{agent_runtime.format_dynamic_profile_block(role_key, hydrated)}\n\n---\n\n"
         if hydrated
         else ""
     )
@@ -2938,7 +3026,7 @@ def _execute_review_stage_sync(
     *,
     git_context: dict[str, str] | None = None,
 ) -> tuple[str, str]:
-    """Execute Stage 3 (Art Reviewer) or Stage 4 (Code Review) via pi-profile."""
+    """Execute Stage 3 (Art Reviewer) or Stage 4 (Code Review) via native CLI (`agy` / `codex`) with dynamic profile."""
     spec = STAGE_SPEC_BY_ID[stage_id]
     role_key = str(spec["role_key"])
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -2965,6 +3053,7 @@ def _execute_review_stage_sync(
         )
         prev_reviewed_sha = str(prev_rec.get("reviewed_head_sha") or "").strip()
         rec = _default_stage_record(stage_id)
+        resolved_rt = agent_runtime.normalize_runtime(routing["provider"])
         rec.update(
             {
                 "status": "running",
@@ -2979,7 +3068,7 @@ def _execute_review_stage_sync(
                 "provider": routing["provider"],
                 "model": routing["model"],
                 "thinking": routing["thinking"],
-                "command_label": f"pi-profile {role_key} ({routing['provider']}/{routing['model']} {routing['thinking']})",
+                "command_label": f"{resolved_rt} {role_key} ({routing['provider']}/{routing['model']} {routing['thinking']})",
             }
         )
         st["stages"][stage_id] = rec
@@ -3012,30 +3101,16 @@ def _execute_review_stage_sync(
     )
     prompt_path = run_dir / f"{stage_id}.prompt.md"
     prompt_path.write_text(prompt_text, encoding="utf-8")
-    cmd = [
-        *_pi_profile_command(),
-        role_key,
-        "--",
-        "-p",
-        "--mode",
-        "json",
-        "--provider",
-        routing["provider"],
-        "--model",
-        routing["model"],
-        "--thinking",
-        routing["thinking"],
-        "--no-session",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--approve",
-        "--tools",
-        "read,grep,find,ls",
-    ]
+    resolved_rt, cmd = _native_agent_command(
+        provider=routing["provider"],
+        model=routing["model"],
+        thinking=routing["thinking"],
+        read_only=True,
+        cwd=project_dir,
+    )
     log_path.write_text(
         f"Stage: {spec['name']} ({stage_id})\n"
-        f"Role:  {role_key} ({routing['provider']}/{routing['model']} thinking={routing['thinking']})\n"
+        f"Role:  {role_key} via {resolved_rt} ({routing['provider']}/{routing['model']} thinking={routing['thinking']})\n"
         f"CWD:   {project_dir}\n\n",
         encoding="utf-8",
     )
@@ -3055,7 +3130,7 @@ def _execute_review_stage_sync(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    env=_clean_pi_env(),
+                    env=_clean_agent_env(role=role_key),
                     start_new_session=True,
                 )
                 job, stopped_now = _register_active_proc(active_ctx, stage_id, proc)
@@ -3218,6 +3293,7 @@ def _execute_remediation_sync(
         pass_number=pass_number,
         command_label=command_label,
         gate_command=gate_command,
+        project_dir=project_dir,
     )
     prompt_path.write_text(prompt_text, encoding="utf-8")
 
@@ -3316,30 +3392,16 @@ def _execute_remediation_sync(
         pi_report = run_log_dir / f"{rem_id.lower()}.last.md"
         raw_log_path = str(pi_log)
         last_msg_path = str(pi_report)
-        cmd = [
-            *_pi_profile_command(),
-            "implementer",
-            "--",
-            "-p",
-            "--mode",
-            "json",
-            "--provider",
-            rem_provider,
-            "--model",
-            rem_model,
-            "--thinking",
-            thinking,
-            "--no-session",
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-themes",
-            "--approve",
-            "--exclude-tools",
-            "subagent,openwiki_*",
-        ]
+        rem_rt, cmd = _native_agent_command(
+            provider=rem_provider,
+            model=rem_model,
+            thinking=thinking,
+            read_only=False,
+            cwd=project_dir,
+        )
         pi_log.write_text(
             f"Remediation {rem_id} ({source_stage} pass #{pass_number})\n"
-            f"Runtime: pi-profile implementer ({rem_provider}/{rem_model} thinking={thinking})\n\n",
+            f"Runtime: {rem_rt} implementer ({rem_provider}/{rem_model} thinking={thinking})\n\n",
             encoding="utf-8",
         )
         try:
@@ -3354,7 +3416,7 @@ def _execute_remediation_sync(
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        env=_clean_pi_env(),
+                        env=_clean_agent_env(role="implementer"),
                         start_new_session=True,
                     )
                     job, stopped_now = _register_active_proc(active_ctx, stage_key, proc)
@@ -3488,7 +3550,14 @@ def _build_release_prompt(
             f"2. Ensure `{branch_name or 'the feature branch'}` is pushed and merged into `{default_branch}` "
             f"(merge any open PR via `gh pr merge` or merge locally and push `{default_branch}`)."
         )
+    hydrated = (agent_runtime.hydrate_role_profile("implementer", project_dir).get("rendered") or "").strip()
+    role_block = (
+        f"{agent_runtime.format_dynamic_profile_block('implementer', hydrated)}\n\n---\n\n"
+        if hydrated
+        else ""
+    )
     return (
+        f"{role_block}"
         "You are running as Stage 5 (Release Gate — PR Merge, Build & GitHub Release) in the Persistence Pipeline.\n"
         "All upstream verification stages (Deterministic Quality Gates, Art Reviewer, and Code Review) have PASSED.\n\n"
         f"{resume_note}"
@@ -4035,29 +4104,14 @@ def _execute_release_stage_sync(
     )
     prompt_path = run_dir / "release.prompt.md"
     prompt_path.write_text(prompt_text, encoding="utf-8")
-    # Use canonical `implementer` profile (retired `orchestrator` profile is removed in the 5-role baseline)
-    release_profile = (os.environ.get("PERSISTENCE_RELEASE_PROFILE") or "implementer").strip() or "implementer"
-    cmd = [
-        *_pi_profile_command(),
-        release_profile,
-        "--",
-        "-p",
-        "--mode",
-        "json",
-        "--provider",
-        routing["provider"],
-        "--model",
-        routing["model"],
-        "--thinking",
-        routing["thinking"],
-        "--no-session",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--approve",
-        "--exclude-tools",
-        "subagent,openwiki_*",
-    ]
+    # Use native CLI (`agy` or `codex`) with dynamically hydrated `implementer` profile
+    _, cmd = _native_agent_command(
+        provider=routing["provider"],
+        model=routing["model"],
+        thinking=routing["thinking"],
+        read_only=False,
+        cwd=project_dir,
+    )
 
     rc = 1
     proc: subprocess.Popen[str] | None = None
@@ -4073,7 +4127,7 @@ def _execute_release_stage_sync(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    env=_clean_pi_env(),
+                    env=_clean_agent_env(role="implementer"),
                     start_new_session=True,
                 )
                 job, stopped_now = _register_active_proc(active_ctx, RELEASE_STAGE_ID, proc)
@@ -4145,7 +4199,7 @@ def _execute_release_stage_sync(
     final_head = _git_head_sha(project_dir) if verdict == "PASS" else ""
 
     rel_usage = _extract_usage_from_pi_log(log_path)
-    rel_usage.update({"stage_id": RELEASE_STAGE_ID, "run_id": run_id, "role": release_profile})
+    rel_usage.update({"stage_id": RELEASE_STAGE_ID, "run_id": run_id, "role": "implementer"})
     try:
         platform_proc.atomic_write_json(run_dir / "usage.json", rel_usage)
     except OSError:

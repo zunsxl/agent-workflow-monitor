@@ -209,8 +209,8 @@ class TestHardStrictBaselineE2E(unittest.TestCase):
             _make_executable(
                 fake_pi,
                 """#!/usr/bin/env python3
-import json, subprocess, sys
-role = sys.argv[1]
+import json, os, subprocess, sys
+role = os.environ.get("WORKFLOW_AGENT_ROLE", "implementer")
 prompt = sys.stdin.read()
 assert len(prompt) > 100
 sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -220,7 +220,8 @@ print(json.dumps({"type": "message_end", "message": {"role": "assistant", "usage
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -317,8 +318,8 @@ print("PRE-MERGE BUILD PASSED ON", br)
             _make_executable(
                 fake_pi,
                 """#!/usr/bin/env python3
-import json, subprocess, sys
-role = sys.argv[1]
+import json, os, subprocess, sys
+role = os.environ.get("WORKFLOW_AGENT_ROLE", "implementer")
 _ = sys.stdin.read()
 sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 if role == "implementer":
@@ -333,7 +334,8 @@ else:
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "PERSISTENCE_STRICT_GH_RELEASE_VIEW": "1",
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
@@ -443,8 +445,8 @@ else:
             _make_executable(
                 rogue_pi,
                 """#!/usr/bin/env python3
-import json, pathlib, subprocess, sys
-role = sys.argv[1]
+import json, os, pathlib, subprocess, sys
+role = os.environ.get("WORKFLOW_AGENT_ROLE", "implementer")
 _ = sys.stdin.read()
 sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 if role == "code-reviewer":
@@ -455,7 +457,8 @@ print(json.dumps({"type": "message_end", "message": {"role": "assistant", "conte
             )
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(rogue_pi),
+                "PERSISTENCE_AGY_BIN": str(rogue_pi),
+                "PERSISTENCE_CODEX_BIN": str(rogue_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -562,8 +565,8 @@ print(json.dumps({"type": "message_end", "message": {"role": "assistant", "conte
             _make_executable(
                 fake_pi,
                 f"""#!/usr/bin/env python3
-import json, pathlib, subprocess, sys
-role = sys.argv[1]
+import json, os, pathlib, subprocess, sys
+role = os.environ.get("WORKFLOW_AGENT_ROLE", "implementer")
 _ = sys.stdin.read()
 sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 fixed = pathlib.Path({str(fix_marker)!r}).is_file()
@@ -640,7 +643,8 @@ PYEOF
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),

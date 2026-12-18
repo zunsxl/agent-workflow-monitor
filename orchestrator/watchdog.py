@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Upgraded Sub-Agent Watchdog Daemon (v5.1) for Agent Workflow Monitor Orchestrator.
 
-Monitors headless child dispatches (`pi-profile` -> `pi` -> `agy acp` or direct `agy -p`),
+Monitors headless child dispatches (`agy -p`, `codex exec`, and `agy acp`),
 auto-rescues hung WSL2->Windows bridges and modal crash dialogs, detects stalls/livelocks/
 silent exits and ACP environmental blockers, and enforces clean scope-safe teardown.
 """
@@ -71,8 +71,8 @@ AGY_IO_DELTA_THRESHOLD = 64 * 1024
 WIN_CPU_DELTA_THRESHOLD = 0.5
 _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
-HARNESS_COMM_NAMES = {"agy", "pi", "pi-profile"}
-HARNESS_NODE_CMD_RE = re.compile(r"(?:^|[\s/\\])(pi-profile|pi)(?:\.js|\.mjs|\.cjs)?(?:\s|$)")
+HARNESS_COMM_NAMES = {"agy", "codex", "pi", "pi-profile"}
+HARNESS_NODE_CMD_RE = re.compile(r"(?:^|[\s/\\])(codex|agy|pi-profile|pi)(?:\.js|\.mjs|\.cjs|\.exe)?(?:\s|$)")
 UE_WORKER_NAMES = {
     "unrealeditor",
     "unrealeditor-cmd",
@@ -175,13 +175,13 @@ class TeardownRequest:
 
 
 def is_agent_harness_proc(comm: str, cmdline: str) -> bool:
-    """Return True for pi-profile / pi / agy acp harness processes (not build/tool workers)."""
-    comm_l = comm.lower()
+    """Return True for agy / codex harness processes (not build/tool workers)."""
+    comm_l = comm.lower().removesuffix(".exe")
     if comm_l in HARNESS_COMM_NAMES:
         return True
     if comm_l == "node" and HARNESS_NODE_CMD_RE.search(cmdline):
         return True
-    return "agy acp" in cmdline.lower()
+    return "agy acp" in cmdline.lower() or "codex exec" in cmdline.lower()
 
 
 def scan_all_procs() -> dict[int, dict[str, Any]]:

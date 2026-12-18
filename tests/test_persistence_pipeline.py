@@ -245,7 +245,7 @@ sys.exit(0)
             _make_executable(
                 fake_pi,
                 """#!/usr/bin/env bash
-ROLE="$1"
+ROLE="${WORKFLOW_AGENT_ROLE:-implementer}"
 HEAD_SHA="$(git rev-parse --verify HEAD 2>/dev/null || echo 1234567890abcdef)"
 if [[ "$ROLE" == "implementer" ]]; then
   git tag -f v0.1.1 >/dev/null 2>&1 || true
@@ -268,14 +268,16 @@ exit 0
                 k: os.environ.get(k)
                 for k in (
                     "PATH",
-                    "PERSISTENCE_PI_PROFILE_BIN",
+                    "PERSISTENCE_AGY_BIN",
+                    "PERSISTENCE_CODEX_BIN",
                     "CODEX_PERSISTENT_EXEC_SKILL_DIR",
                     "CODEX_PERSISTENT_EXEC_LOCK_DIR",
                     "PERSISTENCE_REVIEW_STAGGER_SEC",
                 )
             }
             os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
-            os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
+            os.environ["PERSISTENCE_AGY_BIN"] = str(fake_pi)
+            os.environ["PERSISTENCE_CODEX_BIN"] = str(fake_pi)
             os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
             os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
             os.environ["PERSISTENCE_REVIEW_STAGGER_SEC"] = "0"
@@ -424,7 +426,7 @@ echo "PASS: all deterministic quality gates green"
                 fake_pi,
                 f"""#!/usr/bin/env bash
 set -euo pipefail
-ROLE="$1"
+ROLE="${{WORKFLOW_AGENT_ROLE:-implementer}}"
 HEAD_SHA="$(git rev-parse --verify HEAD 2>/dev/null || echo 1234567890abcdef)"
 emit_verdict() {{
   python3 - "$1" "$2" "$3" "$4" <<'PY'
@@ -501,12 +503,14 @@ cat "$LAST_MSG"
             _make_executable(skill_dir / "scripts" / "next-patch-version.sh", "#!/usr/bin/env bash\necho IN_GIT_REPO=true\necho HAS_GITHUB_REMOTE=false\n")
 
             prev_skill = os.environ.get("CODEX_PERSISTENT_EXEC_SKILL_DIR")
-            prev_pi = os.environ.get("PERSISTENCE_PI_PROFILE_BIN")
+            prev_agy = os.environ.get("PERSISTENCE_AGY_BIN")
+            prev_codex = os.environ.get("PERSISTENCE_CODEX_BIN")
             prev_pers_def = os.environ.get("WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE")
             prev_lock = os.environ.get("CODEX_PERSISTENT_EXEC_LOCK_DIR")
             prev_stagger = os.environ.get("PERSISTENCE_REVIEW_STAGGER_SEC")
             os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = str(skill_dir)
-            os.environ["PERSISTENCE_PI_PROFILE_BIN"] = str(fake_pi)
+            os.environ["PERSISTENCE_AGY_BIN"] = str(fake_pi)
+            os.environ["PERSISTENCE_CODEX_BIN"] = str(fake_pi)
             os.environ["WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE"] = str(base_dir / "pers-defaults.json")
             os.environ["CODEX_PERSISTENT_EXEC_LOCK_DIR"] = str(base_dir / "locks")
             os.environ["PERSISTENCE_REVIEW_STAGGER_SEC"] = "0"
@@ -600,10 +604,14 @@ cat "$LAST_MSG"
                     os.environ.pop("CODEX_PERSISTENT_EXEC_SKILL_DIR", None)
                 else:
                     os.environ["CODEX_PERSISTENT_EXEC_SKILL_DIR"] = prev_skill
-                if prev_pi is None:
-                    os.environ.pop("PERSISTENCE_PI_PROFILE_BIN", None)
+                if prev_agy is None:
+                    os.environ.pop("PERSISTENCE_AGY_BIN", None)
                 else:
-                    os.environ["PERSISTENCE_PI_PROFILE_BIN"] = prev_pi
+                    os.environ["PERSISTENCE_AGY_BIN"] = prev_agy
+                if prev_codex is None:
+                    os.environ.pop("PERSISTENCE_CODEX_BIN", None)
+                else:
+                    os.environ["PERSISTENCE_CODEX_BIN"] = prev_codex
                 if prev_pers_def is None:
                     os.environ.pop("WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE", None)
                 else:

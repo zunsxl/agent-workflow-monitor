@@ -423,7 +423,7 @@ sys.exit(0)
                 fake_pi,
                 "#!/usr/bin/env bash\nset -euo pipefail\n"
                 + _BASH_EMIT_VERDICT_FN
-                + """ROLE="$1"
+                + """ROLE="${WORKFLOW_AGENT_ROLE:-implementer}"
 if [[ "$ROLE" == "art-reviewer" ]]; then
   _emit_verdict "art-reviewer" "PASS" "No art regressions."
   exit 0
@@ -445,7 +445,8 @@ exit 1
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std-defaults.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers-defaults.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -511,7 +512,7 @@ echo "GATE PASS"
                 fake_pi,
                 "#!/usr/bin/env bash\nset -euo pipefail\n"
                 + _BASH_EMIT_VERDICT_FN
-                + f"""ROLE="$1"
+                + f"""ROLE="${{WORKFLOW_AGENT_ROLE:-implementer}}"
 if [[ "$ROLE" == "art-reviewer" ]]; then
   if [[ ! -f "{art_fix}" ]]; then
     _emit_verdict "art-reviewer" "FAIL" "Missing art_fix.txt"
@@ -578,7 +579,8 @@ echo "LAST_MESSAGE_FILE=$LAST_MSG"
 
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
             }
@@ -639,7 +641,7 @@ echo "PASS"
                 fake_pi,
                 "#!/usr/bin/env bash\nset -euo pipefail\n"
                 + _BASH_EMIT_VERDICT_FN
-                + f"""ROLE="$1"
+                + f"""ROLE="${{WORKFLOW_AGENT_ROLE:-implementer}}"
 echo "$ROLE" >> "{call_log}"
 if [[ "$ROLE" == "art-reviewer" ]]; then
   _emit_verdict "art-reviewer" "PASS" "Art pass"
@@ -672,7 +674,8 @@ exit 1
 
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
             }
@@ -801,7 +804,7 @@ sys.exit(0)
                 fake_pi,
                 "#!/usr/bin/env bash\n"
                 + _BASH_EMIT_VERDICT_FN
-                + """ROLE="$1"
+                + """ROLE="${WORKFLOW_AGENT_ROLE:-implementer}"
 cat >/dev/null || true
 if [[ "$ROLE" == "implementer" ]]; then
   git tag -f v0.2.2 >/dev/null 2>&1 || true
@@ -816,7 +819,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -920,10 +924,10 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                 fake_pi,
                 "#!/usr/bin/env python3\n"
                 + _PY_EMIT_VERDICT_FN
-                + f"""import json, subprocess, sys
-role = sys.argv[1]
+                + f"""import json, os, subprocess, sys
+role = os.environ.get("WORKFLOW_AGENT_ROLE", "implementer")
 with open({str(argv_log)!r}, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+    fh.write(json.dumps({{"role": role, "argv": sys.argv[1:]}}) + "\\n")
 if role == "implementer":
     subprocess.run(["git", "tag", "-f", "v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["git", "push", "-f", "origin", "refs/tags/v0.2.2"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -938,7 +942,8 @@ else:
 
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "PERSISTENCE_REVIEW_STAGGER_SEC": "0.35",
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
@@ -972,28 +977,25 @@ else:
                 self.assertEqual(len(calls), 3)
                 art_call, code_call, rel_call = calls
 
-                # Art Reviewer uses Persistence default (NOT Standard's deepseek) & strictly read-only tools
-                self.assertEqual(art_call[0], "art-reviewer")
-                self.assertIn("google-ai-ultra", art_call)
-                self.assertIn("gemini-2.5-pro", art_call)
-                self.assertIn("low", art_call)
-                self.assertIn("--tools", art_call)
-                self.assertIn("read,grep,find,ls", art_call)
+                # Art Reviewer uses Persistence default (NOT Standard's deepseek) & strictly read-only `--mode plan`
+                self.assertEqual(art_call["role"], "art-reviewer")
+                self.assertIn("gemini-2.5-pro", art_call["argv"])
+                self.assertIn("low", art_call["argv"])
+                self.assertIn("--mode", art_call["argv"])
+                self.assertEqual(art_call["argv"][art_call["argv"].index("--mode") + 1], "plan")
 
-                # Code Review uses its per-stage override & read-only tools
-                self.assertEqual(code_call[0], "code-reviewer")
-                self.assertIn("openai-codex", code_call)
-                self.assertIn("gpt-5.4", code_call)
-                self.assertIn("medium", code_call)
-                self.assertIn("--tools", code_call)
+                # Code Review uses its per-stage override (openai-codex -> `codex exec -s read-only`)
+                self.assertEqual(code_call["role"], "code-reviewer")
+                self.assertEqual(code_call["argv"][0], "exec")
+                self.assertIn("gpt-5.4", code_call["argv"])
+                self.assertIn("model_reasoning_effort=medium", code_call["argv"])
+                self.assertEqual(code_call["argv"][code_call["argv"].index("-s") + 1], "read-only")
 
-                # Stage 5 Release uses its per-stage override & full build/release tools (canonical implementer profile!)
-                self.assertEqual(rel_call[0], "implementer")
-                self.assertIn("antigravity", rel_call)
-                self.assertIn("gemini-4-neon", rel_call)
-                self.assertIn("xhigh", rel_call)
-                self.assertNotIn("--tools", rel_call)
-                self.assertIn("--exclude-tools", rel_call)
+                # Stage 5 Release uses its per-stage override (`agy --mode auto --effort xhigh`)
+                self.assertEqual(rel_call["role"], "implementer")
+                self.assertIn("gemini-4-neon", rel_call["argv"])
+                self.assertIn("xhigh", rel_call["argv"])
+                self.assertEqual(rel_call["argv"][rel_call["argv"].index("--mode") + 1], "auto")
 
     def test_e2e_6_security_csrf_origin_removed_stage1_stop_conflict_and_crash_recovery(self) -> None:
         """Verify CSRF/Origin rejection across all Persistence POST endpoints, 404 on removed Stage 1 endpoints,
@@ -1132,11 +1134,11 @@ echo "PASS"
                 fake_pi,
                 "#!/usr/bin/env python3\n"
                 + _PY_EMIT_VERDICT_FN
-                + f"""import json, pathlib, subprocess, sys
-role = sys.argv[1]
+                + f"""import json, os, pathlib, subprocess, sys
+role = os.environ.get("WORKFLOW_AGENT_ROLE", "implementer")
 prompt_in = sys.stdin.read()
 with open({str(pi_calls_log)!r}, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+    fh.write(json.dumps({{"role": role, "argv": sys.argv[1:]}}) + "\\n")
 if role == "implementer" and "Stage 5" not in prompt_in:
     pathlib.Path({str(gate_fix)!r}).write_text("fixed by pi-profile implementer\\n", encoding="utf-8")
     print(json.dumps({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "Fixed via pi-profile implementer."}}]}}}}))
@@ -1156,7 +1158,8 @@ else:
 
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -1180,11 +1183,11 @@ else:
                 self.assertTrue(final["remediations"][0]["commit_sha"])
 
                 calls = [json.loads(ln) for ln in pi_calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                impl_calls = [c for c in calls if c[0] == "implementer"]
+                impl_calls = [c for c in calls if c["role"] == "implementer"]
                 # 1 remediation call + 1 Stage 5 Release call (canonical 5-role profile)
                 self.assertEqual(len(impl_calls), 2)
-                self.assertIn("antigravity", impl_calls[0])
-                self.assertIn("gemini-4-neon", impl_calls[0])
+                self.assertIn("gemini-4-neon", impl_calls[0]["argv"])
+                self.assertEqual(impl_calls[0]["argv"][impl_calls[0]["argv"].index("--mode") + 1], "auto")
 
     def test_e2e_8_stage5_fails_honestly_when_pr_merge_fails(self) -> None:
         """If an active [PERSISTENT] PR fails gh pr merge (e.g. merge conflict), Stage 5 Release MUST fail
@@ -1247,7 +1250,7 @@ sys.exit(0)
                 fake_pi,
                 "#!/usr/bin/env bash\n"
                 + _BASH_EMIT_VERDICT_FN
-                + """ROLE="$1"
+                + """ROLE="${WORKFLOW_AGENT_ROLE:-implementer}"
 cat >/dev/null || true
 _emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
@@ -1256,7 +1259,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -1291,8 +1295,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                 fake_pi,
                 "#!/usr/bin/env python3\n"
                 + _PY_EMIT_VERDICT_FN
-                + f"""import json, pathlib, sys
-role = sys.argv[1]
+                + f"""import json, os, pathlib, sys
+role = os.environ.get("WORKFLOW_AGENT_ROLE", "implementer")
 prompt_from_stdin = sys.stdin.read()
 assert len(prompt_from_stdin.strip()) > 20, "Prompt must be delivered on stdin rather than CLI argv"
 # Emit >300 KB of streaming tool/progress JSONL BEFORE the final assistant verdict
@@ -1324,7 +1328,8 @@ sys.exit(1)
 
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -1372,7 +1377,7 @@ sys.exit(1)
                 fake_pi,
                 "#!/usr/bin/env bash\n"
                 + _BASH_EMIT_VERDICT_FN
-                + """ROLE="$1"
+                + """ROLE="${WORKFLOW_AGENT_ROLE:-implementer}"
 cat >/dev/null || true
 _emit_verdict "$ROLE" "PASS" "Reviewed ok."
 """,
@@ -1383,7 +1388,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
 
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
             }
@@ -1455,8 +1461,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
                 fake_pi,
                 "#!/usr/bin/env python3\n"
                 + _PY_EMIT_VERDICT_FN
-                + f"""import json, pathlib, sys
-role = sys.argv[1]
+                + f"""import json, os, pathlib, sys
+role = os.environ.get("WORKFLOW_AGENT_ROLE", "implementer")
 _ = sys.stdin.read()
 if role == "art-reviewer":
     with open({str(art_calls_file)!r}, "a", encoding="utf-8") as fh:
@@ -1518,7 +1524,8 @@ echo "LAST_MESSAGE_FILE=$LOG_DIR/run.last.md"
 
             env = {
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -1637,7 +1644,7 @@ sys.exit(0)
                 fake_pi,
                 "#!/usr/bin/env bash\nset -euo pipefail\n"
                 + _BASH_EMIT_VERDICT_FN
-                + f"""ROLE="$1"
+                + f"""ROLE="${{WORKFLOW_AGENT_ROLE:-implementer}}"
 cat >/dev/null || true
 if [[ "$ROLE" == "implementer" ]]; then
   BRANCH="$(git rev-parse --abbrev-ref HEAD)"
@@ -1655,7 +1662,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -1749,7 +1757,7 @@ sys.exit(0)
                 fake_pi,
                 "#!/usr/bin/env bash\n"
                 + _BASH_EMIT_VERDICT_FN
-                + """ROLE="$1"
+                + """ROLE="${WORKFLOW_AGENT_ROLE:-implementer}"
 cat >/dev/null || true
 if [[ "$ROLE" == "implementer" ]]; then
   git tag -f v0.2.2 >/dev/null 2>&1 || true
@@ -1764,7 +1772,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -2016,7 +2025,7 @@ echo "LAST_MESSAGE_FILE=$LOG_DIR/run.last.md"
                 fake_pi,
                 "#!/usr/bin/env bash\n"
                 + _BASH_EMIT_VERDICT_FN
-                + """ROLE="$1"
+                + """ROLE="${WORKFLOW_AGENT_ROLE:-implementer}"
 cat >/dev/null || true
 if [[ "$ROLE" == "implementer" ]]; then
   git tag -f v0.2.6 >/dev/null 2>&1 || true
@@ -2031,7 +2040,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),
@@ -2166,7 +2176,7 @@ echo "LAST_MESSAGE_FILE=$LOG_DIR/run.last.md"
                 fake_pi,
                 "#!/usr/bin/env bash\n"
                 + _BASH_EMIT_VERDICT_FN
-                + f"""ROLE="$1"
+                + f"""ROLE="${{WORKFLOW_AGENT_ROLE:-implementer}}"
 cat >/dev/null || true
 if [[ "$ROLE" == "implementer" || "$ROLE" == "orchestrator" ]]; then
   echo "release-invoked" >> "{release_log.as_posix()}"
@@ -2180,7 +2190,8 @@ _emit_verdict "$ROLE" "PASS" "Reviewed ok."
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "CODEX_PERSISTENT_EXEC_SKILL_DIR": str(skill_dir),
-                "PERSISTENCE_PI_PROFILE_BIN": str(fake_pi),
+                "PERSISTENCE_AGY_BIN": str(fake_pi),
+                "PERSISTENCE_CODEX_BIN": str(fake_pi),
                 "WORKFLOW_DEFAULT_MODELS_FILE": str(base / "std.json"),
                 "WORKFLOW_PERSISTENCE_DEFAULT_MODELS_FILE": str(base / "pers.json"),
                 "CODEX_PERSISTENT_EXEC_LOCK_DIR": str(base / "locks"),

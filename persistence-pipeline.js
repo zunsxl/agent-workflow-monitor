@@ -24,7 +24,7 @@
       index: 3,
       name: "Art Reviewer",
       short_name: "Art Reviewer",
-      skill: "pi-profile art-reviewer",
+      skill: "Dynamic profile (agents/art-reviewer.md + project-profile.json)",
       kind: "review",
       role_key: "art-reviewer",
     },
@@ -33,7 +33,7 @@
       index: 4,
       name: "Code Review",
       short_name: "Code Review",
-      skill: "pi-profile code-reviewer",
+      skill: "Dynamic profile (agents/code-reviewer.md + project-profile.json)",
       kind: "review",
       role_key: "code-reviewer",
     },
@@ -1356,8 +1356,8 @@
     const isFailed = rec.status === "failed" || rec.verdict === "FAIL";
     const descByStage = {
       "quality-gates": `Runs deterministic repository quality gates (<code>${esc(rec.command_label || "quality-gates/run_gates.py")}</code>). Any failing check spawns a Remediation task when run under Orchestrator, or you can spawn one manually below.`,
-      "art-reviewer": "Read-only Art Reviewer agent (<code>pi-profile art-reviewer</code>) inspecting visual/art changes and art-direction conformance. Outputs <code>VERDICT: PASS</code>, <code>SKIP</code>, or <code>FAIL</code>.",
-      "code-review": "Read-only Code Reviewer agent (<code>pi-profile code-reviewer</code>) auditing correctness, regressions, edge cases, security, and tests. Outputs <code>VERDICT: PASS</code> or <code>FAIL</code>.",
+      "art-reviewer": "Read-only Art Reviewer agent (hydrated from <code>zunsxl/agents/agents/art-reviewer.md</code> + <code>project-profile.json</code>) inspecting visual/art changes and art-direction conformance. Outputs <code>VERDICT: PASS</code>, <code>SKIP</code>, or <code>FAIL</code>.",
+      "code-review": "Read-only Code Reviewer agent (hydrated from <code>zunsxl/agents/agents/code-reviewer.md</code> + <code>project-profile.json</code>) auditing correctness, regressions, edge cases, security, and tests. Outputs <code>VERDICT: PASS</code> or <code>FAIL</code>.",
     };
 
     const stageRemLimit =

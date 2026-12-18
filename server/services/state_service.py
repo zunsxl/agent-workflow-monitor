@@ -1321,7 +1321,7 @@ def _collect_state_snapshot(
                 "provider": prov,
                 "model": mod,
                 "thinking": think,
-                "runtime": (latest or {}).get("runtime") or "pi-profile",
+                "runtime": (latest or {}).get("runtime") or ("codex" if "codex" in prov.lower() else "agy"),
                 "scope": scope,
                 "depends_on": deps,
                 "checks": [],

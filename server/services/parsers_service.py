@@ -903,7 +903,7 @@ def get_live_processes(project_name: str) -> list[dict[str, Any]]:
         elif "orchestrator child exit" in low or "__prompt_placeholder__" in low or (proj_low and proj_low in low and "agent-workflow-monitor" not in low):
             kind = "subagent_wrapper"
         elif (
-            re.search(r"(^|/)(pi|claude|codex)(\s|$)", low)
+            re.search(r"(^|/|\\)(agy|codex|pi|claude)(?:\.exe)?(\s|$)", low)
             or "pi-profile" in low
             or "agy acp" in low
         ):

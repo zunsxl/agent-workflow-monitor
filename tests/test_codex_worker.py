@@ -227,11 +227,13 @@ printf 'LAST_MESSAGE_FILE=%s\n' "$log_dir/report-雪.md"
         self.assertEqual(after_exit["status"], "failed")
         self.assertEqual(after_exit["session_id"], "sess-live")
 
-    def test_pi_profile_command_wraps_extensionless_shebang_on_windows(self) -> None:
-        shim = self.orch / "pi-profile-shim"
+    def test_native_runtime_command_wraps_extensionless_shebang_on_windows(self) -> None:
+        import agent_runtime
+
+        shim = self.orch / "agy-shim"
         shim.write_bytes(b"#!/usr/bin/env bash\necho ok\n")
-        with patch.dict(os.environ, {"PERSISTENCE_PI_PROFILE_BIN": str(shim)}):
-            cmd = pipeline._pi_profile_command()
+        with patch.dict(os.environ, {"WORKFLOW_AGY_BIN": str(shim)}):
+            cmd = agent_runtime.resolve_runtime_command_prefix("agy")
         if os.name == "nt":
             self.assertEqual(cmd, [pipeline._bash(), str(shim)])
         else:

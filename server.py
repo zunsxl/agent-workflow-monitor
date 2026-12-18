@@ -397,7 +397,6 @@ from server.services.plan_service import (  # noqa: E402
     _build_plan_to_tech_spec_prompt,
     _cleanup_plan_spec_worktree,
     _finalize_plan_pr,
-    _find_architect_profile_json,
     _infer_next_plan_version,
     _load_architect_profile_instructions,
     _plan_status_path,
@@ -412,7 +411,6 @@ from server.services.plan_service import (  # noqa: E402
     stop_plan_to_tech_spec,
 )
 from server.services.pm_chat_service import (  # noqa: E402
-    _find_pm_profile_json,
     _load_pm_profile_instructions,
     _pm_chat_defaults,
     _pm_chat_dir,

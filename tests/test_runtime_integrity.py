@@ -66,7 +66,7 @@ class RuntimeIntegrity(unittest.TestCase):
     def test_worker_receives_run_pinned_packet_and_fresh_attempts(self):
         text = "packet\n" + "π" * 90000 + "\nverification map\n"
         argv = ["launch", *self.args, "--ticket", "REM0-TA", "--mode", "qg-fix", "--role", "implementer",
-                "--runtime", "pi-profile", "--spec", "test.md", "--worktree", str(self.worker), "--base-sha", "abcdef0",
+                "--runtime", "auto", "--spec", "test.md", "--worktree", str(self.worker), "--base-sha", "abcdef0",
                 "--parent-id", "REM0-IMP", "--downstream-owner", "ARCH-009"]
         with (
             mock.patch.object(dispatch, "_preflight_launch_guards"),
@@ -106,7 +106,7 @@ class RuntimeIntegrity(unittest.TestCase):
         args = dispatch.argparse.ArgumentParser()
         dispatch._add_launch_parser(args.add_subparsers())
         parsed = args.parse_args(["launch", *self.args, "--ticket", "REM0-TA", "--mode", "qg-fix", "--role", "implementer",
-                                  "--runtime", "pi-profile", "--spec", "test.md", "--worktree", str(self.worker), "--base-sha", "abcdef0"])
+                                  "--runtime", "auto", "--spec", "test.md", "--worktree", str(self.worker), "--base-sha", "abcdef0"])
         ctx = dispatch._resolve_launch_context(parsed, self.repo)
         ctx.brief_sha256 = hashlib.sha256(b"packet").hexdigest()
         marker = self.runtime / "active/REM0-TA.exit.json"
@@ -175,7 +175,9 @@ class RuntimeIntegrity(unittest.TestCase):
         result = {"status": "blocked", "owner_action": "Resolve handoff", "outstanding_ids": ["ARCH-003", "STAGE1-GATES"]}
 
         def fake_child(cmd, **kwargs):
-            self.assertIn("ORCHESTRATOR_RESULT:", cmd[-1])
+            prompt_files = sorted((self.ver / "prompts").glob("*.prompt.txt"))
+            self.assertTrue(prompt_files)
+            self.assertIn("ORCHESTRATOR_RESULT:", prompt_files[-1].read_text(encoding="utf-8"))
             kwargs["stdout"].write("ORCHESTRATOR_RESULT: " + json.dumps(result) + "\n")
             return mock.Mock(pid=9999999, wait=mock.Mock(return_value=0))
 

@@ -13,6 +13,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
+from orchestrator import agent_runtime
 from server import state
 from server.services.files_service import extract_pm_message_media
 from server.services.github_service import invalidate_pr_cache_for_project
@@ -52,54 +53,22 @@ def _pm_chat_dir(orch_dir: Path) -> Path:
     return orch_dir / "pm-chat"
 
 
-def _find_pm_profile_json(project_dir: Path | None) -> Path | None:
-    for fname in ("planner.json", "product-manager.json"):
-        if project_dir and project_dir.is_dir():
-            proj_p = project_dir / ".pi" / "profiles" / fname
-            if proj_p.is_file():
-                return proj_p
-        global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / fname
-        if global_p.is_file():
-            return global_p
-    return None
-
-
 def _pm_chat_defaults(project_dir: Path | None) -> dict[str, str]:
     defaults = dict(FALLBACK_ROLE_DEFAULTS.get("product-manager") or {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"})
-    pf = _find_pm_profile_json(project_dir)
-    if pf:
-        data = safe_read_json(pf)
-        if isinstance(data, dict):
-            if data.get("defaultProvider"):
-                defaults["provider"] = str(data["defaultProvider"])
-            if data.get("defaultModel"):
-                defaults["model"] = str(data["defaultModel"])
-            if data.get("defaultThinkingLevel"):
-                defaults["thinking"] = str(data["defaultThinkingLevel"])
-    saved_pm = load_user_default_models().get("product-manager")
+    saved_pm = load_user_default_models().get("product-manager") or load_user_default_models().get("planner")
     if isinstance(saved_pm, dict):
         defaults.update(saved_pm)
     return defaults
 
 
 def _load_pm_profile_instructions(project_dir: Path) -> str:
-    rendered = agent_registry.render_role_profile(
-        "product-manager",
+    rendered = agent_runtime.hydrate_role_profile(
+        "planner",
         project_dir,
         agents_dir=srv_attr("_ACTIVE_AGENTS_DIR", state._ACTIVE_AGENTS_DIR),
         scan_roots=srv_attr("_ACTIVE_SCAN_ROOTS", state._ACTIVE_SCAN_ROOTS) or None,
     ).get("rendered") or ""
-    if rendered.strip():
-        return rendered.strip()
-    pf = _find_pm_profile_json(project_dir)
-    if pf:
-        data = safe_read_json(pf)
-        if isinstance(data, dict) and data.get("instructions"):
-            return str(data["instructions"]).strip()
-    md = project_dir / "agents" / "product-manager.md"
-    if md.is_file():
-        return "You are operating as the Product Manager. Read `agents/product-manager.md` in full and follow it strictly."
-    return ""
+    return rendered.strip()
 
 
 def _read_pm_history(orch_dir: Path) -> dict[str, Any]:
@@ -130,7 +99,7 @@ def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path 
             "error": "",
         }
 
-    pf = _find_pm_profile_json(project_dir)
+    has_dynamic_profile = bool(_load_pm_profile_instructions(project_dir))
     defaults = _pm_chat_defaults(project_dir)
     hist = _read_pm_history(orch_dir)
 
@@ -148,7 +117,7 @@ def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path 
 
     return {
         "available": True,
-        "has_pm_profile": bool(pf is not None),
+        "has_pm_profile": has_dynamic_profile,
         "cwd": str(project_dir),
         "busy": busy,
         "defaults": active_model or defaults,
@@ -241,6 +210,8 @@ def send_pm_chat_message(
                 session_file = cdir / f"session-{ts_id}.jsonl"
                 if session_path and session_file == session_path:
                     session_file = cdir / f"session-{ts_id}-{secrets.token_hex(2)}.jsonl"
+                session_file.parent.mkdir(parents=True, exist_ok=True)
+                session_file.touch(exist_ok=True)
                 hist["session_file"] = str(session_file)
                 hist["session_turn_count"] = 0
                 if needs_rotation and hist.get("messages"):
@@ -290,54 +261,24 @@ def send_pm_chat_message(
         "## Product Manager Look-Lock & Spec PR Workflow\n"
         "- When visual/art look-lock options are needed during consultation, spawn the headless Designer Look-Lock workflow directly via bash:\n"
         f"  `{ll_cmd}`\n"
-        "- This spawns `pi-profile designer` to generate A/B/C mockups under `docs/references/vX.Y.Z/`, writes `Saved/Logs/look-lock/vX.Y.Z/manifest.json`, and builds `vX.Y.Z-look-lock.pdf`.\n"
+        "- This spawns the headless Look-Lock workflow (native `agy`/`codex` with hydrated `zunsxl/agents` + `project-profile.json`) to generate A/B/C mockups under `docs/references/vX.Y.Z/`, writes `Saved/Logs/look-lock/vX.Y.Z/manifest.json`, and builds `vX.Y.Z-look-lock.pdf`.\n"
         "- In your reply, ALWAYS include the exact relative mockup paths (`docs/references/vX.Y.Z/ART-XXX-*.png`) alongside the A/B/C option summaries so Product Manager Chat renders every look-lock image inline in this same chat.\n"
         "- Once the owner picks their look-lock options and explicitly approves the product spec, lock the chosen directions in `docs/specs/vX.Y.Z.md`, branch `vX.Y.Z-spec`, commit & push `docs/specs/vX.Y.Z.md`, `docs/decisions.md`, and locked `docs/references/vX.Y.Z/` mockups, and open the GitHub PR `vX.Y.Z: Specify <summary>`."
     )
     append_sys_prompt = "\n\n".join(parts)
 
-    pf = _find_pm_profile_json(project_dir)
-    use_pi_profile = bool(shutil.which("pi-profile") and pf is not None)
-    if use_pi_profile:
-        cmd = [
-            "pi-profile",
-            "planner",
-            "--",
-            "-p",
-            "--session",
-            str(session_file),
-            "--provider",
-            eff_provider,
-            "--model",
-            eff_model,
-            "--thinking",
-            eff_thinking,
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-themes",
-            "--approve",
-        ]
-    else:
-        pi_bin = shutil.which("pi") or "pi"
-        cmd = [
-            pi_bin,
-            "-p",
-            "--session",
-            str(session_file),
-            "--provider",
-            eff_provider,
-            "--model",
-            eff_model,
-            "--thinking",
-            eff_thinking,
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-themes",
-            "--approve",
-        ]
-    if append_sys_prompt:
-        cmd.extend(["--append-system-prompt", append_sys_prompt])
-    cmd.extend(["--", (rotated_recap + msg) if rotated_recap else msg])
+    user_turn_text = (rotated_recap + msg) if rotated_recap else msg
+    full_prompt = f"{append_sys_prompt}\n\n---\n\n{user_turn_text}" if append_sys_prompt else user_turn_text
+    prompt_file = _pm_chat_dir(orch_dir) / f"turn-{turn_token}.prompt.md"
+    resolved_rt, cmd = agent_runtime.build_headless_command(
+        provider=eff_provider,
+        model=eff_model,
+        thinking=eff_thinking,
+        read_only=False,
+        cwd=project_dir,
+        output_format="text",
+        use_resolved_binary=True,
+    )
 
     def _is_turn_cancelled() -> bool:
         cur_now = _PM_CHAT_ACTIVE.get(project_id)
@@ -348,11 +289,7 @@ def send_pm_chat_message(
         )
 
     def _worker() -> None:
-        env = _clean_pi_child_env()
-        if eff_provider == "antigravity":
-            env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
-            env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-            env["ANTIGRAVITY_ACP_MODE"] = "auto"
+        env = agent_runtime.build_runtime_env(resolved_rt, read_only=False)
 
         rc = -1
         err_note = ""
@@ -361,7 +298,9 @@ def send_pm_chat_message(
                 if _is_turn_cancelled():
                     active_rec["busy"] = False
                     return
-            with turn_log.open("w", encoding="utf-8", buffering=1) as fh:
+            prompt_file.parent.mkdir(parents=True, exist_ok=True)
+            prompt_file.write_text(full_prompt, encoding="utf-8")
+            with prompt_file.open("r", encoding="utf-8") as pfh, turn_log.open("w", encoding="utf-8", buffering=1) as fh:
                 with _PM_CHAT_LOCK:
                     if _is_turn_cancelled():
                         active_rec["busy"] = False
@@ -369,7 +308,7 @@ def send_pm_chat_message(
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(project_dir),
-                    stdin=subprocess.DEVNULL,
+                    stdin=pfh,
                     stdout=fh,
                     stderr=subprocess.STDOUT,
                     env=env,

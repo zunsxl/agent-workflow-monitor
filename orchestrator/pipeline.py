@@ -7,13 +7,13 @@ Triggered by `agent-workflow-monitor` (or CLI) once a `vX.Y.Z-spec` PR is detect
 2. Ensures Watchdog v5.1 is running (`orchestrator/watchdog.py ensure`).
 3. Stage 1 (`SOFTWARE-ARCHITECT`, Single-Agent Self-Loop):
    - Cuts an isolated selective-LFS worktree on `vX.Y.Z-spec`
-   - Dispatches headless `pi-profile software-architect` (with `subagent` enabled for cold read-only review)
+   - Dispatches headless native CLI (`agy` or `codex`) with dynamically hydrated `zunsxl/agents` + `project-profile.json` instructions
    - Grants delegated authority to resolve genuine product/budget tradeoffs with detailed rationale logged
      in `docs/decisions.md`, `## Risks and Technical Decisions`, and the PR summary comment
    - Verifies `docs/specs/<version>-technical-spec.md` exists, is `Status: Approved`, and passes
      `requirements-architecture` + `security-privacy` deterministic quality gates
 4. Stage 2 (`ORCHESTRATOR` Handoff):
-   - Dispatches headless `pi-profile orchestrator` to execute the approved technical spec Execution Plan
+   - Dispatches deterministic Python wave controller / native CLI (`agy` or `codex`) to execute the approved technical spec Execution Plan
      end-to-end on `<version>-impl` through Stage 3 merge, Win64 Shipping build, release, and cleanup.
 """
 
@@ -131,20 +131,11 @@ def run_overrides_path(repo_root: Path, version: str) -> Path:
 
 
 def _load_profile_instructions(repo_root: Path, profile_name: str) -> str:
-    """Hydrate role instructions from ``zunsxl/agents`` + ``<repo>/project-profile.json``."""
-    import agent_registry
+    """Dynamically hydrate role instructions from ``zunsxl/agents`` + ``<repo>/project-profile.json``."""
+    import agent_runtime
 
-    rendered = agent_registry.render_role_profile(profile_name, repo_root).get("rendered") or ""
-    if rendered.strip():
-        return rendered.strip()
-    path = repo_root / ".pi" / "profiles" / f"{profile_name}.json"
-    if not path.is_file():
-        return ""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return str(data.get("instructions") or "").strip()
-    except (OSError, json.JSONDecodeError):
-        return ""
+    rendered = agent_runtime.hydrate_role_profile(profile_name, repo_root).get("rendered") or ""
+    return rendered.strip()
 
 
 def _read_spec_text_from_ref(repo_root: Path, branch: str, version: str) -> str:
@@ -198,7 +189,7 @@ def compute_effective_overrides(
         u_ov = ui_clean.get(role_key, {})
         p, m, t = resolve_role_routing(
             role_key,
-            runtime="pi-profile",
+            runtime="auto",
             cli_provider=u_ov.get("provider") or s_ov.get("provider"),
             cli_model=u_ov.get("model") or s_ov.get("model"),
             cli_thinking=u_ov.get("thinking") or s_ov.get("thinking"),
@@ -827,7 +818,9 @@ def _run_stage_agent(
     allow_subagent: bool,
     state_cb: Any = None,
 ) -> tuple[int, Path]:
-    """Run one headless pi-profile stage registered with watchdog and logged in standard format."""
+    """Run one headless native CLI (`agy` / `codex`) stage registered with watchdog and logged in standard format."""
+    import agent_runtime
+
     role = ROLE_ROUTES[role_key]
     wd_dir = orchestrator_runtime_dir(repo_root)
     attempt, run_id, log_path = reserve_dispatch(wd_dir / version, stage_id)
@@ -836,32 +829,15 @@ def _run_stage_agent(
     prompt_file = prompts_dir / f"{run_id}.prompt.txt"
     atomic_write_text(prompt_file, prompt_text)
 
-    cmd = [
-        "pi-profile",
-        role.profile_name,
-        "--",
-        "-p",
-        "--mode",
-        "json",
-        "--provider",
-        provider,
-        "--model",
-        model,
-        "--thinking",
-        thinking,
-        "--no-session",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--approve",
-    ]
-    if role.read_only:
-        cmd.extend(["--tools", "read,grep,find,ls"])
-    elif not allow_subagent:
-        cmd.extend(["--exclude-tools", "subagent,openwiki_*"])
-    use_stdin_prompt = os.name == "nt" and len(prompt_text.encode("utf-8")) > 20_000
-    if not use_stdin_prompt:
-        cmd.extend(["--", prompt_text])
+    resolved_runtime, cmd = agent_runtime.build_headless_command(
+        provider=provider,
+        model=model,
+        thinking=thinking,
+        read_only=role.read_only,
+        cwd=cwd,
+        output_format="stream-json",
+    )
+    use_stdin_prompt = True
 
     cmd_display = " ".join(
         shlex.quote(tok if tok != prompt_text else "__PROMPT_PLACEHOLDER__") for tok in cmd
@@ -873,7 +849,7 @@ def _run_stage_agent(
             f"Run ID:       {run_id}",
             f"Attempt:      {attempt}",
             f"Role Profile: {role.agent_doc} ({role.profile_name})",
-            f"Runtime:      pi-profile (provider={provider}, model={model}, thinking={thinking})",
+            f"Runtime:      {resolved_runtime} (provider={provider}, model={model}, thinking={thinking})",
             f"Worktree:     {cwd}",
             f"Branch:       {branch}",
             f"Base SHA:     {base_sha}",
@@ -891,16 +867,17 @@ def _run_stage_agent(
     exit_marker.unlink(missing_ok=True)
     meta_path = wd_dir / "active" / f"{stage_id}.json"
 
-    env = clean_pi_child_env()
-    env["WORKFLOW_WATCHDOG_TICKET"] = stage_id
-    env["WORKFLOW_WATCHDOG_RUN_ID"] = run_id
-    env["TWOM_WATCHDOG_TICKET"] = stage_id
-    env["TWOM_WATCHDOG_RUN_ID"] = run_id
     is_read_only = bool(ROLE_ROUTES[role_key].read_only)
-    if provider == "antigravity":
-        env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
-        env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-        env["ANTIGRAVITY_ACP_MODE"] = "plan" if is_read_only else "auto"
+    env = agent_runtime.build_runtime_env(
+        resolved_runtime,
+        read_only=is_read_only,
+        extra={
+            "WORKFLOW_WATCHDOG_TICKET": stage_id,
+            "WORKFLOW_WATCHDOG_RUN_ID": run_id,
+            "TWOM_WATCHDOG_TICKET": stage_id,
+            "TWOM_WATCHDOG_RUN_ID": run_id,
+        },
+    )
 
     is_supervisor = stage_id == "ORCHESTRATOR"
     prof = WATCHDOG_PROFILES["ORCHESTRATOR" if is_supervisor else "PIPELINE_STAGE"]

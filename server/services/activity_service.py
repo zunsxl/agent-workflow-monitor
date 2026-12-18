@@ -42,7 +42,7 @@ def _describe_command_human(cmd: str, is_overseer: bool = False) -> tuple[str, s
 
     # Skip internal runtime wrappers that don't tell the user what work is happening
     if (
-        re.fullmatch(r"(?:/\S+/)?(?:pi|sh|bash|zsh)", low)
+        re.fullmatch(r"(?:/\S+/)?(?:agy|codex|pi|sh|bash|zsh)", low)
         or "agy acp" in low
         or "pi-profile " in low
         or "pipeline.py stage-start" in low

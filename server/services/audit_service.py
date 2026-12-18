@@ -13,6 +13,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
+from orchestrator import agent_runtime
 from server import state
 from server.services.models_service import get_role_defaults
 from server.state import (
@@ -233,22 +234,21 @@ def _build_audit_agent_cmd(
     rendered_dir: Path,
     rcfg: dict[str, str],
     prompt_text: str,
-) -> tuple[list[str] | None, str, str]:
-    """Build pi-profile or pi fallback command for an audit agent role."""
+) -> tuple[list[str] | None, str, str, str]:
+    """Build native (`agy` / `codex`) command and hydrated prompt for a read-only audit agent role."""
     eff_provider = str(rcfg.get("provider") or "antigravity").strip()
     eff_model = str(rcfg.get("model") or "gemini-4-neon").strip()
     eff_thinking = str(rcfg.get("thinking") or "high").strip().lower()
     if not valid_cli_value(eff_provider):
-        return None, eff_provider, f"Invalid provider '{eff_provider}'."
+        return None, eff_provider, f"Invalid provider '{eff_provider}'.", ""
     if not valid_cli_value(eff_model):
-        return None, eff_provider, f"Invalid model '{eff_model}'."
+        return None, eff_provider, f"Invalid model '{eff_model}'.", ""
     if eff_thinking not in VALID_THINKING_LEVELS:
-        return None, eff_provider, f"Invalid thinking level '{eff_thinking}'."
+        return None, eff_provider, f"Invalid thinking level '{eff_thinking}'.", ""
 
-    pi_profile_bin = shutil.which("pi-profile")
-    pi_bin = shutil.which("pi")
-    if not pi_profile_bin and not pi_bin:
-        return None, eff_provider, "Neither `pi-profile` nor `pi` CLI was found in PATH."
+    resolved_rt = agent_runtime.normalize_runtime(eff_provider)
+    if not agent_runtime.runtime_available(eff_provider):
+        return None, eff_provider, f"Native CLI `{resolved_rt}` for provider '{eff_provider}' was not found in PATH.", ""
 
     active_agents_dir = srv_attr("_ACTIVE_AGENTS_DIR", state._ACTIVE_AGENTS_DIR)
     active_scan_roots = srv_attr("_ACTIVE_SCAN_ROOTS", state._ACTIVE_SCAN_ROOTS)
@@ -262,39 +262,30 @@ def _build_audit_agent_cmd(
     doc_ref = str(rendered_doc) if rendered_doc else f"agents/{role_name}.md"
     final_prompt = prompt_text.format(doc_ref=doc_ref)
 
-    common_args = [
-        "-p",
-        "--provider",
-        eff_provider,
-        "--model",
-        eff_model,
-        "--thinking",
-        eff_thinking,
-        "--no-session",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--exclude-tools",
-        "subagent,openwiki_*",
-        "--approve",
-    ]
-    if pi_profile_bin:
-        cmd = ["pi-profile", role_name, "--", *common_args, "--", final_prompt]
-    else:
-        rendered_instr = (
-            agent_registry.render_role_profile(
-                role_name,
-                project_dir,
-                agents_dir=active_agents_dir,
-                scan_roots=active_scan_roots or None,
-            ).get("rendered")
-            or ""
-        ).strip()
-        cmd = [str(pi_bin), *common_args]
-        if rendered_instr:
-            cmd.extend(["--append-system-prompt", f"## Role Profile Instructions ({role_name})\n\n{rendered_instr}"])
-        cmd.extend(["--", final_prompt])
-    return cmd, eff_provider, ""
+    rendered_instr = (
+        agent_runtime.hydrate_role_profile(
+            role_name,
+            project_dir,
+            agents_dir=active_agents_dir,
+            scan_roots=active_scan_roots or None,
+        ).get("rendered")
+        or ""
+    ).strip()
+    full_prompt = (
+        f"{agent_runtime.format_dynamic_profile_block(role_name, rendered_instr)}\n\n---\n\n{final_prompt}"
+        if rendered_instr
+        else final_prompt
+    )
+    _, cmd = agent_runtime.build_headless_command(
+        provider=eff_provider,
+        model=eff_model,
+        thinking=eff_thinking,
+        read_only=True,
+        cwd=project_dir,
+        output_format="text",
+        use_resolved_binary=True,
+    )
+    return cmd, eff_provider, "", full_prompt
 
 
 def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tuple[HTTPStatus, dict[str, Any]]:
@@ -320,6 +311,7 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
     prof = get_project_profile(project_dir)
     rendered_dir = (orch_dir or (project_dir / "Saved" / "Logs" / "orchestrator")) / "rendered-agents"
     eff_provider = ""
+    audit_prompt_text = ""
 
     if kind == "perf-profile":
         perf_rel = str((prof.get("build") or {}).get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
@@ -339,7 +331,7 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
         if not (_project_role_available(project_dir, "code-reviewer") or _project_role_available(project_dir, "performance-auditor")):
             return HTTPStatus.BAD_REQUEST, {"error": "code-reviewer profile not enabled or available for this project."}
         rcfg = role_defaults.get("code-reviewer") or role_defaults.get("performance-auditor") or FALLBACK_ROLE_DEFAULTS["code-reviewer"]
-        built_cmd, eff_provider, err = _build_audit_agent_cmd(
+        built_cmd, eff_provider, err, audit_prompt_text = _build_audit_agent_cmd(
             "code-reviewer",
             project_dir,
             rendered_dir,
@@ -353,7 +345,7 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
         if not (_project_role_available(project_dir, "art-reviewer") or _project_role_available(project_dir, "art-auditor")):
             return HTTPStatus.BAD_REQUEST, {"error": "art-reviewer profile not enabled or available for this project."}
         rcfg = role_defaults.get("art-reviewer") or role_defaults.get("art-auditor") or FALLBACK_ROLE_DEFAULTS["art-reviewer"]
-        built_cmd, eff_provider, err = _build_audit_agent_cmd(
+        built_cmd, eff_provider, err, audit_prompt_text = _build_audit_agent_cmd(
             "art-reviewer",
             project_dir,
             rendered_dir,
@@ -364,25 +356,30 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
             return HTTPStatus.BAD_REQUEST, {"error": err}
         cmd = built_cmd
 
-    env = _clean_pi_child_env()
-    if eff_provider == "antigravity":
-        env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
-        env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-        env["ANTIGRAVITY_ACP_MODE"] = "auto"
+    env = agent_runtime.build_runtime_env(agent_runtime.normalize_runtime(eff_provider) if eff_provider else None, read_only=True)
 
     try:
-        with log_path.open("w", encoding="utf-8", buffering=1) as lf:
-            lf.write(f"=== AUDIT RUN START kind={kind} utc={ts}Z ===\n")
-            lf.flush()
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(project_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=True,
-            )
+        prompt_fh = None
+        if audit_prompt_text:
+            audit_prompt_path = audits_dir / f"{kind}-{ts}.prompt.md"
+            audit_prompt_path.write_text(audit_prompt_text, encoding="utf-8")
+            prompt_fh = audit_prompt_path.open("r", encoding="utf-8")
+        try:
+            with log_path.open("w", encoding="utf-8", buffering=1) as lf:
+                lf.write(f"=== AUDIT RUN START kind={kind} utc={ts}Z ===\n")
+                lf.flush()
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(project_dir),
+                    stdin=prompt_fh if prompt_fh is not None else subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    start_new_session=True,
+                )
+        finally:
+            if prompt_fh is not None:
+                prompt_fh.close()
     except OSError as exc:
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to start audit run '{kind}': {exc}"}
 

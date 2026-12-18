@@ -442,34 +442,25 @@ def _selective_lfs_includes(ctx: LaunchContext) -> list[str]:
 
 
 def _load_role_instructions(repo_root: Path, profile_name: str) -> str:
-    """Hydrate role instructions from ``zunsxl/agents`` + ``<repo>/project-profile.json``.
+    """Dynamically hydrate role instructions from ``zunsxl/agents`` + ``<repo>/project-profile.json``."""
+    import agent_runtime
 
-    Falls back to legacy ``<repo>/.pi/profiles/<role>.json`` only for isolated legacy test fixtures.
-    """
-    import agent_registry
-
-    rendered = agent_registry.render_role_profile(profile_name, repo_root).get("rendered") or ""
-    if rendered.strip():
-        return rendered.strip()
-    legacy_profile = repo_root / ".pi" / "profiles" / f"{profile_name}.json"
-    if legacy_profile.is_file():
-        data = json.loads(legacy_profile.read_text(encoding="utf-8"))
-        return str(data.get("instructions", "")).strip()
-    return ""
+    rendered = agent_runtime.hydrate_role_profile(profile_name, repo_root).get("rendered") or ""
+    return rendered.strip()
 
 
 def build_child_prompt(ctx: LaunchContext) -> str:
-    """Assemble the standardized child dispatch prompt with context-packet and shift-left rules."""
+    """Assemble the standardized child dispatch prompt with dynamic role hydration and shift-left rules."""
+    import agent_runtime
+
     sections: list[str] = []
     role_doc = resolve_role_doc_path(ctx.repo_root, ctx.role.role_key)
-    # Single-source prompt hydration: inline hydrated role instructions ONCE for ALL providers
-    # (never rely on stale ~/.pi-profile-switch/profiles/*.json addendums or ask the agent to re-read from disk).
+    # Single-source dynamic profile hydration: zunsxl/agents base profile + selected repo project-profile.json
     inlined_role = False
-    if ctx.runtime == "pi-profile":
-        instructions = _load_role_instructions(ctx.repo_root, ctx.role.profile_name)
-        if instructions:
-            sections.append(f"## Role Profile Instructions ({ctx.role.profile_name})\n\n{instructions}")
-            inlined_role = True
+    instructions = _load_role_instructions(ctx.repo_root, ctx.role.profile_name)
+    if instructions:
+        sections.append(agent_runtime.format_dynamic_profile_block(ctx.role.profile_name, instructions))
+        inlined_role = True
 
     brief = str(ctx.brief_path.resolve()) if ctx.brief_path else "NONE"
     owns_str = ", ".join(ctx.owns) if ctx.owns else "NONE (read-only)"
@@ -551,32 +542,21 @@ def build_child_prompt(ctx: LaunchContext) -> str:
 
 
 def build_dispatch_command(ctx: LaunchContext, prompt_file: Path) -> list[str]:
-    """Build the headless pi-profile invocation argument list (prompt read from file by wrapper)."""
-    base = [
-        "pi-profile",
-        ctx.role.profile_name,
-        "--",
-        "-p",
-        "--mode",
-        "json",
-        "--provider",
-        ctx.provider,
-        "--model",
-        ctx.model,
-        "--thinking",
-        ctx.thinking,
-        "--no-session",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--approve",
-    ]
-    if ctx.role.read_only:
-        base.extend(["--tools", "read,grep,find,ls"])
-    else:
-        base.extend(["--exclude-tools", "subagent,openwiki_*"])
-    base.extend(["--", "__PROMPT_PLACEHOLDER__"])
-    return base
+    """Build the native headless CLI invocation argument list (``agy`` or ``codex``; prompt piped over stdin)."""
+    import agent_runtime
+
+    rt, cmd = agent_runtime.build_headless_command(
+        provider=ctx.provider,
+        model=ctx.model,
+        thinking=ctx.thinking,
+        read_only=ctx.role.read_only,
+        cwd=ctx.worktree,
+        output_format="stream-json",
+        runtime=ctx.runtime,
+    )
+    if rt == "agy":
+        cmd.append("__PROMPT_STDIN__")
+    return cmd
 
 
 def _write_log_header(ctx: LaunchContext, cmd_display: str) -> None:
@@ -633,15 +613,19 @@ def _spawn_detached_child(ctx: LaunchContext, prompt_text: str) -> tuple[int, in
     meta_file = active_dir / f"{ctx.ticket_id}.json"
     exit_marker.unlink(missing_ok=True)
 
-    env = clean_pi_child_env()
-    env["WORKFLOW_WATCHDOG_TICKET"] = ctx.ticket_id
-    env["WORKFLOW_WATCHDOG_RUN_ID"] = ctx.run_id
-    env["TWOM_WATCHDOG_TICKET"] = ctx.ticket_id
-    env["TWOM_WATCHDOG_RUN_ID"] = ctx.run_id
-    if ctx.runtime == "pi-profile" and ctx.provider == "antigravity":
-        env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
-        env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-        env["ANTIGRAVITY_ACP_MODE"] = "plan" if ctx.role.read_only else "auto"
+    import agent_runtime
+
+    resolved_runtime = agent_runtime.normalize_runtime(ctx.provider, ctx.runtime)
+    env = agent_runtime.build_runtime_env(
+        resolved_runtime,
+        read_only=ctx.role.read_only,
+        extra={
+            "WORKFLOW_WATCHDOG_TICKET": ctx.ticket_id,
+            "WORKFLOW_WATCHDOG_RUN_ID": ctx.run_id,
+            "TWOM_WATCHDOG_TICKET": ctx.ticket_id,
+            "TWOM_WATCHDOG_RUN_ID": ctx.run_id,
+        },
+    )
 
     runner_script = SCRIPT_DIR / "usage_stream.py"
     proc = subprocess.Popen(
@@ -815,6 +799,9 @@ def _resolve_launch_context(args: argparse.Namespace, repo_root: Path) -> Launch
     tech_rel = tech_spec.relative_to(repo_root).as_posix() if tech_spec.is_relative_to(repo_root) else tech_spec.as_posix()
     prod_rel = prod_spec.relative_to(repo_root).as_posix() if (prod_spec and prod_spec.is_relative_to(repo_root)) else (prod_spec.as_posix() if prod_spec else "")
 
+    import agent_runtime
+
+    resolved_runtime = agent_runtime.normalize_runtime(provider, args.runtime)
     return LaunchContext(
         repo_root=repo_root,
         ticket_id=args.ticket,
@@ -834,7 +821,7 @@ def _resolve_launch_context(args: argparse.Namespace, repo_root: Path) -> Launch
         log_path=log_path,
         verify_cmd=verify_cmd,
         gate_cmd=gate_cmd,
-        runtime=args.runtime,
+        runtime=resolved_runtime,
         provider=provider,
         model=model,
         thinking=thinking,
@@ -1216,7 +1203,7 @@ def _add_launch_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser])
     p.add_argument("--worktree", type=Path, default=None)
     p.add_argument("--profile", choices=tuple(WATCHDOG_PROFILES), default=None)
     p.add_argument("--hardware", choices=("GRANTED", "DEFERRED"), default="DEFERRED")
-    p.add_argument("--runtime", choices=("pi-profile",), default="pi-profile")
+    p.add_argument("--runtime", choices=("auto", "agy", "codex"), default="auto")
     p.add_argument("--provider", default=None)
     p.add_argument("--model", default=None)
     p.add_argument("--thinking", default=None)
