@@ -2904,6 +2904,76 @@
     return false;
   }
 
+  function isPerfChecksWaived() {
+    const auto = state.data && state.data.automation;
+    return Boolean(auto && auto.waive_perf_checks);
+  }
+
+  function renderPerfChecksToggleHtml(extraClass = "stage-auto-start-row") {
+    const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
+    if (!hasRunner) return "";
+    const waived = isPerfChecksWaived();
+    const enforced = !waived;
+    const busy = state.autoStartBusy.has("__PERF_CHECKS__");
+    const hint = enforced
+      ? "Video-game performance checks (PT-15 / DEC-094) are ENABLED. Turn OFF to waive performance checks for pipeline runs."
+      : "Video-game performance checks (PT-15 / DEC-094) are WAIVED. Turn ON to re-enable performance checks.";
+    return `
+      <div class="${extraClass} ${enforced ? "armed" : ""}" data-perf-checks-row="1" title="${esc(hint)}">
+        <label class="stage-auto-start-toggle">
+          <input type="checkbox" class="perf-checks-toggle-input" ${enforced ? "checked" : ""} ${busy ? "disabled" : ""} />
+          <span class="stage-auto-switch"></span>
+          <span class="stage-auto-label">Game Perf Checks</span>
+        </label>
+        <span class="stage-auto-pill">${enforced ? "ON" : "WAIVED"}</span>
+      </div>
+    `;
+  }
+
+  async function togglePerfChecks(wantEnforced) {
+    const key = "__PERF_CHECKS__";
+    if (state.autoStartBusy.has(key)) return;
+    state.autoStartBusy.add(key);
+    const wantWaive = !Boolean(wantEnforced);
+    const prevAutomation = state.data && state.data.automation ? JSON.parse(JSON.stringify(state.data.automation)) : null;
+    if (state.data && state.data.automation) {
+      state.data.automation.waive_perf_checks = wantWaive;
+    }
+    try {
+      resetChannelEtag("state");
+      const { ok, data: snap } = await postJsonWithCsrf("/api/automation", { waive_perf_checks: wantWaive });
+      if (!ok) {
+        if (state.data && prevAutomation) state.data.automation = prevAutomation;
+        setPrFeedback(snap.error || "Failed to toggle Game Perf Checks", "err", 12000);
+      } else {
+        if (state.data) {
+          state.data.automation = snap;
+        }
+        setPrFeedback(
+          wantWaive
+            ? "Video-game performance checks waived (PT-15 / DEC-094)."
+            : "Video-game performance checks enabled (PT-15 / DEC-094).",
+          "ok",
+          6000
+        );
+      }
+      state._lastAutoToggleOk = ok;
+    } catch (err) {
+      state._lastAutoToggleOk = false;
+      if (state.data && prevAutomation) state.data.automation = prevAutomation;
+      setPrFeedback(`Game Perf Checks toggle failed: ${err}`, "err", 12000);
+    } finally {
+      state.autoStartBusy.delete(key);
+      invalidateRenderKeys("prBar", "glassHud", "dag", "inspector");
+      renderPrLaunchBar(true);
+      if (state.data) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
+    }
+  }
+
   function renderStageAutoStartHtml(n, extraClass = "stage-auto-start-row") {
     if (!n || !STAGE_AUTO_START_INFO[n.id]) return "";
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
@@ -2911,6 +2981,7 @@
     const info = STAGE_AUTO_START_INFO[n.id];
     const armed = isStageAutoStartEnabled(n.id);
     const busy = state.autoStartBusy.has(n.id);
+    const perfToggleHtml = n.id === "ORCHESTRATOR" ? renderPerfChecksToggleHtml(extraClass) : "";
     return `
       <div class="${extraClass} ${armed ? "armed" : ""}" data-auto-stage="${esc(n.id)}" title="${esc(info.hint)}">
         <label class="stage-auto-start-toggle">
@@ -2920,6 +2991,7 @@
         </label>
         <span class="stage-auto-pill">${armed ? "ON" : "OFF"}</span>
       </div>
+      ${perfToggleHtml}
     `;
   }
 
@@ -3133,6 +3205,14 @@
         toggleStageAutoStart(sid, inputEl.checked);
       });
     });
+    containerEl.querySelectorAll(".perf-checks-toggle-input").forEach((inputEl) => {
+      inputEl.addEventListener("click", (ev) => ev.stopPropagation());
+      inputEl.addEventListener("change", (ev) => {
+        ev.stopPropagation();
+        inputEl.disabled = true;
+        togglePerfChecks(inputEl.checked);
+      });
+    });
   }
 
   function renderStageActionsHtml(n, extraClass = "node-stage-actions") {
@@ -3186,6 +3266,8 @@
     const isGithubTracked = Boolean(state.data && state.data.project && state.data.project.version_source === "github");
     const pmAutoArmed = isStageAutoStartEnabled("PRODUCT-MANAGER");
     const pmAutoBusy = state.autoStartBusy.has("PRODUCT-MANAGER");
+    const perfWaived = isPerfChecksWaived();
+    const perfBusy = state.autoStartBusy.has("__PERF_CHECKS__");
 
     if (!prs.length) {
       if (!state.prFeedback && !(hasRunner && isGithubTracked)) {
@@ -3195,7 +3277,7 @@
         }
         return;
       }
-      const emptyKey = `empty|${hasRunner ? 1 : 0}|${isGithubTracked ? 1 : 0}|${pmAutoArmed ? 1 : 0}|${pmAutoBusy ? 1 : 0}|${state.prFeedbackType}|${state.prFeedback}`;
+      const emptyKey = `empty|${hasRunner ? 1 : 0}|${isGithubTracked ? 1 : 0}|${pmAutoArmed ? 1 : 0}|${pmAutoBusy ? 1 : 0}|${perfWaived ? 1 : 0}|${perfBusy ? 1 : 0}|${state.prFeedbackType}|${state.prFeedback}`;
       if (!force && state._renderKeys.prBar === emptyKey) return;
       state._renderKeys.prBar = emptyKey;
       const feedbackHtml = state.prFeedback
@@ -3203,7 +3285,7 @@
         : "";
       const emptyAutoHtml =
         hasRunner && isGithubTracked
-          ? renderStageAutoStartHtml({ id: "PRODUCT-MANAGER" }, "stage-auto-start-row compact")
+          ? `${renderPerfChecksToggleHtml("stage-auto-start-row compact")}${renderStageAutoStartHtml({ id: "PRODUCT-MANAGER" }, "stage-auto-start-row compact")}`
           : "";
       els.prLaunchBar.style.display = "flex";
       els.prLaunchBar.innerHTML = `
@@ -3236,6 +3318,8 @@
       state.selectedPrNumber,
       hasRunner ? 1 : 0,
       state.pipelineBusy ? 1 : 0,
+      perfWaived ? 1 : 0,
+      perfBusy ? 1 : 0,
       ownerAction,
       state.prFeedbackType,
       state.prFeedback,
@@ -3305,6 +3389,7 @@
           <span class="pr-meta">branch <code>${esc(pr.branch)}</code> • ${esc(specHint)}</span>
         </div>
         <div class="pr-launch-actions">
+          ${hasRunner ? renderPerfChecksToggleHtml("stage-auto-start-row compact") : ""}
           ${
             isRunning
               ? `<button id="btn-stop-pipeline" class="btn-danger" ${state.pipelineBusy ? "disabled" : ""}>Stop Pipeline</button>`
@@ -3314,6 +3399,7 @@
       </div>
       ${feedbackHtml ? `<div>${feedbackHtml}</div>` : ""}
     `;
+    if (hasRunner) bindStageAutoStartToggles(els.prLaunchBar);
 
     const prSel = document.getElementById("pr-picker-select");
     if (prSel) {

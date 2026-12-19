@@ -131,6 +131,22 @@ def _remediation_pass_child_env(stage_id: str | None = None) -> dict[str, str]:
     return _clean_pi_child_env()
 
 
+def get_waive_perf_checks() -> bool:
+    with _AUTO_START_LOCK:
+        return bool(_AUTO_START_STATE.get("waive_perf_checks", False))
+
+
+def set_waive_perf_checks(waive: bool) -> tuple[int, dict[str, Any]]:
+    """Enable or waive video-game performance checks (PT-15 / DEC-094) for pipeline runs."""
+    val = bool(waive)
+    with _AUTO_START_LOCK:
+        _AUTO_START_STATE["waive_perf_checks"] = val
+        stages_copy = dict(_AUTO_START_STATE.get("stages") or {sid: False for sid in PRIMARY_AUTO_START_STAGES})
+    _save_persisted_auto_start_stages(stages_copy, waive_perf_checks=val)
+    _invalidate_automation_state_caches(None)
+    return HTTPStatus.OK, get_automation_snapshot()
+
+
 def get_automation_snapshot() -> dict[str, Any]:
     with _AUTO_START_LOCK:
         stages = dict(_AUTO_START_STATE.get("stages") or {sid: False for sid in PRIMARY_AUTO_START_STAGES})
@@ -147,6 +163,7 @@ def get_automation_snapshot() -> dict[str, Any]:
             "last_event": _AUTO_START_STATE["last_event"],
             "stages": {sid: bool(stages.get(sid, False)) for sid in PRIMARY_AUTO_START_STAGES},
             "remediation_passes": rem_passes,
+            "waive_perf_checks": bool(_AUTO_START_STATE.get("waive_perf_checks", False)),
         }
 
 

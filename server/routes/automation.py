@@ -12,6 +12,7 @@ from server.services.automation_service import (
     set_automation_enabled,
     set_stage_auto_start,
     set_stage_remediation_passes,
+    set_waive_perf_checks,
 )
 from server.state import REVIEW_REMEDIATION_PASS_STAGES, _coerce_remediation_passes
 
@@ -26,6 +27,17 @@ def handle_get(handler: Any, path: str) -> bool:
 def handle_post(handler: Any, path: str, body: dict[str, Any]) -> bool:
     if path != "/api/automation":
         return False
+    if "waive_perf_checks" in body and not body.get("stage") and not isinstance(body.get("stages"), dict) and not isinstance(body.get("remediation_passes"), dict) and "enabled" not in body:
+        waive_val = handler._coerce_strict_bool(body.get("waive_perf_checks"))
+        if waive_val is None:
+            handler.send_json(
+                {"error": f"Invalid boolean for waive_perf_checks: {body.get('waive_perf_checks')!r}"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return True
+        status_code, resp = set_waive_perf_checks(waive_val)
+        handler.send_json(resp, status=status_code)
+        return True
     if body.get("stage"):
         stage_raw = str(body["stage"])
         handled = False

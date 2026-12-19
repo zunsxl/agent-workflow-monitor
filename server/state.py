@@ -568,13 +568,27 @@ def _load_persisted_reset_suppressed() -> dict[tuple[str, str, str], str]:
     return suppressed
 
 
+def _load_persisted_waive_perf_checks() -> bool:
+    path = auto_start_config_path()
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if isinstance(data, dict) and "waive_perf_checks" in data:
+        return bool(data.get("waive_perf_checks"))
+    return False
+
+
 def _save_persisted_auto_start_stages(
     stages: dict[str, bool],
     remediation_passes: dict[str, int] | None = None,
     reset_suppressed: dict[tuple[str, str, str], str] | None = None,
+    waive_perf_checks: bool | None = None,
 ) -> None:
     path = auto_start_config_path()
-    if remediation_passes is None or reset_suppressed is None:
+    if remediation_passes is None or reset_suppressed is None or waive_perf_checks is None:
         if "_AUTO_START_LOCK" in globals() and "_AUTO_START_STATE" in globals():
             with _AUTO_START_LOCK:
                 if remediation_passes is None:
@@ -585,12 +599,18 @@ def _save_persisted_auto_start_stages(
                     sup_source = dict(_AUTO_START_STATE.get("reset_suppressed") or {})
                 else:
                     sup_source = reset_suppressed
+                if waive_perf_checks is None:
+                    waive_source = bool(_AUTO_START_STATE.get("waive_perf_checks", False))
+                else:
+                    waive_source = bool(waive_perf_checks)
         else:
             rem_source = remediation_passes if remediation_passes is not None else _load_persisted_remediation_passes()
             sup_source = reset_suppressed if reset_suppressed is not None else _load_persisted_reset_suppressed()
+            waive_source = bool(waive_perf_checks) if waive_perf_checks is not None else _load_persisted_waive_perf_checks()
     else:
         rem_source = remediation_passes
         sup_source = reset_suppressed
+        waive_source = bool(waive_perf_checks)
     rem_payload: dict[str, int] = {}
     for sid in REVIEW_REMEDIATION_PASS_STAGES:
         coerced = _coerce_remediation_passes(rem_source.get(sid))
@@ -604,6 +624,7 @@ def _save_persisted_auto_start_stages(
         "stages": {sid: bool(stages.get(sid, False)) for sid in PRIMARY_AUTO_START_STAGES},
         "remediation_passes": rem_payload,
         "reset_suppressed": sup_payload,
+        "waive_perf_checks": bool(waive_source),
     }
     try:
         atomic_write_json(path, payload, indent=2)
@@ -621,6 +642,7 @@ _AUTO_START_STATE: dict[str, Any] = {
     "last_event": None,
     "stages": _load_persisted_auto_start_stages(),
     "remediation_passes": _load_persisted_remediation_passes(),
+    "waive_perf_checks": _load_persisted_waive_perf_checks(),
 }
 AUTO_START_POLL_SEC = 30.0
 HANDOFF_POLL_SEC = 5.0

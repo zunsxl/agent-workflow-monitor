@@ -422,6 +422,25 @@ def load_stage_remediation_passes() -> dict[str, int]:
     return defaults
 
 
+def load_waive_perf_checks() -> bool:
+    """Return True when video-game performance checks (PT-15 / DEC-094) are waived by the owner."""
+    env_override = os.environ.get("WORKFLOW_WAIVE_PERF_CHECKS", "").strip().lower()
+    if env_override in ("1", "true", "yes", "on"):
+        return True
+    if env_override in ("0", "false", "no", "off"):
+        return False
+    path = auto_start_config_path()
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if isinstance(data, dict) and "waive_perf_checks" in data:
+        return bool(data.get("waive_perf_checks"))
+    return False
+
+
 EPHEMERAL_PI_ENV_KEYS: tuple[str, ...] = tuple(
     dict.fromkeys(("PI_CODING_AGENT_DIR", *platform_proc.EPHEMERAL_PI_ENV_KEYS))
 )

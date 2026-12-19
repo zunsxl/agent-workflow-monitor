@@ -20,6 +20,7 @@ Triggered by `agent-workflow-monitor` (or CLI) once a `vX.Y.Z-spec` PR is detect
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import io
 import json
@@ -53,6 +54,7 @@ from common import (  # noqa: E402
     load_run_overrides,
     load_stage_auto_start,
     load_stage_remediation_passes,
+    load_waive_perf_checks,
     orchestrator_runtime_dir,
     parse_spec_model_overrides,
     pid_alive,
@@ -218,6 +220,13 @@ def _extract_agent_output_body(log_path: Path, max_chars: int = 24000) -> str:
         text = text.rsplit(exit_marker, 1)[0]
     filtered_lines = [ln for ln in text.splitlines() if not _LOG_NOISE_LINE_RE.match(ln)]
     body = "\n".join(filtered_lines).strip()
+    if body.startswith("{") and "'response':" in body:
+        try:
+            parsed_dict = ast.literal_eval(body)
+        except (ValueError, SyntaxError):
+            parsed_dict = None
+        if isinstance(parsed_dict, dict) and isinstance(parsed_dict.get("response"), str):
+            body = parsed_dict["response"].strip()
     if len(body) > max_chars:
         body = f"[... truncated to last {max_chars} chars; full log at {log_path} ...]\n" + body[-max_chars:]
     return body
@@ -556,6 +565,7 @@ def build_orchestrator_prompt(
     version: str,
     branch: str,
     pr_number: int | None,
+    waive_perf_checks: bool | None = None,
 ) -> str:
     """Assemble the autonomous Orchestrator handoff prompt."""
     instructions = _load_profile_instructions(repo_root, "orchestrator")
@@ -565,6 +575,21 @@ def build_orchestrator_prompt(
         f"ROLE PROFILE: Follow the Orchestrator role profile inlined above ({role_doc}; do NOT re-read it on disk) strictly."
         if instructions
         else f"ROLE PROFILE: Follow {role_doc} strictly."
+    )
+    perf_waived = load_waive_perf_checks() if waive_perf_checks is None else bool(waive_perf_checks)
+    perf_policy_lines = (
+        [
+            "",
+            "EXPLICIT OWNER PERFORMANCE WAIVER (ACTIVE):",
+            f"- The owner explicitly waived video-game performance checks for `{version}` via Agent Workflow Monitor (`waive_perf_checks=true`).",
+            f"- Do NOT halt or block Stage 3 Release on `PT-15` frame-time/draw-call/VRAM timing overruns or `DEC-094` external dual-tier desktop host `--join-evidence` attestation failures. Record the owner performance waiver in `docs/decisions.md` scoped strictly to `{version}` and proceed directly to Stage 3 Release.",
+        ]
+        if perf_waived
+        else [
+            "",
+            "PERFORMANCE CHECKS (ENFORCED):",
+            f"- Video-game performance checks (`PT-15` budgets and `DEC-094` dual-tier evidence) are ENABLED for `{version}`. Do not self-waive performance check failures.",
+        ]
     )
     body = "\n".join(
         [
@@ -579,10 +604,15 @@ def build_orchestrator_prompt(
             f"- Technical Spec: `docs/specs/{version}-technical-spec.md`",
             f"- Per-Run Model Overrides: `{orchestrator_runtime_dir(repo_root) / version / 'run-overrides.json'}` (automatically applied by `{SCRIPT_DIR / 'dispatch.py'}` unless explicitly overridden).",
             "",
+            "VISUAL & ART REVIEW OWNER-APPROVAL POLICY:",
+            "- Do NOT check for or wait on owner approval for Designer visual review (`REVIEW-DESIGN` / `REVIEW-DESIGNER`) or Cold Art review (`REVIEW-ART`).",
+            "- Never halt or block Stage 3 Release waiting for owner sign-off on `REVIEW-DESIGNER` or `REVIEW-ART` findings; proceed directly to Stage 3 once implementation tickets, deterministic quality gates, Code Review, and required verification checks pass (leave `tests/playtest/baselines/` unlocked if visual/art reviews were skipped or non-clean).",
+            *perf_policy_lines,
+            "",
             "EXECUTION INSTRUCTIONS:",
             f"1. Fetch `origin/{branch}`, initialize/resume `{version}-impl` from `origin/{branch}`, ensure `python3 {SCRIPT_DIR / 'watchdog.py'} ensure` is healthy, and execute the full ticket-DAG streaming loop via `{SCRIPT_DIR}/{{dispatch,audit}}.py`.",
-            "2. Run Stage 1 deterministic quality gates + single-pass Designer Mode D & Cold Art Reviewer (if Tier 2), single-pass Code Reviewer, and final verification sweep.",
-            "3. Once every ticket, gate, review, and test suite passes, execute Stage 3 automatically (push `vX.Y.Z-impl` & PR -> merge `vX.Y.Z-spec` & `vX.Y.Z-impl` into `main` -> Win64 Shipping build & GitHub Release -> local worktree/branch/artifact cleanup).",
+            "2. Run Stage 1 deterministic quality gates, single-pass Code Reviewer, and final verification sweep (do NOT halt for owner approval on `REVIEW-DESIGNER` or `REVIEW-ART`).",
+            "3. Once every ticket, deterministic gate, Code Review, and required test suite passes (honoring any active owner performance waiver above), execute Stage 3 automatically (push `vX.Y.Z-impl` & PR -> merge `vX.Y.Z-spec` & `vX.Y.Z-impl` into `main` -> Win64 Shipping build & GitHub Release -> local worktree/branch/artifact cleanup).",
             "4. Emit the structured Integration Completion Report. Always finish with exactly one unformatted line:",
             'ORCHESTRATOR_RESULT: {"status":"blocked","owner_action":"Describe the next required action","outstanding_ids":["ARCH-001","STAGE1-GATES"]}',
             'Replace the example with actual outstanding IDs and owner action for any halt, deferral, or incomplete work. Only after successful Stage 3 use: ORCHESTRATOR_RESULT: {"status":"completed","owner_action":"","outstanding_ids":[]}',
@@ -634,6 +664,7 @@ def build_release_lock_prompt(
     version: str,
     branch: str,
     pr_number: int | None,
+    waive_perf_checks: bool | None = None,
 ) -> str:
     """Assemble the focused Stage 3 Release & Cleanup prompt for RELEASE-LOCK."""
     instructions = _load_profile_instructions(repo_root, "orchestrator")
@@ -644,13 +675,20 @@ def build_release_lock_prompt(
         if instructions
         else f"ROLE PROFILE: Follow {role_doc} Stage 3 (Automated Release & Cleanup) strictly."
     )
+    perf_waived = load_waive_perf_checks() if waive_perf_checks is None else bool(waive_perf_checks)
+    perf_note = (
+        f"- EXPLICIT OWNER PERFORMANCE WAIVER (ACTIVE): Video-game performance checks (`PT-15` / `DEC-094` `--join-evidence`) are explicitly waived for `{version}`; do not halt Stage 3 on performance check failures."
+        if perf_waived
+        else f"- Video-game performance checks (`PT-15` / `DEC-094`) are ENABLED for `{version}`."
+    )
     body = "\n".join(
         [
             role_header,
             "",
             "ASSIGNMENT (STAGE 3 RELEASE GATE ONLY):",
             f"- Version: `{version}` (Spec branch: `{branch}`{pr_note}, Implementation branch: `{version}-impl`)",
-            "- All implementation tickets, Stage 1 gates/visual reviews, and Stage 2 Code Review have already passed.",
+            "- All implementation tickets, Stage 1 deterministic gates, and Stage 2 Code Review have already passed (do NOT wait for owner approval on `REVIEW-DESIGNER` or `REVIEW-ART`).",
+            perf_note,
             "- Do NOT re-run implementation tickets or re-branch from `main`.",
             "",
             "STAGE 3 RELEASE INSTRUCTIONS:",
