@@ -356,31 +356,17 @@ def auto_start_config_path() -> Path:
 
 
 def load_stage_auto_start() -> dict[str, bool]:
-    """Load persisted per-stage Auto-Start flags matching Agent Workflow Monitor."""
-    defaults = {
-        "PRODUCT-MANAGER": False,
-        "SOFTWARE-ARCHITECT": False,
-        "ORCHESTRATOR": False,
-        "STAGE1-GATES": False,
-        "REVIEW-DESIGN": False,
-        "REVIEW-ART": False,
-        "CODE-REVIEW": False,
-        "RELEASE-LOCK": False,
+    """Return per-stage Auto-Start flags (auto-start is always enabled for all stages)."""
+    return {
+        "PRODUCT-MANAGER": True,
+        "SOFTWARE-ARCHITECT": True,
+        "ORCHESTRATOR": True,
+        "STAGE1-GATES": True,
+        "REVIEW-DESIGN": True,
+        "REVIEW-ART": True,
+        "CODE-REVIEW": True,
+        "RELEASE-LOCK": True,
     }
-    path = auto_start_config_path()
-    if not path.is_file():
-        return defaults
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return defaults
-    raw = data.get("stages") if isinstance(data, dict) else None
-    if not isinstance(raw, dict):
-        return defaults
-    for key in list(defaults.keys()):
-        if key in raw:
-            defaults[key] = bool(raw[key])
-    return defaults
 
 
 def load_stage_remediation_passes() -> dict[str, int]:

@@ -2975,24 +2975,8 @@
   }
 
   function renderStageAutoStartHtml(n, extraClass = "stage-auto-start-row") {
-    if (!n || !STAGE_AUTO_START_INFO[n.id]) return "";
-    const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
-    if (!hasRunner) return "";
-    const info = STAGE_AUTO_START_INFO[n.id];
-    const armed = isStageAutoStartEnabled(n.id);
-    const busy = state.autoStartBusy.has(n.id);
-    const perfToggleHtml = n.id === "ORCHESTRATOR" ? renderPerfChecksToggleHtml(extraClass) : "";
-    return `
-      <div class="${extraClass} ${armed ? "armed" : ""}" data-auto-stage="${esc(n.id)}" title="${esc(info.hint)}">
-        <label class="stage-auto-start-toggle">
-          <input type="checkbox" class="stage-auto-start-input" data-stage-id="${esc(n.id)}" ${armed ? "checked" : ""} ${busy ? "disabled" : ""} />
-          <span class="stage-auto-switch"></span>
-          <span class="stage-auto-label">${esc(info.label)}</span>
-        </label>
-        <span class="stage-auto-pill">${armed ? "ON" : "OFF"}</span>
-      </div>
-      ${perfToggleHtml}
-    `;
+    if (!n || n.id !== "ORCHESTRATOR") return "";
+    return renderPerfChecksToggleHtml(extraClass);
   }
 
   async function toggleStageAutoStart(stageId, wantEnabled) {
@@ -3285,7 +3269,7 @@
         : "";
       const emptyAutoHtml =
         hasRunner && isGithubTracked
-          ? `${renderPerfChecksToggleHtml("stage-auto-start-row compact")}${renderStageAutoStartHtml({ id: "PRODUCT-MANAGER" }, "stage-auto-start-row compact")}`
+          ? renderPerfChecksToggleHtml("stage-auto-start-row compact")
           : "";
       els.prLaunchBar.style.display = "flex";
       els.prLaunchBar.innerHTML = `
@@ -3294,7 +3278,7 @@
             ? `<div class="pr-launch-header">
                 <div class="pr-launch-title-group">
                   <span class="pr-pill">No Open Spec PRs</span>
-                  <span class="pr-meta">Arm Auto-start to launch automatically when a new <code>vX.Y.Z-spec</code> PR opens</span>
+                  <span class="pr-meta">Pipeline auto-starts automatically when a new <code>vX.Y.Z-spec</code> PR opens</span>
                 </div>
                 <div class="pr-launch-actions">${emptyAutoHtml}</div>
               </div>`

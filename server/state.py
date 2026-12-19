@@ -495,21 +495,8 @@ def auto_start_config_path() -> Path:
 
 
 def _load_persisted_auto_start_stages() -> dict[str, bool]:
-    stages = {sid: False for sid in PRIMARY_AUTO_START_STAGES}
-    path = auto_start_config_path()
-    data: Any = None
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = None
-    raw = data.get("stages") if isinstance(data, dict) else None
-    if isinstance(raw, dict):
-        # Keep PRODUCT-MANAGER PR auto-start off on fresh server boot (safety default); restore handoff stages.
-        for sid in PRIMARY_AUTO_START_STAGES:
-            if sid != "PRODUCT-MANAGER" and sid in raw:
-                stages[sid] = bool(raw[sid])
-    return stages
+    """Auto-start is always enabled for all pipeline stages."""
+    return {sid: True for sid in PRIMARY_AUTO_START_STAGES}
 
 
 def _coerce_remediation_passes(raw: Any) -> int | None:
@@ -621,7 +608,7 @@ def _save_persisted_auto_start_stages(
             sup_payload["\x1f".join(str(x) for x in sk)] = sv
     payload = {
         "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "stages": {sid: bool(stages.get(sid, False)) for sid in PRIMARY_AUTO_START_STAGES},
+        "stages": {sid: True for sid in PRIMARY_AUTO_START_STAGES},
         "remediation_passes": rem_payload,
         "reset_suppressed": sup_payload,
         "waive_perf_checks": bool(waive_source),
@@ -634,8 +621,8 @@ def _save_persisted_auto_start_stages(
 
 _AUTO_START_LOCK = threading.Lock()
 _AUTO_START_STATE: dict[str, Any] = {
-    "enabled": False,
-    "armed_utc": None,
+    "enabled": True,
+    "armed_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "seen_keys": set(),
     "handoff_seen_keys": set(),
     "reset_suppressed": _load_persisted_reset_suppressed(),

@@ -149,19 +149,17 @@ def set_waive_perf_checks(waive: bool) -> tuple[int, dict[str, Any]]:
 
 def get_automation_snapshot() -> dict[str, Any]:
     with _AUTO_START_LOCK:
-        stages = dict(_AUTO_START_STATE.get("stages") or {sid: False for sid in PRIMARY_AUTO_START_STAGES})
-        stages["PRODUCT-MANAGER"] = bool(_AUTO_START_STATE["enabled"])
         rem_raw = _AUTO_START_STATE.get("remediation_passes") or {}
         rem_passes: dict[str, int] = {}
         for sid in REVIEW_REMEDIATION_PASS_STAGES:
             coerced = _coerce_remediation_passes(rem_raw.get(sid))
             rem_passes[sid] = coerced if coerced is not None else DEFAULT_REMEDIATION_PASSES
         return {
-            "enabled": bool(_AUTO_START_STATE["enabled"]),
-            "armed_utc": _AUTO_START_STATE["armed_utc"],
+            "enabled": True,
+            "armed_utc": _AUTO_START_STATE.get("armed_utc"),
             "seen_count": len(_AUTO_START_STATE["seen_keys"]),
             "last_event": _AUTO_START_STATE["last_event"],
-            "stages": {sid: bool(stages.get(sid, False)) for sid in PRIMARY_AUTO_START_STAGES},
+            "stages": {sid: True for sid in PRIMARY_AUTO_START_STAGES},
             "remediation_passes": rem_passes,
             "waive_perf_checks": bool(_AUTO_START_STATE.get("waive_perf_checks", False)),
         }
@@ -572,7 +570,8 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
         eff_force = True if force_refresh else _pr_cache_needs_refresh(p_dir, gh_slug)
         snap = srv_attr("fetch_github_spec_prs", fetch_github_spec_prs)(p_dir, o_dir, force_refresh=eff_force, github_slug=gh_slug)
         for pr in snap.get("prs", []):
-            if pr.get("is_draft") or pr.get("pipeline_status") == "running":
+            p_status = str(pr.get("pipeline_status") or "").strip().lower()
+            if pr.get("is_draft") or p_status not in ("", "idle"):
                 continue
             skey = _pr_seen_key(proj["id"], pr)
             with _AUTO_START_LOCK:
